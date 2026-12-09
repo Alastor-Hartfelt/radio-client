@@ -4,7 +4,7 @@
 
 const MAX_DEPTH: usize = 64;
 const MAX_TAGS: usize = 65_536;
-const MAX_BYTES: usize = crate::protocol::MAX_FRAME_BYTES;
+const MAX_BYTES: usize = crate::framing::MAX_PACKET_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkNbt<'a>(&'a [u8]);

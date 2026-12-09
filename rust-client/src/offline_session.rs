@@ -132,6 +132,8 @@ impl OfflineSession {
             ConfigurationPacket::KeepAlive(id) => self.encode_reply(&configuration::encode_keep_alive(id)),
             ConfigurationPacket::Ping(id) => self.encode_reply(&configuration::encode_pong(id)),
             ConfigurationPacket::KnownPacks(_) => self.encode_reply(&configuration::encode_empty_pack_selection()),
+            // Packet structure is validated above; installation for Play is a separate step.
+            ConfigurationPacket::RegistryData(_) | ConfigurationPacket::EnabledFeatures(_) => Ok(Vec::new()),
             ConfigurationPacket::Finish => {
                 let send = self.encode_reply(&configuration::encode_finish_acknowledgment())?;
                 self.phase = Phase::ConfigurationFinished;

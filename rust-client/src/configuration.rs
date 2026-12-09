@@ -1,19 +1,27 @@
 //! Minimal Minecraft Java 26.2 (776) configuration packet codecs.
 //!
 //! The caller must already be in configuration state and handle transport,
-//! compression, registries, and all other configuration traffic separately.
-//! IDs/fields: mc26-data v0.262.2, packets.json and packet_schema.json.
+//! compression, registry installation, and other configuration traffic separately.
+//! Packet IDs: https://github.com/mj41/mc26-data/blob/v0.262.2/packets.json
+//! Field order: https://github.com/mj41/mc26-data/blob/v0.262.2/packet_schema.json
 
-use crate::protocol::{decode_uncompressed_frame, decode_varint, StatusError, MAX_FRAME_BYTES};
+use crate::framing::MAX_PACKET_BYTES;
+use crate::network_nbt::{self, NbtError, NetworkNbt};
+use crate::protocol::{decode_uncompressed_frame, decode_varint, StatusError};
 
 const FINISH: i32 = 0x03;
 const KEEP_ALIVE: i32 = 0x04;
 const PING_PONG: i32 = 0x05;
 const SELECT_KNOWN_PACKS: u8 = 0x07;
+const REGISTRY_DATA: i32 = 0x07;
+const UPDATE_ENABLED_FEATURES: i32 = 0x0c;
 const OFFER_KNOWN_PACKS: i32 = 0x0e;
 
 // Local defensive bound on incoming offers, not the serverbound limit of 64.
 const MAX_OFFERED_PACKS: usize = 1024;
+// Local resource caps, not limits advertised by the packet schema.
+const MAX_REGISTRY_ENTRIES: usize = 65_536;
+const MAX_ENABLED_FEATURES: usize = 1_024;
 const MAX_STRING_UNITS: usize = 32767;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,11 +32,27 @@ pub struct KnownPack<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct RegistryEntry<'a> {
+    pub id: &'a str,
+    /// None indicates an entry expected from negotiated local data packs.
+    pub data: Option<NetworkNbt<'a>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RegistryData<'a> {
+    pub registry: &'a str,
+    /// Entries retain wire order; callers must not sort them before assigning IDs.
+    pub entries: Vec<RegistryEntry<'a>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum ConfigurationPacket<'a> {
     Finish,
     KeepAlive(i64),
     Ping(i32),
     KnownPacks(Vec<KnownPack<'a>>),
+    RegistryData(RegistryData<'a>),
+    EnabledFeatures(Vec<&'a str>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,6 +62,11 @@ pub enum ConfigurationError {
     InvalidVarInt,
     InvalidPayload,
     TooManyPacks(usize),
+    TooManyRegistryEntries(usize),
+    TooManyFeatures(usize),
+    InvalidIdentifier,
+    InvalidPresenceFlag(u8),
+    InvalidNbt(NbtError),
     InvalidStringLength,
     InvalidUtf8,
     UnsupportedPacket(i32),
@@ -64,11 +93,78 @@ fn read_string<'a>(input: &mut &'a [u8]) -> Result<&'a str, ConfigurationError> 
     Ok(value)
 }
 
+/// Read a Java identifier without normalizing the namespace or allocating.
+fn read_identifier<'a>(input: &mut &'a [u8]) -> Result<&'a str, ConfigurationError> {
+    let value = read_string(input)?;
+    let (namespace, path) = value.split_once(':').unwrap_or(("", value));
+    let common = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.');
+    if path.is_empty()
+        || !namespace.bytes().all(common)
+        || !path.bytes().all(|b| common(b) || b == b'/')
+    {
+        return Err(ConfigurationError::InvalidIdentifier);
+    }
+    Ok(value)
+}
+
+fn read_registry(mut input: &[u8]) -> Result<RegistryData<'_>, ConfigurationError> {
+    let registry = read_identifier(&mut input)?;
+    let count = usize::try_from(read_varint(&mut input)?)
+        .map_err(|_| ConfigurationError::InvalidPayload)?;
+    if count > MAX_REGISTRY_ENTRIES {
+        return Err(ConfigurationError::TooManyRegistryEntries(count));
+    }
+    // Minimal entry: one length byte, one ID byte, one presence byte.
+    if count > input.len() / 3 {
+        return Err(ConfigurationError::InvalidPayload);
+    }
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = read_identifier(&mut input)?;
+        let (&present, rest) = input.split_first().ok_or(ConfigurationError::InvalidPayload)?;
+        input = rest;
+        let data = match present {
+            0 => None,
+            1 => {
+                let (nbt, used) = network_nbt::decode_prefix(input)
+                    .map_err(ConfigurationError::InvalidNbt)?;
+                input = &input[used..];
+                Some(nbt)
+            }
+            other => return Err(ConfigurationError::InvalidPresenceFlag(other)),
+        };
+        entries.push(RegistryEntry { id, data });
+    }
+    if !input.is_empty() {
+        return Err(ConfigurationError::InvalidPayload);
+    }
+    Ok(RegistryData { registry, entries })
+}
+
+fn read_features(mut input: &[u8]) -> Result<Vec<&str>, ConfigurationError> {
+    let count = usize::try_from(read_varint(&mut input)?)
+        .map_err(|_| ConfigurationError::InvalidPayload)?;
+    if count > MAX_ENABLED_FEATURES {
+        return Err(ConfigurationError::TooManyFeatures(count));
+    }
+    if count > input.len() / 2 {
+        return Err(ConfigurationError::InvalidPayload);
+    }
+    let mut features = Vec::with_capacity(count);
+    for _ in 0..count {
+        features.push(read_identifier(&mut input)?);
+    }
+    if !input.is_empty() {
+        return Err(ConfigurationError::InvalidPayload);
+    }
+    Ok(features)
+}
+
 /// Decode an already extracted (and, if applicable, decompressed) packet body.
 pub fn decode_clientbound_body(
     mut body: &[u8],
 ) -> Result<ConfigurationPacket<'_>, ConfigurationError> {
-    if body.is_empty() || body.len() > MAX_FRAME_BYTES {
+    if body.is_empty() || body.len() > MAX_PACKET_BYTES {
         return Err(ConfigurationError::InvalidFrameLength);
     }
     match read_varint(&mut body)? {
@@ -82,6 +178,8 @@ pub fn decode_clientbound_body(
             .try_into()
             .map(|bytes| ConfigurationPacket::Ping(i32::from_be_bytes(bytes)))
             .map_err(|_| ConfigurationError::InvalidPayload),
+        REGISTRY_DATA => read_registry(body).map(ConfigurationPacket::RegistryData),
+        UPDATE_ENABLED_FEATURES => read_features(body).map(ConfigurationPacket::EnabledFeatures),
         OFFER_KNOWN_PACKS => {
             let count = usize::try_from(read_varint(&mut body)?)
                 .map_err(|_| ConfigurationError::InvalidPayload)?;
@@ -210,5 +308,53 @@ mod tests {
         long_string.resize(long_string.len() + MAX_STRING_UNITS + 1, b'a');
         long_string.extend_from_slice(&[0, 0]);
         assert_eq!(decode_clientbound_body(&long_string), Err(ConfigurationError::InvalidStringLength));
+    }
+
+    #[test]
+    fn registry_preserves_wire_order_and_optional_data() {
+        let body = b"\x07\x0bminecraft:r\x03\x03z:x\x01\x0a\x00\x03z:y\x00\x03z:a\x01\x03\x00\x00\x00\x2a";
+        let ConfigurationPacket::RegistryData(packet) = decode_clientbound_body(body).unwrap()
+        else {
+            panic!("expected registry data");
+        };
+        assert_eq!(packet.registry, "minecraft:r");
+        assert_eq!(packet.entries[0].id, "z:x");
+        assert_eq!(packet.entries[0].data.unwrap().as_bytes(), &[10, 0]);
+        assert_eq!(packet.entries[1], RegistryEntry { id: "z:y", data: None });
+        assert_eq!(packet.entries[2].id, "z:a");
+        assert_eq!(packet.entries[2].data.unwrap().as_bytes(), &[3, 0, 0, 0, 42]);
+    }
+
+    #[test]
+    fn feature_flags_decode_scoped_and_default_namespace_identifiers() {
+        let body = b"\x0c\x02\x11minecraft:vanilla\x05a/b.c";
+        assert_eq!(
+            decode_clientbound_body(body),
+            Ok(ConfigurationPacket::EnabledFeatures(vec!["minecraft:vanilla", "a/b.c"]))
+        );
+        assert_eq!(decode_clientbound_body(&[12, 0]), Ok(ConfigurationPacket::EnabledFeatures(vec![])));
+    }
+
+    #[test]
+    fn registry_invalid_entries_fail_without_retaining_partial_data() {
+        assert_eq!(decode_clientbound_body(b"\x07\x01r\x01\x01a\x02"), Err(ConfigurationError::InvalidPresenceFlag(2)));
+        assert_eq!(decode_clientbound_body(b"\x07\x01r\x01\x01a\x01\x0a"), Err(ConfigurationError::InvalidNbt(NbtError::Incomplete)));
+        assert_eq!(decode_clientbound_body(b"\x07\x01r\x00\x00"), Err(ConfigurationError::InvalidPayload));
+        assert_eq!(decode_clientbound_body(b"\x07\x01r\x01\x01a\x01\x00"), Err(ConfigurationError::InvalidNbt(NbtError::InvalidTag(0))));
+    }
+
+    #[test]
+    fn collection_sizes_identifiers_and_trailing_data_are_checked() {
+        use crate::protocol::encode_varint;
+        let mut registry = b"\x07\x01r".to_vec();
+        encode_varint((MAX_REGISTRY_ENTRIES + 1) as i32, &mut registry);
+        assert_eq!(decode_clientbound_body(&registry), Err(ConfigurationError::TooManyRegistryEntries(MAX_REGISTRY_ENTRIES + 1)));
+        let mut features = vec![12];
+        encode_varint((MAX_ENABLED_FEATURES + 1) as i32, &mut features);
+        assert_eq!(decode_clientbound_body(&features), Err(ConfigurationError::TooManyFeatures(MAX_ENABLED_FEATURES + 1)));
+        assert_eq!(decode_clientbound_body(b"\x0c\x00\x00"), Err(ConfigurationError::InvalidPayload));
+        assert_eq!(decode_clientbound_body(b"\x0c\x01\x03a:B"), Err(ConfigurationError::InvalidIdentifier));
+        assert_eq!(decode_clientbound_body(b"\x0c\x01\x03a::"), Err(ConfigurationError::InvalidIdentifier));
+        assert_eq!(decode_clientbound_body(b"\x0c\x01\x02a:"), Err(ConfigurationError::InvalidIdentifier));
     }
 }
