@@ -10,6 +10,7 @@ use crate::config_extras::{self, ClientboundConfigExtra, ConfigExtraError};
 use crate::protocol::decode_varint;
 
 pub const DIFFICULTY_ID: i32 = 0x0a;
+pub const CLEAR_TITLES_ID: i32 = 0x0e;
 pub const CUSTOM_PAYLOAD_ID: i32 = 0x18;
 pub const GAME_EVENT_ID: i32 = 0x26;
 pub const INITIALIZE_BORDER_ID: i32 = 0x2b;
@@ -202,6 +203,18 @@ fn early_registration_count_entry_and_total_are_independently_bounded() {
         assert_eq!(discard_early_channel_registration(&notice(&data)),
             Err(PlayMetadataError::InvalidChannelRegistration));
     }
+}
+
+/// 26.2 Clear Titles (0x0e) contains one resetTimes Boolean. Radio
+/// receives the title/subtitle/timing notice only; this is not a chat or
+/// action-bar reset and changes no presentation state.
+pub(crate) fn discard_clear_titles(payload: &[u8]) -> Result<(), PlayMetadataError> {
+    let mut reader = Reader(payload);
+    reader.boolean()?;
+    if !reader.0.is_empty() {
+        return Err(PlayMetadataError::TrailingBytes);
+    }
+    Ok(())
 }
 
 /// Decode one already framed packet. Unknown IDs and trailing fixed fields

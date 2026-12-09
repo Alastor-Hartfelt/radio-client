@@ -2187,6 +2187,11 @@ impl OfflineSession {
                 self.apply_inventory_packet(packet.id, &packet.payload)?;
                 return Ok(Vec::new());
             }
+            play_metadata::CLEAR_TITLES_ID if self.phase == Phase::Play => {
+                play_metadata::discard_clear_titles(&packet.payload)
+                    .map_err(SessionError::PlayMetadata)?;
+                return Ok(Vec::new());
+            }
             play_metadata::DIFFICULTY_ID
             | play_metadata::CUSTOM_PAYLOAD_ID
             | play_metadata::INITIALIZE_BORDER_ID
@@ -3598,6 +3603,41 @@ mod tests {
             let mut direct = direct_registration_awaiting_play();
             assert_eq!(direct.step_direct_packet(Packet { id: 0x7a, payload: payload.to_vec() }),
                 Err(SessionError::Play(PlayError::UnsupportedPacket(0x7a))));
+        }
+    }
+
+
+    #[test]
+    fn clear_titles_is_play_only_strict_and_does_not_clear_chat_or_overlay() {
+        let mut early = direct_registration_awaiting_play();
+        assert_eq!(early.step_direct_packet(Packet { id: 0x0e, payload: vec![1] }),
+            Err(SessionError::Play(PlayError::UnsupportedPacket(0x0e))));
+        let mut live = OfflineSession::default();
+        live.arm_fixture_system_chat().unwrap();
+        live.begin_direct_configuration().unwrap();
+        let mut live = respawn_test_configure(live);
+        direct_close_test_packet(&mut live, system_chat_wire::SYSTEM_CHAT_ID, b"\x08\0\x04text\0");
+        direct_close_test_packet(&mut live, system_chat_wire::ACTION_BAR_ID, b"\x08\0\x03bar");
+        let revision = live.fixture_chat_snapshot().unwrap().revision;
+        for flag in [0, 1] {
+            assert!(direct_close_test_packet(&mut live, 0x0e, &[flag]).is_empty());
+            assert_eq!(live.phase, Phase::Play);
+            let snapshot = live.fixture_chat_snapshot().unwrap();
+            assert_eq!(snapshot.revision, revision);
+            assert_eq!(snapshot.lines.iter().map(String::as_str).collect::<Vec<_>>(), ["text"]);
+            assert_eq!(snapshot.overlay, Some("bar"));
+            assert!(live.take_scene_updates().is_empty());
+        }
+
+        for (payload, expected) in [
+            (&[][..], PlayMetadataError::Truncated),
+            (&[2][..], PlayMetadataError::InvalidBoolean(2)),
+            (&[255][..], PlayMetadataError::InvalidBoolean(255)),
+            (&[0, 0][..], PlayMetadataError::TrailingBytes),
+            (&[1, 0][..], PlayMetadataError::TrailingBytes),
+        ] {
+            let mut java = respawn_test_session();
+            assert_eq!(prepose_test_step(&mut java, 0x0e, payload), Err(SessionError::PlayMetadata(expected)));
         }
     }
 
