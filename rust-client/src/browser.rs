@@ -971,6 +971,7 @@ enum TerrainPreview {
         craft_table_use: bool,
         oak_door_use: bool,
         half_step_enabled: bool,
+        stair_ascent_enabled: bool,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -1311,6 +1312,7 @@ pub(crate) fn start_live_fixture(
     craft_table_use: bool,
     oak_door_use: bool,
     half_step_enabled: bool,
+    stair_ascent_enabled: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1360,6 +1362,7 @@ pub(crate) fn start_live_fixture(
                 craft_table_use,
                 oak_door_use,
                 half_step_enabled,
+                stair_ascent_enabled,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1880,15 +1883,16 @@ fn start(
                     state,
                     touch_enabled,
                     half_step_enabled,
+                    stair_ascent_enabled,
                     vertical,
                     ..
                 }) => {
                     let world = state.borrow();
                     if world.connected && world.motion_anchor_ready && world.cache.columns().len() != 0 {
-                        if *touch_enabled || crouch_enabled || *half_step_enabled {
+                        if *touch_enabled || crouch_enabled || *half_step_enabled || *stair_ascent_enabled {
                             // Don't try to step during an explicit or already queued
                             // jump, in the air, or after focus/readiness is lost.
-                            let step = if *half_step_enabled
+                            let step = if (*half_step_enabled || *stair_ascent_enabled)
                                 && grounded == Some(true)
                                 && stance == PlayerStance::Standing
                                 && !jump_held
@@ -1899,10 +1903,17 @@ fn start(
                                 && document.active_element().is_some_and(|element|
                                     element.is_same_node(Some(canvas.as_ref())))
                             {
-                                voxel_collision::try_step_half_block(
-                                    world.cache.world(), camera.position, delta,
-                                    |cell| resident_cell(&world.cache, cell),
-                                )
+                                if *stair_ascent_enabled {
+                                    voxel_collision::try_step_dry_oak_stair(
+                                        world.cache.world(), camera.position, delta,
+                                        |cell| resident_cell(&world.cache, cell),
+                                    )
+                                } else {
+                                    voxel_collision::try_step_half_block(
+                                        world.cache.world(), camera.position, delta,
+                                        |cell| resident_cell(&world.cache, cell),
+                                    )
+                                }
                             } else {
                                 None
                             };

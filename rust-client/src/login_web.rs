@@ -28,7 +28,7 @@ use crate::{
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
-    loopback_fixture::{combined_target_from_href, craft_target_from_href, door_target_from_href, durability_mining_target_matches, half_step_target_matches, port as fixture_port, HOST},
+    loopback_fixture::{combined_target_from_href, craft_target_from_href, door_target_from_href, durability_mining_target_matches, half_step_target_matches, port as fixture_port, stair_ascent_target_matches, HOST},
     offline_session::{CombatVictim, OfflineSession, Phase, PlayerLoadRequest, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     player_input_wire::PlayerInput,
@@ -172,6 +172,7 @@ struct LiveProbe {
     inventory_probe: bool,
     jump_probe: bool,
     half_step_probe: bool,
+    stair_ascent_probe: bool,
     touch_probe: bool,
     placement_probe: bool,
     mining_probe: bool,
@@ -227,6 +228,7 @@ impl LiveProbe {
             inventory_probe: false,
             jump_probe: false,
             half_step_probe: false,
+            stair_ascent_probe: false,
             touch_probe: false,
             placement_probe: false,
             mining_probe: false,
@@ -616,7 +618,7 @@ impl Probe {
                 .as_ref()
                 .is_some_and(|live| {
                     live.started && !live.craft_probe && !live.mining_probe && !live.system_chat_probe
-                        && !live.half_step_probe && live.terrain.borrow().motion_anchor_ready
+                        && !live.half_step_probe && !live.stair_ascent_probe && live.terrain.borrow().motion_anchor_ready
                 })
             || self.observation_minimum_ms.is_some()
         {
@@ -803,7 +805,7 @@ impl Probe {
         if self.done || self.observation_minimum_ms.is_some()
             || !self.live.as_ref().is_some_and(|live| {
                 live.started && !live.system_chat_probe && !live.craft_table_probe && !live.door_probe
-                    && !live.half_step_probe && live.terrain.borrow().motion_anchor_ready
+                    && !live.half_step_probe && !live.stair_ascent_probe && live.terrain.borrow().motion_anchor_ready
             })
         {
             return Ok(());
@@ -1416,6 +1418,7 @@ impl Probe {
                 live.craft_table_probe,
                 live.door_probe,
                 live.half_step_probe,
+                live.stair_ascent_probe,
             )?;
             live.renderer = Some(renderer);
             live.started = true;
@@ -1909,6 +1912,29 @@ pub fn probe_eagler_local_half_step(url: &str, username: &str) -> Result<Promise
     )
 }
 
+/// Exercise two discrete lifts on one exact dry bottom oak stair route.
+#[wasm_bindgen]
+pub fn probe_eagler_local_stair_ascent(url: &str, username: &str) -> Result<Promise, JsValue> {
+    let invalid = || JsValue::from_str("stair ascent requires its exact loopback page, peer and Radio profile");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location"))
+        .map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    if username != "Radio" || !stair_ascent_target_matches(&href, url) {
+        return Err(invalid());
+    }
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            jump_probe: true,
+            stair_ascent_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to trusted touch controls in a synthetic direct Play fixture.
 /// Ordinary previews do not mount the touch surface.
 #[wasm_bindgen]
@@ -2256,6 +2282,7 @@ struct DirectFixtureOptions {
     inventory_probe: bool,
     jump_probe: bool,
     half_step_probe: bool,
+    stair_ascent_probe: bool,
     touch_probe: bool,
     placement_probe: bool,
     mining_probe: bool,
@@ -2340,6 +2367,7 @@ fn local_direct_live(
     live.inventory_probe = options.inventory_probe;
     live.jump_probe = options.jump_probe;
     live.half_step_probe = options.half_step_probe;
+    live.stair_ascent_probe = options.stair_ascent_probe;
     live.touch_probe = options.touch_probe;
     live.placement_probe = options.placement_probe;
     live.mining_probe = options.mining_probe;
