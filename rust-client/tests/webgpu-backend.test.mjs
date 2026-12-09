@@ -54,7 +54,7 @@ function fixture(t, options = {}) {
     async createRenderPipelineAsync(info) {
       assert.equal(info.vertex.buffers[0].arrayStride, 36);
       assert.equal(info.depthStencil.format, 'depth24plus');
-      return { getBindGroupLayout: () => ({}), ...info };
+      return options.pipelineGate ?? { getBindGroupLayout: () => ({}), ...info };
     },
     createBuffer(description) {
       assert.ok(description.size > 0);
@@ -271,6 +271,22 @@ test('startup device loss and stalled queue reject rather than reporting a ready
     lost.resolve({ message: 'startup GPU lost' });
     await assertion;
     assert.deepEqual(notices, []);
+    assert.equal(log.destroyedDevice, 1);
+  });
+  await t.test('late pipeline after loss cannot reclaim resources or canvas', async child => {
+    const gate = deferred();
+    const { canvas, lost, log } = fixture(child, { pipelineGate: gate.promise });
+    const pending = makeWebGpuRenderer(canvas, () => mesh(1));
+    const assertion = assert.rejects(pending, /device lost during pipeline/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(log.scopes.length, 1);
+    lost.resolve({ message: 'device lost during pipeline' });
+    await assertion;
+    gate.resolve({ getBindGroupLayout: () => ({}) });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(log.scopes.length, 0);
+    assert.equal(log.claimed, 0);
+    assert.equal(log.buffers.length, 0);
     assert.equal(log.destroyedDevice, 1);
   });
   await t.test('late device after timeout is destroyed without claiming the canvas', async child => {
