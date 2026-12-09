@@ -203,6 +203,8 @@ pub(crate) struct PlayerLoadRequest {
 struct PlayerLoad {
     generation: Option<u64>,
     chunks_announced: bool,
+    // Last successfully resolved inbound Player Position, not client prediction.
+    anchor: Option<[f64; 3]>,
     sent: bool,
 }
 
@@ -462,7 +464,7 @@ impl OfflineSession {
             return None;
         }
         let entry = self.play_entry()?;
-        let [x, y, z] = entry.position?.position;
+        let [x, y, z] = self.player_load.anchor?;
         let block = |coordinate: f64| {
             let floor = coordinate.floor();
             (floor.is_finite() && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&floor))
@@ -1695,6 +1697,7 @@ impl OfflineSession {
                     relative_flags: 0,
                     ..position
                 });
+                self.player_load.anchor = Some(absolute.position);
                 self.position_revision = self.position_revision.wrapping_add(1);
                 Ok(reply)
             }
@@ -2018,11 +2021,21 @@ mod tests {
         let prior_feet = state.player_load_request().unwrap();
         assert_eq!(prior_feet.section, [0, 0, 0]);
 
+        let corrected_feet = [-0.25f64, 15.75, -16.01];
         state.encode_and_record_movement(Movement {
-            change: MovementChange::Position([-0.25, 15.75, -16.01]),
+            change: MovementChange::Position(corrected_feet),
             on_ground: false,
             horizontal_collision: false,
         }).unwrap();
+        assert_eq!(state.play_entry().unwrap().position.unwrap().position, corrected_feet);
+        assert_eq!(state.player_load_request(), Some(prior_feet));
+        // Only authoritative correction can change the load request, even if
+        // it repeats our exact prediction and the stored play pose is unchanged.
+        let mut correction = respawn_test_teleport(0);
+        for (field, coord) in correction[2..26].chunks_exact_mut(8).zip(corrected_feet) {
+            field.copy_from_slice(&coord.to_be_bytes());
+        }
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &correction);
         assert!(state.encode_player_loaded(prior_feet).unwrap().is_empty());
         let compiled = state.player_load_request().unwrap();
         assert_eq!(compiled.section, [-1, 0, -2]); // floor feet, not eye height or truncation
@@ -2083,11 +2096,9 @@ mod tests {
         assert_eq!(other.section, ready.section);
         assert_ne!(other, ready);
         assert!(state.encode_player_loaded(other).unwrap().is_empty());
-        state.encode_and_record_movement(Movement {
-            change: MovementChange::Position([12.0, 320.0, 0.0]), // top boundary, exclusive
-            on_ground: false,
-            horizontal_collision: false,
-        }).unwrap();
+        let mut correction = respawn_test_teleport(0);
+        correction[10..18].copy_from_slice(&320.0f64.to_be_bytes()); // top boundary, exclusive
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &correction);
         assert!(state.player_load_request().is_none());
         assert!(state.encode_player_loaded(ready).unwrap().is_empty());
 
