@@ -41,3 +41,5 @@ pub mod chunk_palette;
 pub mod chunk_sections;
 
 pub mod voxel_collision;
+
+pub mod block_registry;
