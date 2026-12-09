@@ -11,3 +11,4 @@ cp local-craft.html local-craft.js site/
 cp local-door.html local-door.js site/
 cp local-preview.html local-preview.js site/
 cp local-creative-roundtrip.html local-creative-roundtrip.css local-creative-roundtrip.js site/
+cp local-survival-dirt.html local-survival-dirt.js site/
