@@ -369,6 +369,7 @@ impl LiveProbe {
                 creative_break_open_ready: false,
                 creative_break_open_drawn: false,
                 readonly_observer_drawn_at: None,
+                craft_lifetime_drawn_scene: None,
                 mining_hand: None,
                 mining_attempt_interrupted: false,
                 mining_continuation: false,

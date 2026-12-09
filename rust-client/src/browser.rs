@@ -946,6 +946,16 @@ impl LiveFixtureHandle {
     pub(crate) fn is_active(&self) -> bool {
         frame_is_current(&self.0)
     }
+
+    pub(crate) fn owns_nonempty_canvas(&self) -> bool {
+        FRAME.with(|slot| {
+            let slot = slot.borrow();
+            slot.as_ref().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))
+                .and_then(|frame| frame.fixture.as_ref())
+                .is_some_and(|fixture| fixture.canvas.is_connected()
+                    && fixture.canvas.client_width() > 0 && fixture.canvas.client_height() > 0)
+        })
+    }
 }
 
 impl Drop for LiveFixtureHandle {
@@ -1055,6 +1065,7 @@ pub(crate) struct LiveTerrain {
     pub creative_break_open_ready: bool,
     pub creative_break_open_drawn: bool,
     pub(crate) readonly_observer_drawn_at: Option<(u64, f64)>,
+    pub(crate) craft_lifetime_drawn_scene: Option<(u64, SceneRevisions)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1603,8 +1614,9 @@ fn start(
         matches!(&p.source, TerrainPreview::Live { mining: Some(_), .. }));
     let door_use_enabled = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { oak_door_use: true, .. }));
-    let aimed_use_only = door_use_enabled || preview.as_ref().is_some_and(|p|
+    let craft_table_enabled = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { craft_table_use: true, .. }));
+    let aimed_use_only = door_use_enabled || craft_table_enabled;
     let touch_enabled = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { touch_enabled: true, .. }));
     let door_touch_enabled = door_use_enabled && touch_enabled;
@@ -2612,15 +2624,33 @@ fn start(
         } else {
             None
         };
+        // Only Local Craft earns time from this independent draw marker.
+        let craft_draw = if craft_table_enabled && renderer.count() > 0 {
+            match &terrain {
+                Some(TerrainPreview::Live { state, .. }) => {
+                    let scene = state.borrow();
+                    let current = (scene.motion_epoch, scene.scene_stamp);
+                    (scene.connected && scene.motion_anchor_ready && !scene.bundle_open
+                        && scene.correction.is_none() && scene.craft_lifetime_drawn_scene != Some(current)
+                        && applied_motion_epoch == current.0 && applied_scene == Some(current.1))
+                        .then_some(current)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         if width > 0 && height > 0
-            && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some() || creative_open_frame.is_some() || observer_draw.is_some())
+            && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some()
+                || creative_open_frame.is_some() || observer_draw.is_some() || craft_draw.is_some())
         {
             if resized {
                 canvas.set_width(width);
                 canvas.set_height(height);
             }
             let drawn = renderer.draw(
-                &view, width, height, frame_index == 0 || needed_door_draw.is_some() || creative_open_frame.is_some() || observer_draw.is_some(),
+                &view, width, height, frame_index == 0 || needed_door_draw.is_some() || creative_open_frame.is_some()
+                    || observer_draw.is_some() || craft_draw.is_some(),
             );
             if !frame_is_current(&frame_owner) {
                 return;
@@ -2679,6 +2709,16 @@ fn start(
                     && live.motion_epoch == epoch && live.scene_stamp == stamp
                 {
                     live.readonly_observer_drawn_at = Some((epoch, timestamp));
+                }
+            }
+            if let (Some((epoch, stamp)), Some(TerrainPreview::Live { state, .. })) =
+                (craft_draw, &terrain)
+            {
+                let mut live = state.borrow_mut();
+                if live.connected && live.motion_anchor_ready && !live.bundle_open && live.correction.is_none()
+                    && live.motion_epoch == epoch && live.scene_stamp == stamp
+                {
+                    live.craft_lifetime_drawn_scene = Some((epoch, stamp));
                 }
             }
             if frame_index == 0 {
