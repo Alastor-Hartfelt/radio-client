@@ -8,7 +8,7 @@ The browser preview is a standalone Rust/Wasm voxel fixture, not Minecraft gamep
 
 The local test fixture also sends Java 26.2 protocol-776 status and ping messages through a loopback WebSocket. It reads split status/pong frames, checks the signed 64-bit nonce, and rejects unsolicited packets. This does not establish Eaglercraft transport or any real server compatibility.
 
-A WebGPU renderer is implemented with WebGL2 fallback; hardware WebGPU is unverified. Use `npm run test:webgpu` on a WebGPU-capable Chromium host. A synthetic offline Login-to-Configuration sequence and compression framing are host-tested, but not joined to live Eagler servers or full gameplay.
+A WebGPU renderer is implemented with WebGL2 fallback; hardware WebGPU is unverified. Use `npm run test:webgpu` on a WebGPU-capable Chromium host. Chromium also runs the Rust/Wasm client through a synthetic offline Login-to-Configuration exchange over loopback WebSockets. The test covers negotiated compression, split frames, ordered registry metadata and feature flags, and failures for malformed frames or unsupported encryption. It does not authenticate, install registry game data, use Eaglercraft transport, or enter Play.
 
 Real world loading, live login, multiplayer play, inventory and the original Radio controls and interface are not verified or complete. A compile is not a play test.
 
@@ -31,8 +31,8 @@ Open http://localhost:8080/. The package is ordinary static HTML, JS and Wasm. I
 
 ## Roadmap and acceptance checks
 
-1. **Platform:** render a Rust-generated fixture, prove camera input with browser pixels, and establish repeatable isolated CI. Next: WebGPU-first selection, fallback coverage, pointer/touch and performance baselines.
-2. **Transport:** verify vanilla Java 26.2 protocol 776 packet framing against a local relay fixture, including split/combined WebSocket binary messages. Then confirm supported routes against the original Radio client independently. A status/pong is not login or play. Direct EaglerX handshake is a separate route; do not assume legacy Eagler 1.8 protocol or use Java 26.3 IDs.
+1. **Platform:** render a Rust-generated fixture, prove camera input with browser pixels, and establish repeatable isolated CI. WebGPU-first selection and fallback coverage are implemented; hardware WebGPU, touch and performance baselines remain to verify.
+2. **Transport:** verify vanilla Java 26.2 protocol 776 packet framing against a local relay fixture, including split/combined WebSocket binary messages. Loopback Login and Configuration reach the finish acknowledgement. Next: handle the remaining configuration packets, install the registry data needed for world entry, and confirm supported routes against the original Radio client independently. Direct EaglerX handshake is a separate route; do not assume legacy Eagler 1.8 protocol or use Java 26.3 IDs.
 3. **World and play:** local chunk decode, blocks and lighting, movement/collision, entity state, inventory/crafting, combat, audio/animation and stable multiplayer join. Test each through browser or server behavior. Replace legacy engine runtime dependencies as these features become usable.
 4. **Radio parity:** use independently owned or licensed assets and restore Radio branding/layout, settings, modules and keybinds. Verify on desktop, Chromebook and Android with representative controls and worlds; measure startup, transfer size, frame times and memory.
 5. **Release gate:** compare behavior side by side against original Radio. Keep the original branch and deployment intact. Only replace production after verification and Christopher’s approval.
@@ -41,5 +41,5 @@ Open http://localhost:8080/. The package is ordinary static HTML, JS and Wasm. I
 
 - [Incari’s Rust browser architecture](https://github.com/incari-client/incari-client/blob/main/rust/README.md) and [pinned versions](https://github.com/incari-client/incari-client/blob/main/incari.properties): useful for shared modules and backend structure, but targets 26.3. [Incari’s license](https://github.com/incari-client/incari-client/blob/main/LICENSE) is GPL; its [Minecraft exception](https://github.com/incari-client/incari-client/blob/main/LICENSE-EXCEPTION.txt) is not an asset redistribution grant. No source copied.
 - [Starling’s current license](https://github.com/Alastor-Hartfelt/starling/blob/main/LICENSE) is not treated as permissive. A [historical MIT snapshot](https://github.com/Alastor-Hartfelt/starling/blob/97dd36553a67cbd7af3038603464f7725b9efaa0/LICENSE) may be evaluated separately with its third-party notices; source from later revisions is not covered just because that snapshot is. No code imported into this milestone.
-- [Java 26.2 extracted packet schemas](https://github.com/mj41/mc26-data/tree/mc-26.2) and [the o_xer relay](https://github.com/NullClock/eagler-java-relay) are references for protocol/transport verification, not substitutes for a play test.
+- [Java 26.2 extracted packet schemas](https://github.com/mj41/mc26-data/tree/v0.262.2) and [the o_xer relay](https://github.com/NullClock/eagler-java-relay) are references for protocol/transport verification, not substitutes for a play test.
 - See [the original engine audit](../radio/ENGINE_AUDIT.md) for unresolved legacy origin and redistribution questions. Do not copy or publish legacy proprietary assets with Rust previews.

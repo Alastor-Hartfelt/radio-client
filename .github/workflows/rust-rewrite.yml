@@ -30,7 +30,7 @@ jobs:
           bash scripts/install-bindgen-ci.sh "$VERSION"
       - name: Package standalone Rust browser preview
         run: bash scripts/package-browser.sh
-      - name: Chromium rendering and camera smoke test
+      - name: Chromium rendering and loopback protocol tests
         run: |
           npm ci --ignore-scripts
           npx playwright install --with-deps chromium
