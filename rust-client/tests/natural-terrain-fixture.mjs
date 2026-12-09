@@ -7,12 +7,12 @@ import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 import { WebSocketServer } from 'ws';
 import {
-  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath, netherTerrainPath, masonryTerrainPath, woodTerrainPath, glassTerrainPath, leavesTerrainPath, plantsTerrainPath,
+  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath, netherTerrainPath, masonryTerrainPath, woodTerrainPath, glassTerrainPath, leavesTerrainPath, plantsTerrainPath, waterTerrainPath,
 } from './natural-terrain-peer.mjs';
 
 const host = '127.0.0.1';
 const routes = { natural: naturalTerrainPath, ore: oreTerrainPath, nether: netherTerrainPath,
-  masonry: masonryTerrainPath, wood: woodTerrainPath, glass: glassTerrainPath, leaves: leavesTerrainPath, plants: plantsTerrainPath };
+  masonry: masonryTerrainPath, wood: woodTerrainPath, glass: glassTerrainPath, leaves: leavesTerrainPath, plants: plantsTerrainPath, water: waterTerrainPath };
 const selected = Object.keys(routes).filter(key => process.argv.includes('--' + key));
 assert.ok(selected.length <= 1);
 const kind = selected[0] ?? 'natural';
@@ -20,6 +20,8 @@ const ore = kind === 'ore';
 const nether = kind === 'nether';
 const withWitness = kind === 'glass' || kind === 'leaves';
 const plant = kind === 'plants';
+const water = kind === 'water';
+const nonblocking = plant || water;
 const routePath = routes[kind];
 const js = '/pkg/radio_rust_web.js';
 const wasm = '/pkg/radio_rust_web_bg.wasm';
@@ -83,7 +85,9 @@ function assertMaterialPixels(png) {
               ? { spruce: [32, 81, 68], cherry: [165, 90, 126], oak: [60, 107, 36], pale: [116, 126, 105] }
               : plant
                 ? { grass: [82, 120, 33], fern: [27, 93, 63], bush: [115, 76, 40], poppy: [129, 30, 25] }
-                : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
+                : water
+                  ? { water: [39, 118, 191] }
+                  : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
   // Crossed faces receive two different directional light levels.
   const otherPlantFace = { grass: [108, 158, 44], fern: [35, 123, 83],
     bush: [152, 100, 52], poppy: [170, 39, 33] };
@@ -161,8 +165,8 @@ try {
 
   async function center() {
     const expectedAck = peer.teleportAcks + 1;
-    const position = plant ? [8.5, 1, 10.75] : withWitness ? [8.5, 1, 11.5] : naturalCamera.position;
-    peer.sendTeleport({ ...naturalCamera, position, pitch: plant ? 17.5 : naturalCamera.pitch });
+    const position = nonblocking ? [8.5, 1, 10.75] : withWitness ? [8.5, 1, 11.5] : naturalCamera.position;
+    peer.sendTeleport({ ...naturalCamera, position, pitch: nonblocking ? 17.5 : naturalCamera.pitch });
     await until(() => peer.teleportAcks === expectedAck, 'camera teleport missing exact position echo');
     const z = position[2].toFixed(3);
     await page.waitForFunction(z => document.querySelector('#game').dataset.camera?.startsWith('8.500,2.620,' + z + ';'),
@@ -196,7 +200,17 @@ try {
     await canvas.click({ button: 'right' });
     await until(() => peer.hits.length === 1, 'exact full cutout cell target not observed');
   }
-  if (plant) {
+  if (water) {
+    await canvas.click({ button: 'right' });
+    await until(() => peer.hits.length === 1, 'ordinary targeting did not skip the visible water');
+    await walk(pose => pose.onGround && !pose.collided && pose.z < 7.25, 'water was incorrectly treated as a solid wall');
+    await center();
+    await remesh(peer.lowerWater);
+    assert.ok(changed(before, await screenshot()) > 100, 'authoritative water level did not change visible surface height');
+    await canvas.click({ button: 'right' });
+    await until(() => peer.hits.length === 2, 'lowered surface changed the ordinary solid target');
+    assert.deepEqual(peer.hits, [5, 5]);
+  } else if (plant) {
     await canvas.click({ button: 'right' });
     await until(() => peer.hits.length === 1, 'narrow plant target missing');
     await walk(pose => pose.onGround && !pose.collided && pose.z < 7.25, 'plant prevents walking in open space');
@@ -239,7 +253,9 @@ try {
   assert.deepEqual(await page.evaluate(() => globalThis.naturalFixtureResult),
     { ok: 'Synthetic direct EaglerX interactive session completed' });
   assert.deepEqual(errors, []);
-  console.log(plant
+  console.log(water
+    ? 'Chromium rendered pure-water tops and authority lowered a surface; walking and ordinary targeting ignored water as solid.'
+    : plant
     ? 'Chromium drew four plant proxies, targeted the narrow bush and walked through before removal.'
     : ore
     ? 'Chromium/WASM verified strict iron and diamond ore pixels for stone and deepslate, collision, and passage after authoritative air updates.'

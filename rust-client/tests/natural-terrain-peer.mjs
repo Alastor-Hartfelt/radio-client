@@ -12,6 +12,7 @@ export const woodTerrainPath = '/wood-terrain';
 export const glassTerrainPath = '/glass-terrain';
 export const leavesTerrainPath = '/leaves-terrain';
 export const plantsTerrainPath = '/plants-terrain';
+export const waterTerrainPath = '/water-terrain';
 export const naturalTerrainUsername = directInteractiveUsername;
 export const naturalCamera = Object.freeze({ position: Object.freeze([8.5, 1, 12.5]), yaw: 180, pitch: 0 });
 // Air, grass, sand, gravel, clay, diorite. Original registry IDs, not renderer colors.
@@ -25,6 +26,7 @@ const glassPalette = [0, 9, 7_112, 7_109, 562, 27_161, 13_249];
 // Native-style distance 1 dry spruce/cherry/oak; dry default pale oak.
 const leavesPalette = [0, 9, 283, 395, 255, 475, 13_249];
 const plantsPalette = [0, 9, 2248, 2249, 2250, 2324, 13_249];
+const waterPalette = [0, 9, 93, 87, 86, 101, 13_249];
 
 function varint(value) {
   const bytes = [];
@@ -36,7 +38,7 @@ function varint(value) {
 }
 
 export function fixtureNaturalColumn(kind = "natural") {
-  const palette = { natural: naturalPalette, ore: orePalette, nether: netherPalette, masonry: masonryPalette, wood: woodPalette, glass: glassPalette, leaves: leavesPalette, plants: plantsPalette }[kind];
+  const palette = { natural: naturalPalette, ore: orePalette, nether: netherPalette, masonry: masonryPalette, wood: woodPalette, glass: glassPalette, leaves: leavesPalette, plants: plantsPalette, water: waterPalette }[kind];
   assert.ok(palette, "unknown terrain fixture palette");
   const withWitness = kind === 'glass' || kind === 'leaves';
   const longs = Buffer.alloc(2048);
@@ -46,7 +48,7 @@ export function fixtureNaturalColumn(kind = "natural") {
       let word = 0n;
       for (let x = 0; x < 16; x++) {
         const index = y === 0 ? 1
-          : kind === 'plants'
+          : (kind === 'plants' || kind === 'water')
             ? y !== 1 ? 0
               : x === 8 && z === 5 ? 6
               : z === 7 && x >= 4 && x < 12 ? 2 + ((x - 4) >> 1) : 0
@@ -83,25 +85,27 @@ export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
   let stage = 'wall';
   const hits = [];
   const plant = kind === 'plants';
+  const water = kind === 'water';
+  const nonblocking = plant || water;
   const withWitness = kind === 'glass' || kind === 'leaves';
   const peer = createDirectInteractivePeer({
     send, column: () => fixtureNaturalColumn(kind),
-    onPlayMessage: (withWitness || plant) ? message => {
+    onPlayMessage: (withWitness || nonblocking) ? message => {
       if (message[0] === 0x3f) {
         assert.deepEqual(message, Buffer.from([0x3f, 0]), 'one right-click main-hand swing');
         return true;
       }
       if (message[0] !== 0x42) return false;
-      const expectedZ = stage === 'wall' ? 7 : plant ? 5 : 6;
+      const expectedZ = water ? 5 : stage === 'wall' ? 7 : plant ? 5 : 6;
       assert.equal(message.length, 26);
       assert.equal(message[1], 0);
-      assert.equal(message.readBigUInt64BE(2), (8n << 38n) | (BigInt(expectedZ) << 12n) | (plant ? 1n : 2n));
+      assert.equal(message.readBigUInt64BE(2), (8n << 38n) | (BigInt(expectedZ) << 12n) | (nonblocking ? 1n : 2n));
       assert.equal(message[10], 3, 'a South face must be selected through the frame center');
       assert.ok(Math.abs(message.readFloatBE(11) - 0.5) < 0.001);
-      if (plant) {
-        const cursorY = 1.62 - (stage === 'wall' ? 2.875 : 4.75) * Math.tan(17.5 * Math.PI / 180);
+      if (nonblocking) {
+        const cursorY = 1.62 - (plant && stage === 'wall' ? 2.875 : 4.75) * Math.tan(17.5 * Math.PI / 180);
         assert.ok(Math.abs(message.readFloatBE(15) - cursorY) < 0.001);
-        assert.equal(message.readFloatBE(19), stage === 'wall' ? 0.875 : 1);
+        assert.equal(message.readFloatBE(19), plant && stage === 'wall' ? 0.875 : 1);
       } else {
         assert.ok(Math.abs(message.readFloatBE(15) - 0.62) < 0.001);
         assert.equal(message.readFloatBE(19), 1);
@@ -114,7 +118,7 @@ export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
     } : null,
     validateMovement({ x, y, z, onGround, collided }) {
       const passage = stage === 'passage';
-      if (plant) return onGround && Math.abs(x - 8.5) < 0.01 && Math.abs(y - 1) < 0.01
+      if (nonblocking) return onGround && Math.abs(x - 8.5) < 0.01 && Math.abs(y - 1) < 0.01
         && z >= 6.29 && z <= 10.76 && (!collided || z < 6.65);
       return onGround && Math.abs(x - 8.5) < 0.01 && Math.abs(y - 1) < 0.01 &&
         z <= 12.51 && z >= (passage ? 6 : 8.29) && (passage || !collided || z < 8.65);
@@ -122,6 +126,13 @@ export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
   });
   return Object.assign(peer, {
     hits,
+    lowerWater() {
+      assert.ok(water && peer.complete && peer.chunkAcks === 1 && stage === 'wall');
+      const body = removeCenter(true);
+      body[9] = 93; // source level 0 -> nonfalling level 7, not a local mutation.
+      peer.sendPlay(body);
+      stage = 'hole';
+    },
     clearCenter() {
       assert.ok(peer.complete && peer.chunkAcks === 1 && stage === 'wall');
       peer.sendPlay(removeCenter(plant));
@@ -203,6 +214,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     assert.deepEqual(packet.subarray(at - expected.length, at), expected);
     assert.equal(packet.readUInt16BE(at - expected.length - 6), 265);
     assert.deepEqual(removeCenter(true), Buffer.from('08000002000000700100', 'hex'));
+  });
+
+  test('water fixture carries raw source, both flow heights and a falling state', () => {
+    const packet = fixtureNaturalColumn('water');
+    const at = packet.length - 7 - 2 - 2048;
+    const expected = Buffer.from('00095d575665c167', 'hex');
+    assert.deepEqual(packet.subarray(at - expected.length, at), expected);
+    assert.equal(packet.readUInt16BE(at - expected.length - 6), 265);
   });
 
 }
