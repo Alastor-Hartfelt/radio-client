@@ -768,3 +768,43 @@ The packaged synthetic browser also verifies mute, Leave, and a fresh
 Join without replay or audio asset requests. This demonstrates
 browser playback of the original cue, not physical speaker output,
 stock Minecraft audio coverage, or normal upstream close.
+
+## Native resident and streamed chunk boundaries
+
+The ordinary WebGL2 Local Preview crossed an adjacent chunk boundary
+and returned on one trusted socket through the owned Direct
+EaglerXServer/Velocity stack and native protocol-776 Minestom worlds.
+On the first world, two independently streamed native columns
+formed one continuous walkable surface. The player stopped at a
+rendered second-column sandstone wall, then crossed back. Matching
+signed keepalives bracketed the travel, and the server verified all
+196,608 expected terrain cells and the unchanged player inventory.
+
+A separate run started with three visible columns on the same path.
+As ordinary grounded movement advanced the server's view center, the
+stock server streamed a fourth, previously unseen column. Chromium
+received native chunk coordinates and acknowledged a second batch.
+It drew the new orange landmark, crossed into the column, stopped at
+the wall, and returned across that seam. The world was preloaded on
+the server, not generated on demand. The backend independently
+checked all four columns (393,216 cells) and the unchanged inventory.
+Both runs confirmed only browser-to-adapter voluntary close, not
+normal upstream termination.
+
+The packaged portable preview regression covers a later synthetic
+column receipt, the two affected seam meshes, visible wall collision
+and a grounded round trip without a write other than motion and
+protocol acknowledgements. This is not proof of arbitrary worlds,
+unloading behavior on an actual server, or stable multiplayer.
+
+## Native desktop camera look
+
+On the same owned Direct stack, a trusted primary mouse drag changed
+yaw and pitch while the feet stayed fixed. Hover and scripted pointer
+events did nothing. Looking alone sent no motion, rotation, or gameplay
+packet. A later trusted W press sent grounded motion whose direction
+matched the new yaw, not the join heading. Matched signed keepalives
+were observed during and after the input, and the backend session
+retired after normal browser-to-adapter Leave. The browser fixture also
+checks loss of focus and reset on a fresh Join. No pointer lock or
+upstream close guarantee is implied.
