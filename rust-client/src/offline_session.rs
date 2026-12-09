@@ -2160,6 +2160,85 @@ mod tests {
         assert!(state.encode_fixture_mining(hit, DigAction::Abort).unwrap().is_empty());
     }
 
+    fn mining_wire_slot(count: u8, raw_item: [u8; 2]) -> [u8; 9] {
+        [0, 1, 0, 36, count, raw_item[0], raw_item[1], 0, 0]
+    }
+
+    #[test]
+    fn fixture_mining_classifies_only_selected_exact_component_free_single_tools() {
+        use FixtureMiningHand::{Empty, StonePickaxe, WoodenPickaxe};
+        let (mut state, hit) = mining_fixture_setup();
+        let wood = mining_wire_slot(1, [0xad, 7]);
+        let stone = mining_wire_slot(1, [0xb7, 7]);
+        let stack = mining_wire_slot(2, [0xad, 7]);
+        let axe = mining_wire_slot(1, [0xae, 7]);
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &wood);
+        assert_eq!(state.fixture_mining_hand(), None);
+        mining_inventory(&mut state, false);
+        assert_eq!(state.fixture_mining_hand(), Some(Empty));
+        for (wire, expected) in [(wood, Some(WoodenPickaxe)), (stone, Some(StonePickaxe)), (stack, None), (axe, None)] {
+            feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &wire);
+            assert_eq!(state.fixture_mining_hand(), expected);
+            for action in [DigAction::Finish, DigAction::Abort] {
+                assert!(state.encode_fixture_mining(hit, action).unwrap().is_empty());
+            }
+            if expected.is_none() {
+                assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+            }
+        }
+        let mut elsewhere = wood;
+        elsewhere[3] = 37;
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &elsewhere);
+        assert_eq!(state.fixture_mining_hand(), None);
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_HELD_SLOT, &[1]);
+        assert_eq!(state.fixture_mining_hand(), Some(WoodenPickaxe));
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 1);
+
+        // Item-stack patch adds no components and removes one (Damage ID 3).
+        // Editable inventory refuses the packet; the wire shape cannot
+        // collapse into a component-free ItemStack or authorize a STOP.
+        let component_slot = [0, 1, 0, 37, 1, 0xad, 7, 0, 1, 3];
+        let wire = FrameCodec::new()
+            .encode(inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &component_slot).unwrap();
+        assert_eq!(state.step(&wire), Err(SessionError::InventoryWire(InventoryError::UnsupportedComponents)));
+        assert_eq!(state.fixture_mining_hand(), None);
+        assert!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fixture_mining_hand_change_and_restore_are_sticky_even_in_one_bundle() {
+        use FixtureMiningHand::{StonePickaxe, WoodenPickaxe};
+        let (mut state, hit) = mining_fixture_setup();
+        mining_inventory(&mut state, false);
+        let wood = mining_wire_slot(1, [0xad, 7]);
+        let stone = mining_wire_slot(1, [0xb7, 7]);
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &wood);
+        assert_eq!(state.fixture_mining_hand(), Some(WoodenPickaxe));
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 1);
+        feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+        assert!(state.fixture_mining_continuation());
+        // Repeated exact same authoritative snapshots do not interrupt.
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &wood);
+        assert!(!state.fixture_mining_interrupted());
+        feed_swap_fixture(&mut state, 0, &[]);
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &stone);
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &wood);
+        assert!(!state.fixture_mining_interrupted());
+        assert!(state.encode_fixture_mining(hit, DigAction::Abort).unwrap().is_empty());
+        feed_swap_fixture(&mut state, 0, &[]);
+        assert_eq!(state.fixture_mining_hand(), Some(WoodenPickaxe));
+        assert!(state.fixture_mining_interrupted());
+        assert!(!state.fixture_mining_continuation());
+        assert!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap().is_empty());
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Abort).unwrap()[12], 0);
+        assert!(!state.fixture_mining_interrupted());
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &stone);
+        assert_eq!(state.fixture_mining_hand(), Some(StonePickaxe));
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 2);
+        feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[2]);
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap()[12], 3);
+    }
+
     fn respawn_test_teleport(flags: u32) -> Vec<u8> {
         let mut body = vec![0xac, 2]; // absolute teleport ID 300
         for value in [8.25f64, 64.0, -2.25, 0.25, 0.0, -0.25] {
