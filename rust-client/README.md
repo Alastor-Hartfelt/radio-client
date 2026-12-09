@@ -38,8 +38,12 @@ confirmation, or block-state parity.
 The synthetic crafting table preview requests one fill for the fixture's oak
 planks recipe. Only a newer authoritative full menu snapshot unlocks its
 read-only output. Chromium rejects scripted or duplicate clicks, distinguishes
-an empty rejection, and hides the result on close. There is no pickup,
-general recipe-book support, or live-server crafting claim.
+an empty rejection, and hides the result on close. The original mode
+remains fill-only. A separate local Direct mode enables one trusted pickup
+of four oak planks, and shows the carried stack only after a newer full
+server snapshot proves the result, input, cursor, and other slots. Partial
+and same-revision updates cannot confirm it. This does not implement general
+recipe-book support, arbitrary inventory clicks, or live-server crafting.
 
 Terrain vertices are cached by authoritative terrain and lighting revisions.
 Entity-only and placement-marker changes reuse that terrain mesh, although the
