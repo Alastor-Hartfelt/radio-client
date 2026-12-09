@@ -639,6 +639,21 @@ pub(crate) enum ReadonlyMainHand {
     Occupied,
 }
 
+/// Read-only selected-slot authorization, never a sendable item stack.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VerifiedMiningTool {
+    Empty,
+    WoodenPickaxe,
+    StonePickaxe,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VerifiedMiningHand {
+    pub selected: u8,
+    pub tool: VerifiedMiningTool,
+    pub damage: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct ReadonlyInventory {
     snapshot: Option<ReadonlySnapshot>,
@@ -665,25 +680,43 @@ impl ReadonlyInventory {
     /// authorization even when the selected stack is otherwise empty.
     pub(crate) fn selected_main_hand(&self) -> ReadonlyMainHand {
         use ReadonlyMainHand::*;
-        if !self.hand_snapshot_current || !self.hand_selection_current {
-            return Unknown;
-        }
-        let (Some(snapshot), Some(index)) = (self.snapshot.as_ref(), self.selected) else {
-            return Unknown;
-        };
-        let index = usize::from(index);
-        if index >= READONLY_HOTBAR_SIZE {
-            return Unknown;
-        }
-        match snapshot.slots.get(PLAYER_MENU_HOTBAR_START + index) {
-            Some(Some(_)) => Occupied,
-            Some(None) if snapshot.cursor.is_none() => Empty,
+        match self.authoritative_selected_slot() {
+            Some((_, Some(_), _)) => Occupied,
+            Some((_, None, true)) => Empty,
             _ => Unknown,
         }
     }
 
     pub(crate) fn verified_selected_empty(&self) -> bool {
         self.selected_main_hand() == ReadonlyMainHand::Empty
+    }
+
+    /// Mining-specific evidence, only from a current full menu 0 baseline
+    /// and explicit server selection. No arbitrary tools or item mutations.
+    pub(crate) fn verified_mining_hand(&self) -> Option<VerifiedMiningHand> {
+        let (selected, stack, cursor_empty) = self.authoritative_selected_slot()?;
+        if !cursor_empty {
+            return None;
+        }
+        let (tool, damage) = match stack {
+            None => (VerifiedMiningTool::Empty, 0),
+            Some(stack) => verified_pickaxe(&stack.wire)?,
+        };
+        Some(VerifiedMiningHand { selected, tool, damage })
+    }
+
+    fn authoritative_selected_slot(&self) -> Option<(u8, Option<&StoredStack>, bool)> {
+        if !self.hand_snapshot_current || !self.hand_selection_current {
+            return None;
+        }
+        let snapshot = self.snapshot.as_ref()?;
+        let selected = self.selected?;
+        let index = usize::from(selected);
+        if index >= READONLY_HOTBAR_SIZE {
+            return None;
+        }
+        let stack = snapshot.slots.get(PLAYER_MENU_HOTBAR_START + index)?.as_ref();
+        Some((selected, stack, snapshot.cursor.is_none()))
     }
 
     pub(crate) fn view(&self) -> Option<ReadonlyInventoryView> {
@@ -806,6 +839,28 @@ impl ReadonlyInventory {
     }
 }
 
+/// The pinned 26.2 item registry assigns wooden/stone picks 941/951.
+/// The checksummed stock ToolMaterial sets 59/131 durability; ItemStack
+/// removes a broken item rather than leaving a usable stack at its maximum.
+/// Accept only exact canonical OptionalItemStack bytes: singleton, default
+/// patch, or one positive DAMAGE component added and none removed. The
+/// structural receipt parser has already validated the whole source packet.
+fn verified_pickaxe(wire: &[u8]) -> Option<(VerifiedMiningTool, u32)> {
+    use VerifiedMiningTool::{StonePickaxe, WoodenPickaxe};
+    let (tool, max_damage, patch) = match wire {
+        [1, 0xad, 7, patch @ ..] => (WoodenPickaxe, 59, patch),
+        [1, 0xb7, 7, patch @ ..] => (StonePickaxe, 131, patch),
+        _ => return None,
+    };
+    let damage = match patch {
+        [0, 0] => 0,
+        [1, 0, 3, value @ 1..=127] => u32::from(*value),
+        [1, 0, 3, low @ 128..=255, 1] => 128 + u32::from(*low & 0x7f),
+        _ => return None,
+    };
+    (damage < max_damage).then_some((tool, damage))
+}
+
 fn readonly_slot_summary(stack: &Option<StoredStack>) -> ReadonlySlot {
     stack
         .as_ref()
@@ -886,6 +941,65 @@ mod tests {
         fields.extend([0; 9]);
         fields.push(0);
         fields
+    }
+
+    #[test]
+    fn readonly_mining_hand_reports_exact_worn_picks_without_converting_inventory() {
+        use VerifiedMiningTool::*;
+        let mut inv = ReadonlyInventory::default();
+        let mut full = vec![0, 1, 46];
+        full.extend([0; 36]);
+        full.extend([1, 0xb7, 7, 0, 0]); // selected at menu slot 36
+        full.extend([0; 10]);
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &full).unwrap();
+        assert_eq!(inv.verified_mining_hand(), None); // no inferred selection
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[0]).unwrap();
+        let tool = |selected, tool, damage| Some(VerifiedMiningHand { selected, tool, damage });
+        assert_eq!(inv.verified_mining_hand(), tool(0, StonePickaxe, 0));
+        let slot_packet = |revision, slot, stack: &[u8]| {
+            let mut fields = vec![0, revision, 0, slot];
+            fields.extend(stack);
+            fields
+        };
+        let worn = &[1, 0xb7, 7, 1, 0, 3, 1];
+        inv.observe(CLIENTBOUND_CONTAINER_SLOT, &slot_packet(2, 36, worn)).unwrap();
+        assert_eq!(inv.verified_mining_hand(), tool(0, StonePickaxe, 1));
+        let exact = inv.snapshot.as_ref().unwrap().slots[36].as_ref().unwrap();
+        assert_eq!(&*exact.wire, worn);
+        inv.observe(CLIENTBOUND_CONTAINER_SLOT, &slot_packet(3, 37, COMPONENT_STACK)).unwrap();
+        assert_eq!(inv.verified_mining_hand(), tool(0, StonePickaxe, 1));
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[1]).unwrap();
+        assert_eq!(inv.verified_mining_hand(), None);
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[8]).unwrap();
+        assert_eq!(inv.verified_mining_hand(), tool(8, Empty, 0));
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[0]).unwrap();
+        inv.observe(CLIENTBOUND_CURSOR_ITEM, COMPONENT_STACK).unwrap();
+        assert_eq!(inv.verified_mining_hand(), None);
+        inv.observe(CLIENTBOUND_CURSOR_ITEM, &[0]).unwrap();
+
+        for (fields, result) in [
+            (&[1, 0xad, 7, 1, 0, 3, 58][..], tool(0, WoodenPickaxe, 58)),
+            (&[1, 0xad, 7, 1, 0, 3, 59], None),
+            (&[1, 0xb7, 7, 1, 0, 3, 0x82, 1], tool(0, StonePickaxe, 130)),
+            (&[1, 0xb7, 7, 1, 0, 3, 0x83, 1], None),
+            (&[1, 0xb7, 7, 1, 0, 3, 0], None), // noncanonical explicit default
+            (&[1, 0xb7, 7, 1, 0, 3, 0x81, 0], None), // overlong encoding
+            (&[2, 0xb7, 7, 1, 0, 3, 1], None), // not a singleton
+            (&[1, 0xb7, 7, 2, 0, 3, 1, 4], None), // unbreakable changes eligibility
+            (&[1, 0xb7, 7, 1, 1, 3, 1, 4], None), // removed patch also ineligible
+        ] {
+            inv.observe(CLIENTBOUND_CONTAINER_SLOT, &slot_packet(4, 36, fields)).unwrap();
+            assert_eq!(inv.verified_mining_hand(), result);
+        }
+        inv.observe(CLIENTBOUND_CONTAINER_SLOT, &slot_packet(5, 36, worn)).unwrap();
+        assert_eq!(inv.verified_mining_hand(), tool(0, StonePickaxe, 1));
+        let duplicate = &[1, 0xb7, 7, 2, 0, 3, 1, 3, 2];
+        assert!(inv.observe(CLIENTBOUND_CONTAINER_SLOT, &slot_packet(6, 36, duplicate)).is_err());
+        assert_eq!(inv.verified_mining_hand(), None); // stored display remains, proof is revoked
+        inv.observe(CLIENTBOUND_CONTAINER_SLOT, &slot_packet(6, 36, worn)).unwrap();
+        assert_eq!(inv.verified_mining_hand(), None); // partial update can't restore authorization
+        inv.clear();
+        assert_eq!(inv.verified_mining_hand(), None);
     }
 
     #[test]
