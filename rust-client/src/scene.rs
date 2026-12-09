@@ -800,6 +800,64 @@ mod tests {
     }
 
     #[test]
+    fn tall_cache_tracks_both_light_pads_and_reloads_without_stale_meshes() {
+        use crate::{
+            chunk_lighting::{ChunkLighting, LightSection},
+            dimension::DimensionLayout,
+            light_cache::{LightCache, LightCacheError},
+            live_mesh_cache::MAX_LIVE_MESH_FLOATS,
+            network_nbt::decode_prefix,
+            terrain_cache::TerrainCache,
+        };
+        let nbt = b"\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(nbt).unwrap().0).unwrap();
+        assert_eq!((layout.min_y(), layout.section_count()), (-64, 24));
+        let origin = [0, 0];
+        let side = [1, 0];
+        let tall = |column, blocks: &[[i32; 3]]| {
+            let mut chunk = column_chunk(column, 24, blocks);
+            chunk.projected.first_section_y = -4;
+            chunk
+        };
+        let mut terrain = TerrainCache::new(2).unwrap();
+        terrain.insert(tall(origin, &[[15, -64, 0], [15, 319, 0]])).unwrap();
+        terrain.insert(tall(side, &[[17, 0, 3]])).unwrap();
+        let mut lights = LightCache::new(layout, 2).unwrap();
+        let mut mesh = ColumnMeshCache::default();
+        let initial = mesh.refresh(0, &terrain, Some(&lights), MAX_LIVE_MESH_FLOATS).unwrap();
+        assert_eq!(mesh.last_built(), [origin, side]);
+
+        let mut change = ChunkLighting {
+            sky: vec![LightSection::Unchanged; 26],
+            block: vec![LightSection::Unchanged; 26],
+        };
+        change.sky[0] = LightSection::Empty; // lower padding -80..=-65
+        change.sky[25] = LightSection::Empty; // upper padding 320..=335
+        assert_eq!(lights.apply(origin, &change).unwrap(), 2);
+        change.block.pop();
+        assert!(matches!(lights.apply(origin, &change),
+            Err(LightCacheError::InvalidLayerLength { expected: 26, actual: 25, .. })));
+        let shaded = mesh.refresh(0, &terrain, Some(&lights), MAX_LIVE_MESH_FLOATS).unwrap();
+        assert_eq!(mesh.last_built(), [origin]);
+        let changed_vertices: Vec<_> = shaded.chunks_exact(9).zip(initial.chunks_exact(9))
+            .filter_map(|(next, old)| (next[6..9] != old[6..9]).then_some(next[1]))
+            .collect();
+        assert_eq!(changed_vertices.len(), 12);
+        assert_eq!(changed_vertices.iter().filter(|&&y| y == -64.0).count(), 6);
+        assert_eq!(changed_vertices.iter().filter(|&&y| y == 320.0).count(), 6);
+
+        assert!(terrain.unload(origin));
+        assert!(lights.unload(origin));
+        let survivor = mesh.refresh(1, &terrain, Some(&lights), MAX_LIVE_MESH_FLOATS).unwrap();
+        assert_eq!(survivor.len(), 6 * 6 * 9);
+        assert!(!mesh.meshes.contains_key(&origin));
+        terrain.insert(tall(origin, &[[14, -64, 0]])).unwrap();
+        let back = mesh.refresh(2, &terrain, Some(&lights), MAX_LIVE_MESH_FLOATS).unwrap();
+        assert_eq!(back, expected_full(&terrain, Some(&lights)));
+        assert!(back.chunks_exact(9).all(|v| v[1] < 319.0));
+    }
+
+    #[test]
     fn exact_light_samples_include_neighbor_columns_and_upper_padding() {
         use crate::{
             chunk_lighting::{ChunkLighting, LightSection, LIGHT_BYTES_PER_SECTION},
