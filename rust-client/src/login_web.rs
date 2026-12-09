@@ -28,6 +28,7 @@ use crate::{
     loopback_fixture::{port as fixture_port, HOST},
     offline_session::{CombatVictim, OfflineSession, Phase, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
+    player_input_wire::PlayerInput,
     protocol::MAX_FRAME_BYTES,
     scene_revisions::{SceneLayer, SceneRevisions},
     terrain_cache::TerrainCache,
@@ -121,6 +122,8 @@ struct LiveProbe {
     pickup_probe: bool,
     head_yaw_probe: bool,
     head_yaw_observed: bool,
+    player_input_probe: bool,
+    input_observed: bool,
     readonly_inventory_probe: bool,
     readonly_inventory_panel: Option<(ReadonlyInventoryPanel, ReadonlyInventoryView)>,
     sidebar_observed: bool,
@@ -155,6 +158,8 @@ impl LiveProbe {
             pickup_probe: false,
             head_yaw_probe: false,
             head_yaw_observed: false,
+            player_input_probe: false,
+            input_observed: false,
             readonly_inventory_probe: false,
             readonly_inventory_panel: None,
             sidebar_observed: false,
@@ -388,6 +393,21 @@ impl Probe {
             .encode_and_record_movement(movement)
             .map_err(|e| JsValue::from_str(&format!("fixture movement error: {e:?}")))?;
         self.send_session_frames(&bytes)
+    }
+
+    fn send_player_input(&mut self, mask: u8) -> Result<(), JsValue> {
+        let Some(live) = self.live.as_mut() else { return Ok(()) };
+        if self.done || !live.started || !live.player_input_probe || self.socket.ready_state() != WebSocket::OPEN {
+            return Ok(());
+        }
+        let Engine::Direct(direct) = &self.engine else { return Ok(()) };
+        let input = PlayerInput::from_mask(mask)
+            .map_err(|_| JsValue::from_str("invalid fixture keyboard mask"))?;
+        let packet = direct.player_input(input)
+            .map_err(|err| JsValue::from_str(&format!("fixture keyboard error: {err:?}")))?;
+        send_bounded(&self.socket, &packet)?;
+        live.input_observed |= mask != 0;
+        Ok(())
     }
 
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
@@ -808,6 +828,21 @@ impl Probe {
             let weak = probe.clone();
             let weak_action = probe.clone();
             let weak_selection = probe.clone();
+            let input_intent = live.player_input_probe.then(|| {
+                let weak_input = probe.clone();
+                let handle: browser::InputIntentHook = Box::new(move |mask| {
+                    if let Some(probe) = weak_input.upgrade() {
+                        // A retired fixture may cause blur while the close callback
+                        // already owns the probe. Never re-enter settlement.
+                        if let Ok(mut state) = probe.try_borrow_mut() {
+                            if let Err(err) = state.send_player_input(mask) {
+                                state.settle(Err(err));
+                            }
+                        }
+                    }
+                });
+                handle
+            });
             let renderer = browser::start_live_fixture(
                 live.gpu.take(),
                 live.jump_probe,
@@ -839,6 +874,7 @@ impl Probe {
                         }
                     }
                 }),
+                input_intent,
             )?;
             live.renderer = Some(renderer);
             live.started = true;
@@ -1305,6 +1341,20 @@ pub fn probe_eagler_local_readonly_inventory(url: &str, username: &str) -> Resul
     )
 }
 
+/// Report modern keyboard intent on an explicitly selected Direct loopback
+/// probe. Pose flags and local crouch geometry are deliberately unchanged.
+#[wasm_bindgen]
+pub fn probe_eagler_local_player_input(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            player_input_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]
@@ -1335,6 +1385,7 @@ struct DirectFixtureOptions {
     sidebar_probe: bool,
     pickup_probe: bool,
     head_yaw_probe: bool,
+    player_input_probe: bool,
     readonly_inventory_probe: bool,
     projection_policy: ProjectionPolicy,
 }
@@ -1388,6 +1439,7 @@ fn local_direct_live(
     live.sidebar_probe = options.sidebar_probe;
     live.pickup_probe = options.pickup_probe;
     live.head_yaw_probe = options.head_yaw_probe;
+    live.player_input_probe = options.player_input_probe;
     live.readonly_inventory_probe = options.readonly_inventory_probe;
     live.terrain.borrow_mut().pickup_probe = options.pickup_probe;
     if live.entity_visual_probe {
@@ -1540,7 +1592,7 @@ fn start_probe(
                 } else if live.pickup_probe {
                     live.terrain.borrow().pickup_rendered
                 } else {
-                    live.last_motion.is_some() || live.hurt_observed || live.head_yaw_observed
+                    live.last_motion.is_some() || live.hurt_observed || live.head_yaw_observed || live.input_observed
                 }
             });
             let result = if let Engine::Direct(direct) = &mut state.engine {
