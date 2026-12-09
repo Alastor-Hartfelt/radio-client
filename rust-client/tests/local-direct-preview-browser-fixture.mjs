@@ -12,6 +12,7 @@ import { WebSocketServer } from 'ws';
 import { createDirectInteractivePeer } from './direct-interactive-peer.mjs';
 
 const host = '127.0.0.1';
+const touchMode = process.argv.includes('--readonly-touch');
 const upstream = createServer((_req, response) => response.writeHead(404).end());
 const relay = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
 const sessions = [];
@@ -151,7 +152,10 @@ try {
     page.on('pageerror', () => { faults++; });
     return page;
   }
-  const page = await restrictedPage({ viewport: { width: 1100, height: 760 } });
+  const page = await restrictedPage(touchMode ?
+    { viewport: { width: 390, height: 760 }, screen: { width: 390, height: 760 }, isMobile: true, hasTouch: true } :
+    { viewport: { width: 1100, height: 760 } });
+  const cdp = touchMode ? await page.context().newCDPSession(page) : null;
   let sockets = 0;
   page.on('websocket', ws => {
     if (ws.url() !== wsUrl) faults++;
@@ -162,45 +166,113 @@ try {
   const status = page.locator('#local-preview-status'), canvas = page.locator('#game');
   const settle = (selector, timeout) => page.locator(selector).waitFor({ state: 'attached', timeout });
   assert.equal(await status.getAttribute('data-state'), 'idle');
+  assert.equal(await page.locator('#local-preview-touch').isVisible(), false);
   await join.dispatchEvent('click');
   await delay(125);
   assert.equal(sockets, 0);
   assert.equal(sessions.length, 0);
   assert.equal(await status.getAttribute('data-state'), 'idle');
   async function joinVisible(expected) {
-    await join.click();
+    if (touchMode) await join.tap();
+    else await join.click();
     await settle('#local-preview-status[data-state=active]', 8500);
     assert.equal(sockets, expected);
     assert.equal(sessions.length, expected);
     assert.equal(await page.locator('#status').getAttribute('data-renderer'), 'webgl2');
     assert.ok(Number(await canvas.getAttribute('data-vertices')) > 0);
-    await until(() => pixelProof(canvas), 3500);
+    if (!touchMode) await until(() => pixelProof(canvas), 3500);
   }
   await joinVisible(1);
   await canvas.focus();
   await settle('#game[data-grounded=true]', 2500);
-  await page.keyboard.down('w');
-  try {
+  const moveToWall = async () => {
     await settle('#game[data-collision=blocked]', 5000);
     await until(() => sessions[0].peer.movement.filter(pose => pose.z < 12).length >= 2 &&
       sessions[0].peer.movement.some(pose => pose.onGround && pose.collided), 1200);
-  } finally { await page.keyboard.up('w'); }
+  };
+  const panel = page.locator('#fixture-touch-controls[data-mode="readonly-preview"]');
+  if (touchMode) {
+    assert.equal(await panel.locator('button').count(), 4);
+    assert.deepEqual(await panel.locator('button').allTextContents(), ['▲', '▼', '◀', '▶']);
+    assert.match(await page.locator('#local-preview-controls').innerText(), /touch pad/);
+    const forward = panel.getByRole('button', { name: 'Hold to move forward' });
+    for (const control of await panel.getByRole('button').all()) {
+      const box = await control.boundingBox();
+      assert.ok(box && box.width >= 44 && box.height >= 44);
+    }
+    await forward.scrollIntoViewIfNeeded();
+    const box = await forward.boundingBox();
+    const point = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2), id: 1 };
+    assert.ok(point.x > 0 && point.x < 390 && point.y > 0 && point.y < 760);
+    assert.equal(await forward.evaluate((node, {x, y}) => node.contains(document.elementFromPoint(x, y)), point), true);
+    const touch = (type, at) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: at ? [at] : [] });
+    const motions = () => sessions[0].peer.movement.filter(p => p.z < 12.49);
+    await forward.dispatchEvent('pointerdown', { pointerType: 'touch', pointerId: 1, button: 0,
+      clientX: point.x, clientY: point.y });
+    await delay(180);
+    assert.equal(await forward.getAttribute('data-held'), 'false');
+    assert.equal(motions().length, 0);
+    await touch('touchStart', point);
+    await settle('#fixture-touch-forward[data-held=true]', 1000);
+    await until(() => motions().length >= 1, 1300);
+    await touch('touchCancel');
+    await settle('#fixture-touch-forward[data-held=false]', 1000);
+    await delay(130);
+    const cancelledAt = motions().at(-1).z;
+    assert.ok(cancelledAt > 9.6 && cancelledAt < 12.49);
+    await delay(220);
+    assert.equal(motions().at(-1).z, cancelledAt);
+
+    await touch('touchStart', point);
+    await until(() => motions().at(-1).z < cancelledAt, 1300);
+    await leave.focus();
+    await settle('#fixture-touch-forward[data-held=false]', 1000);
+    await settle('#game[data-touch-active=false]', 1000);
+    await touch('touchEnd');
+    await canvas.focus();
+    await forward.scrollIntoViewIfNeeded();
+    await delay(120);
+    const unfocusedAt = motions().at(-1).z;
+    assert.ok(unfocusedAt > 9.6);
+    await delay(220);
+    assert.equal(motions().at(-1).z, unfocusedAt);
+    await touch('touchStart', point);
+    try { await moveToWall(); }
+    finally { await touch('touchEnd'); }
+    await settle('#fixture-touch-forward[data-held=false]', 1000);
+  } else {
+    assert.equal(await panel.count(), 0);
+    await page.keyboard.down('w');
+    try { await moveToWall(); }
+    finally { await page.keyboard.up('w'); }
+  }
   await leave.dispatchEvent('click');
   assert.equal(await status.getAttribute('data-state'), 'active');
-  await leave.click();
+  if (touchMode) await leave.tap();
+  else await leave.click();
   await settle('#local-preview-status[data-state=closed]', 6500);
   assert.match(await status.innerText(), /You left the local preview/);
   assert.equal(await status.getAttribute('data-can-join'), 'false');
   await until(() => sessions[0].closed, 2500);
+  assert.equal(await panel.count(), 0);
   await settle('#local-preview-status[data-can-join=true]', 6500);
   assert.equal(sockets, 1);
   assert.equal(sessions.length, 1);
 
   await joinVisible(2);
   assert.equal(await canvas.getAttribute('data-collision'), 'clear');
+  if (touchMode) {
+    await settle('#game[data-grounded=true]', 2500);
+    await delay(150);
+    assert.equal(sessions[1].peer.movement.filter(p => p.z < 12.49).length, 0);
+    assert.equal(await panel.locator('[data-held=true]').count(), 0);
+  }
   sessions[1].ws.close(1011, 'synthetic error');
   await settle('#local-preview-status[data-state=error]', 6500);
   assert.match(await status.innerText(), /disconnected unexpectedly/);
+  assert.equal(await panel.count(), 0);
+  assert.equal(await page.locator('#local-preview-touch').isVisible(), false);
+  assert.doesNotMatch(await page.locator('#local-preview-controls').innerText(), /touch pad/);
   await until(() => sessions[1].closed, 2500);
   assert.equal(sockets, 2);
   assert.equal(sessions.length, 2);
@@ -215,6 +287,7 @@ try {
     assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= 391 && box.y + box.height <= 720);
   }
   assert.equal(faults, 0);
+  if (touchMode) console.log('Mobile-emulated Local Preview: four direction controls, trusted touch, cancel, wall, fresh session and no gameplay writes.');
   console.log('Synthetic Local Preview: trusted joins, actual WebGL2 and grounded wall, local Leave, distinct upstream error, no automatic dial.');
 } finally {
   try {
