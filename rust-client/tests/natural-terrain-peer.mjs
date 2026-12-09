@@ -7,12 +7,16 @@ import { createDirectInteractivePeer, directInteractiveUsername } from './direct
 export const naturalTerrainPath = '/natural-terrain';
 export const oreTerrainPath = '/ore-terrain';
 export const netherTerrainPath = '/nether-terrain';
+export const masonryTerrainPath = '/masonry-terrain';
+export const woodTerrainPath = '/wood-terrain';
 export const naturalTerrainUsername = directInteractiveUsername;
 export const naturalCamera = Object.freeze({ position: Object.freeze([8.5, 1, 12.5]), yaw: 180, pitch: 0 });
 // Air, grass, sand, gravel, clay, diorite. Original registry IDs, not renderer colors.
 const naturalPalette = [0, 9, 118, 124, 6946, 4];
 const orePalette = [0, 9, 131, 132, 5307, 5308];
 const netherPalette = [0, 9, 6997, 6999, 7001, 32069];
+const masonryPalette = [0, 9, 14, 3368, 7754, 13480];
+const woodPalette = [0, 9, 18, 151, 222, 25];
 
 function varint(value) {
   const bytes = [];
@@ -24,7 +28,7 @@ function varint(value) {
 }
 
 export function fixtureNaturalColumn(kind = "natural") {
-  const palette = { natural: naturalPalette, ore: orePalette, nether: netherPalette }[kind];
+  const palette = { natural: naturalPalette, ore: orePalette, nether: netherPalette, masonry: masonryPalette, wood: woodPalette }[kind];
   assert.ok(palette, "unknown terrain fixture palette");
   const longs = Buffer.alloc(2048);
   let occupied = 0;
@@ -110,4 +114,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     assert.deepEqual([...packet.subarray(at - 11, at)], [0, 9, 0xd5, 0x36, 0xd7, 0x36, 0xd9, 0x36, 0xc5, 0xfa, 1]);
     assert.throws(() => fixtureNaturalColumn('unknown'), /unknown terrain fixture palette/);
   });
+  test('stonework and wood fixture palettes use independent exact wire bytes', () => {
+    for (const [kind, hex] of [
+      ['masonry', '00090ea81aca3ca869'],
+      ['wood', '0009129701de0119'],
+    ]) {
+      const packet = fixtureNaturalColumn(kind);
+      const storage = packet.length - 7 - 2 - 2048;
+      const palette = Buffer.from(hex, 'hex');
+      assert.deepEqual(packet.subarray(storage - palette.length, storage), palette);
+      assert.equal(packet.readInt16BE(storage - palette.length - 6), 280);
+      const band = packet.readBigUInt64BE(storage + (2 * 16 + 7) * 8);
+      assert.deepEqual([4, 6, 8, 10].map(x => Number((band >> BigInt(4*x)) & 15n)), [2, 3, 4, 5]);
+    }
+  });
+
 }
