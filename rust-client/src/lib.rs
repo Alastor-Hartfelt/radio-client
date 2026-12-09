@@ -155,3 +155,5 @@ pub mod equipment_wire;
 pub mod boss_bar_wire;
 pub mod scoreboard_wire;
 pub mod teams_wire;
+
+pub mod gameplay_notice_wire;

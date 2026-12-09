@@ -7,6 +7,7 @@ use crate::{
     command_tree_wire::{self, CommandTreeError},
     entity_metadata_wire::{self, EntityMetadataError},
     equipment_wire::{self, EquipmentError},
+    gameplay_notice_wire::{self, GameplayNoticeError},
     play_startup_wire::{self, PlayStartupError},
     system_chat_wire::{self, SystemChatError},
     scoreboard_wire::{self, ScoreboardWireError},
@@ -50,6 +51,7 @@ pub enum PlayError {
     Team(TeamError),
     EntityMetadata(EntityMetadataError),
     Equipment(EquipmentError),
+    GameplayNotice(GameplayNoticeError),
     Attributes(AttributeError),
     StartupMetadata(PlayStartupError),
     SystemChat(SystemChatError),
@@ -161,6 +163,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             system_chat_wire::discard_system_chat(payload).map_err(PlayError::SystemChat)?,
         entity_metadata_wire::SET_ENTITY_DATA_ID =>
             entity_metadata_wire::discard_entity_metadata(payload).map_err(PlayError::EntityMetadata)?,
+        gameplay_notice_wire::ANIMATE_ID | gameplay_notice_wire::TAKE_ITEM_ENTITY_ID =>
+            gameplay_notice_wire::discard_gameplay_notice(id, payload).map_err(PlayError::GameplayNotice)?,
         equipment_wire::PLAY_SET_EQUIPMENT_ID =>
             equipment_wire::validate_set_equipment(payload).map_err(PlayError::Equipment)?,
         boss_bar_wire::CLIENTBOUND_PLAY =>
