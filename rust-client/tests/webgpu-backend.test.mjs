@@ -592,3 +592,42 @@ test('vertex mirror leaves valid bytes on failed updates and drops on empty, lar
   assert.equal(writes().at(-1).floats, small.length, 'shared source did not establish caller-owned mirror');
   renderer.dispose();
 });
+
+test('successful clear reclaims large dormant vertices without disturbing failed frames or small reuse', async t => {
+  let failSubmit = false;
+  const { canvas, log } = fixture(t, { submitError: () => failSubmit });
+  const big = mesh(8_192);
+  const small = mesh(1);
+  const renderer = await makeWebGpuRenderer(canvas, () => big);
+  const vertexBuffers = () => log.buffers.filter(b => b.label === 'Radio preview vertices');
+  const old = vertexBuffers()[0];
+  assert.equal(old.size, 1024 * 1024);
+  renderer.replaceMesh(mesh(0));
+  assert.equal(old.destroyed, 0, 'no clear frame submitted yet');
+  failSubmit = true;
+  assert.throws(() => renderer.draw(uniforms(), 300, 150), /frame submit failure/);
+  assert.equal(old.destroyed, 0, 'failed clear does not retire resident vertices');
+  failSubmit = false;
+  renderer.replaceMesh(small);
+  renderer.draw(uniforms(), 300, 150);
+  assert.equal(log.passes.at(-1).bound, old, 'geometry resumed before a successful clear');
+  assert.equal(log.passes.at(-1).count, 3);
+
+  renderer.replaceMesh(mesh(0));
+  renderer.draw(uniforms(), 300, 150);
+  assert.equal(old.destroyed, 1, 'idle clear reclaims the old large allocation');
+  assert.equal(log.passes.at(-1).bound, null);
+  assert.equal(log.passes.at(-1).count, null);
+  renderer.replaceMesh(small);
+  renderer.draw(uniforms(), 300, 150);
+  assert.equal(vertexBuffers().length, 2);
+  const fresh = vertexBuffers()[1];
+  assert.ok(fresh.size < old.size);
+  assert.equal(log.passes.at(-1).bound, fresh);
+  assert.equal(log.passes.at(-1).count, 3);
+  renderer.replaceMesh(mesh(0));
+  renderer.draw(uniforms(), 300, 150);
+  assert.equal(fresh.destroyed, 0, 'small idle buffer stays reusable');
+  renderer.dispose();
+  assert.ok(vertexBuffers().every(b => b.destroyed === 1));
+});

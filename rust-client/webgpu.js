@@ -35,6 +35,9 @@ const VERTEX_FLOATS = 9;
 const FLOAT_BYTES = Float32Array.BYTES_PER_ELEMENT;
 // CPU mirrors are only for small, fixed-size, non-shared upload sources.
 const MAX_MIRRORED_VERTEX_FLOATS = 65_536;
+// A successfully cleared scene may stay idle indefinitely. Keep modest
+// allocations reusable, but do not pin a formerly large mesh on that page.
+const MAX_EMPTY_VERTEX_BYTES = 512 * 1024;
 const UNIFORM_FLOATS = 20;
 const STRIDE = VERTEX_FLOATS * Float32Array.BYTES_PER_ELEMENT;
 const UNIFORM_BYTES = UNIFORM_FLOATS * Float32Array.BYTES_PER_ELEMENT;
@@ -288,6 +291,12 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
       retire(depthTarget?.texture);
       retire(spareDepth?.texture);
       depthTarget = spareDepth = undefined;
+      if (capacity > MAX_EMPTY_VERTEX_BYTES) {
+        const previousVertices = vertexBuffer;
+        vertexBuffer = undefined;
+        capacity = 0;
+        retire(previousVertices);
+      }
     } else if (pendingDepth || reusedDepth) {
       // Change ownership only after a successful submit. Only two small
       // targets may coexist across frames; large sizes always retire prior depth.
