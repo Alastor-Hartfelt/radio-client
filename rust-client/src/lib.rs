@@ -72,3 +72,5 @@ pub mod interactions;
 pub mod interaction_ack;
 
 pub mod play_metadata;
+
+pub mod config_safety;
