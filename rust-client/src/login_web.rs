@@ -10,13 +10,15 @@ use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
     browser::{self, ActionTarget, FixtureAction, LiveGpuHooks, LiveTerrain},
+    browser_inventory::{InventorySwapControl, InventorySwapView},
     camera::Camera,
     direct_play::DirectPlay,
     direct_transport,
     interactions::{BlockFace, BlockHit, BlockPosition},
+    inventory_swap::InventorySwapError,
     light_cache::LightCache,
     loopback_fixture::{port as fixture_port, HOST},
-    offline_session::{OfflineSession, Phase, SceneUpdate},
+    offline_session::{OfflineSession, Phase, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     protocol::MAX_FRAME_BYTES,
     terrain_cache::TerrainCache,
@@ -29,6 +31,8 @@ use crate::{
 const WISP_FIXTURE_HOST: &str = "radio-fixture.invalid";
 const WISP_FIXTURE_PORT: u16 = 25565;
 const DEADLINE_MS: i32 = 5_000;
+const SWAP_SOURCE_SLOT: i16 = 9;
+const SWAP_HOTBAR_INDEX: u8 = 0;
 const MESSAGE_LIMIT: usize = MAX_FRAME_BYTES + 3;
 const MAX_BROWSER_BUFFER: usize = 2 * 1024 * 1024;
 const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
@@ -92,6 +96,9 @@ fn enqueue_wisp(outbox: &mut WispOutbox, bytes: &[u8]) -> Result<(), JsValue> {
 
 struct LiveProbe {
     gpu: Option<LiveGpuHooks>,
+    inventory_probe: bool,
+    inventory_armed: bool,
+    swap_control: Option<InventorySwapControl>,
     terrain: Rc<RefCell<LiveTerrain>>,
     started: bool,
     last_motion: Option<f64>,
@@ -104,6 +111,9 @@ impl LiveProbe {
     fn new() -> Result<Self, JsValue> {
         Ok(Self {
             gpu: None,
+            inventory_probe: false,
+            inventory_armed: false,
+            swap_control: None,
             terrain: Rc::new(RefCell::new(LiveTerrain {
                 cache: TerrainCache::new(4)
                     .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
@@ -172,6 +182,9 @@ impl Probe {
         self.done = true;
         if let Some(live) = self.live.as_ref() {
             live.terrain.borrow_mut().connected = false;
+            if let Some(control) = &live.swap_control {
+                let _ = control.update(InventorySwapView::Disconnected);
+            }
         }
         if let Some(timer) = self.timer.take() {
             self.window.clear_timeout_with_handle(timer);
@@ -358,6 +371,29 @@ impl Probe {
         Ok(())
     }
 
+    fn send_inventory_swap(&mut self) -> Result<(), JsValue> {
+        if self.done
+            || !self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.inventory_armed && live.started)
+        {
+            return Err(JsValue::from_str(
+                "synthetic inventory session is unavailable",
+            ));
+        }
+        let bytes = self
+            .engine
+            .session_mut()
+            .swap_fixture_hotbar(SWAP_SOURCE_SLOT, SWAP_HOTBAR_INDEX)
+            .map_err(|e| JsValue::from_str(&format!("fixture swap unavailable: {e:?}")))?;
+        if let Err(error) = self.send_session_frames(&bytes) {
+            self.engine.session_mut().disable_fixture_inventory_swaps();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn update_live(&mut self, probe: &Weak<RefCell<Self>>) -> Result<(), JsValue> {
         let Some(live) = self.live.as_mut() else {
             return Ok(());
@@ -443,6 +479,15 @@ impl Probe {
         let Some(spawn) = entry.position else {
             return Ok(());
         };
+        if live.inventory_probe && !live.inventory_armed {
+            self.engine
+                .session_mut()
+                .enable_fixture_inventory_swaps()
+                .map_err(|e| {
+                    JsValue::from_str(&format!("could not arm fixture inventory: {e:?}"))
+                })?;
+            live.inventory_armed = true;
+        }
         let revision = self.engine.session().position_revision();
         let camera =
             browser::camera_from_spawn(spawn.position, spawn.rotation.yaw, spawn.rotation.pitch)?;
@@ -484,6 +529,41 @@ impl Probe {
             )?;
             live.started = true;
             live.correction_revision = revision;
+            if live.inventory_probe {
+                let body = self
+                    .window
+                    .document()
+                    .and_then(|doc| doc.body())
+                    .ok_or_else(|| JsValue::from_str("fixture controls require a browser body"))?;
+                let socket = probe.clone();
+                live.swap_control = Some(InventorySwapControl::mount(&body, move || {
+                    let state = socket
+                        .upgrade()
+                        .ok_or_else(|| JsValue::from_str("fixture session closed"))?;
+                    let result = state.borrow_mut().send_inventory_swap();
+                    result
+                })?);
+            }
+        }
+        if let Some(control) = &live.swap_control {
+            let readiness = self
+                .engine
+                .session()
+                .check_fixture_hotbar_swap(SWAP_SOURCE_SLOT, SWAP_HOTBAR_INDEX);
+            let view = match readiness {
+                Ok(()) => InventorySwapView::Ready,
+                Err(SessionError::InventorySwap(InventorySwapError::MissingSnapshot)) => {
+                    InventorySwapView::Waiting
+                }
+                Err(SessionError::InventorySwap(InventorySwapError::WaitingForSnapshot)) => {
+                    InventorySwapView::Pending
+                }
+                Err(_) if self.engine.session().fixture_inventory_swap_pending() => {
+                    InventorySwapView::Pending
+                }
+                Err(_) => InventorySwapView::Unavailable,
+            };
+            control.update(view)?;
         }
         Ok(())
     }
@@ -693,7 +773,7 @@ pub fn probe_wisp_local_interactive(url: &str, username: &str) -> Result<Promise
 /// No public endpoints, account authentication, or real-world compatibility claim.
 #[wasm_bindgen]
 pub fn probe_eagler_local_interactive(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_direct_live(url, username, None)
+    local_direct_live(url, username, None, false)
 }
 
 /// Direct loopback Play using an explicitly initialized browser WebGPU
@@ -712,13 +792,22 @@ pub fn probe_eagler_local_interactive_webgpu(
             draw,
             upload: replace_mesh,
         }),
+        false,
     )
+}
+
+/// Opt in to one conservative, authoritative menu-0 test action. All other
+/// browser probes leave inventory swaps disabled.
+#[wasm_bindgen]
+pub fn probe_eagler_local_inventory(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(url, username, None, true)
 }
 
 fn local_direct_live(
     url: &str,
     username: &str,
     gpu: Option<LiveGpuHooks>,
+    inventory_probe: bool,
 ) -> Result<Promise, JsValue> {
     fixture_port(url)
         .ok_or_else(|| JsValue::from_str("direct fixture requires ws://127.0.0.1:<port>"))?;
@@ -729,6 +818,7 @@ fn local_direct_live(
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
     let mut live = LiveProbe::new()?;
     live.gpu = gpu;
+    live.inventory_probe = inventory_probe;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
     let socket = WebSocket::new(url)?;
     socket.set_binary_type(BinaryType::Arraybuffer);
