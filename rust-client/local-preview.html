@@ -26,7 +26,8 @@
     #game[data-mouse-look-active="true"] { cursor:grabbing; }
     #status { display:none; }
     #local-preview-notices { margin-block-start:1rem; padding:.75rem 1rem 0; border:1px solid #304464; border-radius:.65rem; }
-    #local-preview-notices h2 { font-size:1rem; margin:0; color:#b9ddd8; }
+    #local-preview-notices h2, #local-preview-players h2 { font-size:1rem; margin:0; color:#b9ddd8; }
+    #local-preview-players { margin-block-start:1rem; padding:.75rem 1rem 0; border:1px solid #304464; border-radius:.65rem; }
     #local-preview-inventory { margin-block-start:1rem; padding:.65rem 1rem; border:1px solid #304464; border-radius:.65rem; }
     #local-preview-inventory summary { min-block-size:2.75rem; align-content:center; cursor:pointer; font-weight:650; }
     #local-preview-inventory summary:focus-visible { outline:3px solid #fbd788; outline-offset:3px; }
@@ -57,6 +58,9 @@
         <p id="local-preview-inventory-status" class="detail">Waiting for inventory from the server.</p>
         <div id="local-preview-inventory-view"></div>
       </details>
+      <section id="local-preview-players" hidden aria-labelledby="local-preview-players-title">
+        <h2 id="local-preview-players-title">Nearby players</h2>
+      </section>
       <section id="local-preview-notices" hidden aria-labelledby="local-preview-notices-title">
         <h2 id="local-preview-notices-title">Server notices</h2>
       </section>
