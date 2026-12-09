@@ -1,6 +1,7 @@
 //! Synthetic Java 26.2 Login, Configuration and initial Play packet exchange.
 //! Does not implement authentication, full registries, world updates or gameplay.
 use crate::{
+    system_chat_wire,
     block_updates::{self, BlockMutation, BlockUpdateError},
     chunk_flow::{self, ChunkFlowError, ChunkPacer},
     chunk_wire::{CLIENTBOUND_CHUNK_WITH_LIGHT, CLIENTBOUND_LIGHT_UPDATE},
@@ -45,6 +46,7 @@ use crate::{
     terrain_view::ProjectionPolicy,
     world_sounds::{self, SoundEmitter, SoundError, SoundHolder},
 };
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -262,6 +264,54 @@ struct MiningAttempt {
     interrupted: bool,
 }
 
+pub(crate) const FIXTURE_CHAT_MAX_LINES: usize = 8;
+
+#[derive(Default)]
+struct FixtureSystemChat {
+    revision: u64,
+    lines: VecDeque<String>,
+    overlay: Option<String>,
+}
+
+impl FixtureSystemChat {
+    fn apply(&mut self, line: system_chat_wire::LiteralChatLine) {
+        match line.surface {
+            system_chat_wire::ChatSurface::Chat => {
+                if line.text.is_empty() {
+                    return;
+                }
+                if self.lines.len() == FIXTURE_CHAT_MAX_LINES {
+                    self.lines.pop_front();
+                }
+                self.lines.push_back(line.text);
+            }
+            system_chat_wire::ChatSurface::ActionBar => {
+                let next = (!line.text.is_empty()).then_some(line.text);
+                if self.overlay == next {
+                    return;
+                }
+                self.overlay = next;
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn reset(&mut self) {
+        self.lines.clear();
+        self.overlay = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+/// Borrowed committed view, never logged or persisted. The consumer must use
+/// text nodes, not interpret any string as a component or markup.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct FixtureChatSnapshot<'a> {
+    pub revision: u64,
+    pub lines: &'a VecDeque<String>,
+    pub overlay: Option<&'a str>,
+}
+
 #[derive(Default)]
 pub struct OfflineSession {
     pub phase: Phase,
@@ -284,6 +334,7 @@ pub struct OfflineSession {
     inventory_swap: InventorySwap,
     fixture_craft: FixtureCraft,
     fixture_sidebar: Option<FixtureSidebar>,
+    fixture_system_chat: Option<FixtureSystemChat>,
     fixture_pickup: bool,
     pickup_notice: Option<PickupNotice>,
     fixture_head_yaw: Option<Vec<(EntityLifetime, f32)>>,
@@ -439,6 +490,36 @@ impl OfflineSession {
         if let Some(sidebar) = self.fixture_sidebar.as_mut() {
             sidebar.model.clear();
             sidebar.revision = sidebar.revision.wrapping_add(1);
+        }
+    }
+
+    /// Explicitly opted-in synthetic Direct preview only; not player chat.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_system_chat(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh || self.fixture_system_chat.is_some() {
+            return Err(SessionError::WrongPhase);
+        }
+        self.fixture_system_chat = Some(FixtureSystemChat::default());
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn fixture_chat_snapshot(&self) -> Option<FixtureChatSnapshot<'_>> {
+        let chat = self.fixture_system_chat.as_ref()?;
+        Some(FixtureChatSnapshot {
+            revision: chat.revision,
+            lines: &chat.lines,
+            overlay: chat.overlay.as_deref(),
+        })
+    }
+
+    pub(crate) fn disconnect_fixture_system_chat(&mut self) {
+        self.fixture_system_chat = None;
+    }
+
+    fn reset_fixture_system_chat(&mut self) {
+        if let Some(chat) = self.fixture_system_chat.as_mut() {
+            chat.reset();
         }
     }
 
@@ -1126,6 +1207,7 @@ impl OfflineSession {
         bytes.extend(login::encode_login_start(name, uuid).map_err(SessionError::Login)?);
         self.readonly_inventory = None;
         self.disconnect_fixture_sidebar();
+        self.disconnect_fixture_system_chat();
         self.disconnect_fixture_pickup();
         self.disconnect_fixture_head_yaw();
         self.fixture_mining = FixtureMining::default();
@@ -1149,6 +1231,7 @@ impl OfflineSession {
             self.fixture_mining = FixtureMining::default();
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
+            self.disconnect_fixture_system_chat();
             self.disconnect_fixture_pickup();
             self.disconnect_fixture_head_yaw();
         }
@@ -1198,6 +1281,7 @@ impl OfflineSession {
             self.fixture_mining = FixtureMining::default();
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
+            self.disconnect_fixture_system_chat();
             self.disconnect_fixture_pickup();
             self.disconnect_fixture_head_yaw();
         }
@@ -1240,6 +1324,7 @@ impl OfflineSession {
         self.disconnect_fixture_readonly_inventory();
         self.discard_combat_observations();
         self.disconnect_fixture_sidebar();
+        self.disconnect_fixture_system_chat();
         self.disconnect_fixture_pickup();
         self.disconnect_fixture_head_yaw();
         self.play_bundle
@@ -1498,6 +1583,16 @@ impl OfflineSession {
             }
             TAKE_ITEM_ENTITY_ID if self.phase == Phase::Play && self.fixture_pickup => {
                 self.observe_fixture_pickup(&packet.payload)?;
+                return Ok(Vec::new());
+            }
+            system_chat_wire::SYSTEM_CHAT_ID | system_chat_wire::ACTION_BAR_ID
+                if self.phase == Phase::Play && self.fixture_system_chat.is_some() =>
+            {
+                let chat = system_chat_wire::decode_fixture_literal_chat(packet.id, &packet.payload)
+                    .map_err(|error| SessionError::Play(PlayError::SystemChat(error)))?;
+                if let (Some(state), Some(line)) = (self.fixture_system_chat.as_mut(), chat) {
+                    state.apply(line);
+                }
                 return Ok(Vec::new());
             }
             scoreboard_wire::SET_OBJECTIVE_ID
@@ -1776,6 +1871,7 @@ impl OfflineSession {
             }
             PlayPacket::Login(login) if self.phase == Phase::AwaitingPlayLogin => {
                 self.reset_fixture_sidebar();
+                self.reset_fixture_system_chat();
                 self.pickup_notice = None;
                 if let Some(notices) = self.fixture_head_yaw.as_mut() {
                     notices.clear();
@@ -1825,6 +1921,7 @@ impl OfflineSession {
                 // Preserve ordinary inventory, health, XP, and connection-side
                 // pacing/ack bookkeeping. Other keep bits do not affect this preview.
                 self.reset_fixture_sidebar();
+                self.reset_fixture_system_chat();
                 self.pickup_notice = None;
                 if let Some(notices) = self.fixture_head_yaw.as_mut() {
                     notices.clear();
@@ -3418,6 +3515,88 @@ mod tests {
         state.disconnect_fixture_readonly_inventory();
         assert!(state.readonly_inventory_view().is_none());
         assert_eq!(state.swap_fixture_hotbar(9, 0), Err(SessionError::FixtureInventoryReadonly));
+    }
+
+    #[test]
+    fn fixture_chat_is_bounded_committed_inbound_only_and_ephemeral() {
+        fn receive(s: &mut OfflineSession, id: i32, payload: &[u8]) -> Result<Vec<u8>, SessionError> {
+            s.step_direct_packet(Packet { id, payload: payload.to_vec() })
+        }
+
+        let chat = system_chat_wire::SYSTEM_CHAT_ID;
+        let bar = system_chat_wire::ACTION_BAR_ID;
+        let bundle = crate::play_bundle::BUNDLE_DELIMITER_ID;
+        let dimension = b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        let login = b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00";
+        let respawn = b"\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00";
+
+        let mut session = OfflineSession::default();
+        assert!(session.fixture_chat_snapshot().is_none());
+        session.arm_fixture_system_chat().unwrap();
+        assert_eq!(session.arm_fixture_system_chat(), Err(SessionError::WrongPhase));
+        session.begin_direct_configuration().unwrap();
+        receive(&mut session, 7, dimension).unwrap();
+        receive(&mut session, 3, &[]).unwrap();
+        session.enter_play().unwrap();
+        receive(&mut session, play::CLIENTBOUND_LOGIN, login).unwrap();
+        let joined = session.fixture_chat_snapshot().unwrap().revision;
+
+        assert!(receive(&mut session, bundle, &[]).unwrap().is_empty());
+        for i in 0..10u8 {
+            assert!(receive(&mut session, chat, &[8, 0, 1, b'0' + i, 0]).unwrap().is_empty());
+        }
+        assert!(receive(&mut session, chat, b"\x08\x00\x03bar\x01").unwrap().is_empty());
+        let before_commit = session.fixture_chat_snapshot().unwrap();
+        assert_eq!(before_commit.revision, joined);
+        assert!(before_commit.lines.is_empty());
+        assert_eq!(before_commit.overlay, None);
+        assert!(receive(&mut session, bundle, &[]).unwrap().is_empty());
+
+        let view = session.fixture_chat_snapshot().unwrap();
+        assert_eq!(view.lines.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["2", "3", "4", "5", "6", "7", "8", "9"]);
+        assert_eq!(view.overlay, Some("bar"));
+        let committed = view.revision;
+        // Structurally valid compound with a nonliteral field is inert.
+        assert!(receive(&mut session, bar, b"\x0a\x08\x00\x09translate\x00\x03key\x00").unwrap().is_empty());
+        assert_eq!(session.fixture_chat_snapshot().unwrap().revision, committed);
+        assert_eq!(session.fixture_chat_snapshot().unwrap().overlay, Some("bar"));
+
+        assert!(receive(&mut session, bar, b"\x08\x00\x04next").unwrap().is_empty());
+        assert_eq!(session.fixture_chat_snapshot().unwrap().overlay, Some("next"));
+        assert!(receive(&mut session, bar, b"\x08\x00\x00").unwrap().is_empty());
+        assert_eq!(session.fixture_chat_snapshot().unwrap().overlay, None);
+        assert!(receive(&mut session, chat, b"\x08\x00\x03new\x01").unwrap().is_empty());
+        assert!(receive(&mut session, play::CLIENTBOUND_RESPAWN, respawn).unwrap().is_empty());
+        let cleared = session.fixture_chat_snapshot().unwrap();
+        assert!(cleared.lines.is_empty());
+        assert_eq!(cleared.overlay, None);
+        assert_ne!(cleared.revision, committed);
+
+        assert!(receive(&mut session, bundle, &[]).unwrap().is_empty());
+        assert!(receive(&mut session, chat, b"\x08\x00\x01X\x00").unwrap().is_empty());
+        assert!(receive(&mut session, bar, b"\x08\x00\x04bad").unwrap().is_empty());
+        assert!(session.fixture_chat_snapshot().unwrap().lines.is_empty());
+        assert!(receive(&mut session, bundle, &[]).is_err());
+        assert_eq!(session.phase, Phase::Stopped);
+        assert!(session.fixture_chat_snapshot().is_none());
+
+        let mut ordinary = OfflineSession { phase: Phase::Play, ..Default::default() };
+        assert!(receive(&mut ordinary, chat, b"\x08\x00\x01X\x00").unwrap().is_empty());
+        assert!(receive(&mut ordinary, bar, b"\x08\x00\x01X").unwrap().is_empty());
+        assert!(ordinary.fixture_chat_snapshot().is_none());
+        assert_eq!(ordinary.arm_fixture_system_chat(), Err(SessionError::WrongPhase));
+
+        let mut raw = OfflineSession::default();
+        raw.arm_fixture_system_chat().unwrap();
+        raw.begin("127.0.0.1", 25565, "Radio", [0x5a; 16]).unwrap();
+        assert!(raw.fixture_chat_snapshot().is_none());
+
+        let mut closed = OfflineSession::default();
+        closed.arm_fixture_system_chat().unwrap();
+        closed.begin_direct_configuration().unwrap();
+        closed.finish_play_input().unwrap();
+        assert!(closed.fixture_chat_snapshot().is_none());
     }
 
     #[test]
