@@ -14,6 +14,7 @@ use crate::{
     equipment_wire::{self, EquipmentError},
     gameplay_notice_wire::{self, GameplayNoticeError},
     mob_effect_wire::{self, MobEffectWireError},
+    map_data_wire::{self, MapDataWireError},
     passengers_wire::{self, PassengerWireError},
     play_startup_wire::{self, PlayStartupError},
     play_metadata::{self, PlayMetadataError},
@@ -71,6 +72,7 @@ pub enum PlayError {
     Attributes(AttributeError),
     Advancement(AdvancementWireError),
     TrackingNotice(TrackingNoticeError),
+    MapData(MapDataWireError),
     StartupMetadata(PlayStartupError),
     BorderDelta(PlayMetadataError),
     SystemChat(SystemChatError),
@@ -220,6 +222,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             player_info_wire::validate_player_info_remove(payload).map_err(PlayError::PlayerInfo)?,
         tracking_notice_wire::BLOCK_DESTRUCTION_ID | tracking_notice_wire::PROJECTILE_POWER_ID =>
             tracking_notice_wire::discard_tracking_notice(id, payload).map_err(PlayError::TrackingNotice)?,
+        map_data_wire::MAP_ITEM_DATA_ID =>
+            map_data_wire::discard_map_item_data(payload).map_err(PlayError::MapData)?,
         advancement_wire::UPDATE_ADVANCEMENTS_ID =>
             advancement_wire::discard_update_advancements(payload).map_err(PlayError::Advancement)?,
         recipe_sync_wire::RECIPE_BOOK_ADD_ID =>
