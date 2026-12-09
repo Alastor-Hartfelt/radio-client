@@ -130,6 +130,9 @@ fn exposed_span(own: [u8; 2], neighbor: Option<[u8; 2]>, direction: usize) -> Op
 /// or real unverified block shapes are drawn.
 pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
     let mut faces = Vec::new();
+    let Some(own_section) = world.section(section) else {
+        return faces;
+    };
     let [sx, sy, sz] = section;
     let Some(ox) = sx.checked_mul(16) else {
         return faces;
@@ -144,8 +147,7 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
         for z in 0..16 {
             for x in 0..16 {
                 let position = [ox + x, oy + y, oz + z];
-                let [px, py, pz] = position;
-                let state = world.block(px, py, pz);
+                let state = own_section[(y * 256 + z * 16 + x) as usize];
                 let Some(own) = solid_span(state) else {
                     continue;
                 };
@@ -173,6 +175,20 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
 mod tests {
     use super::*;
     use crate::geometry::triangles;
+
+    #[test]
+    fn empty_high_sections_skip_scanning_without_changing_boundary_visibility() {
+        let mut w = World::default();
+        w.set_block(-1, -1, 15, 1);
+        w.set_block(-1, 0, 15, 1);
+        assert!(mesh_section(&w, [-1, 19, 0]).is_empty());
+        assert!(mesh_section(&w, [-1, -4, 0]).is_empty());
+        assert_eq!(mesh_section(&w, [-1, -1, 0]).len(), 5);
+        assert_eq!(mesh_section(&w, [-1, 0, 0]).len(), 5);
+        w.set_block(-1, 0, 15, 0);
+        assert!(mesh_section(&w, [-1, 0, 0]).is_empty());
+        assert_eq!(mesh_section(&w, [-1, -1, 0]).len(), 6);
+    }
 
     #[test]
     fn culls_shared_faces() {

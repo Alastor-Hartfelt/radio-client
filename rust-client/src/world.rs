@@ -24,6 +24,12 @@ impl World {
         if state == AIR && !self.sections.contains_key(&key) { return; }
         self.sections.entry(key).or_insert_with(|| Box::new([AIR;4096]))[i]=state;
     }
+    /// A missing section is implicit air. Meshing can skip it without 4,096
+    /// individual World lookups, but collision uses column residency instead.
+    pub(crate) fn section(&self, [x, y, z]: [i32; 3]) -> Option<&[BlockState; 4096]> {
+        self.sections.get(&(x, y, z)).map(Box::as_ref)
+    }
+
     pub(crate) fn section_blocks(&self) -> impl Iterator<Item = ([i32; 3], &[BlockState; 4096])> {
         self.sections.iter().map(|(&(x, y, z), blocks)| ([x, y, z], blocks.as_ref()))
     }
