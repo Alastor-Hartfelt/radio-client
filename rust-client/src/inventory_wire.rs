@@ -218,6 +218,7 @@ const MAX_TEXT_BYTES: usize = 16 * 1024;
 const ENCHANTMENTS_COMPONENT: i32 = 13;
 const REPAIR_COST_COMPONENT: i32 = 19;
 const STORED_ENCHANTMENTS_COMPONENT: i32 = 42;
+const DYED_COLOR_COMPONENT: i32 = 44;
 const POTION_CONTENTS_COMPONENT: i32 = 51;
 const POTION_REFERENCE_COUNT: i32 = 46;
 const MOB_EFFECT_REFERENCE_COUNT: i32 = 40;
@@ -239,6 +240,7 @@ pub enum StackReceiptError {
     UnsupportedComponents,
     InvalidDamage,
     InvalidRepairCost,
+    InvalidDyedColor,
     InvalidText,
     InvalidLoreCount,
     InvalidEnchantmentCount,
@@ -308,6 +310,15 @@ pub(crate) fn validate_received_stack_prefix(bytes: &[u8]) -> Result<&[u8], Stac
                 // the producer saturates there. Do not compute or change cost.
                 if input.varint()? < 0 {
                     return Err(InvalidRepairCost);
+                }
+            }
+            DYED_COLOR_COMPONENT => {
+                // Mojang 26.2 DyeRecipe.assemble sets DYED_COLOR using
+                // DyedItemColor.applyDyes (ARGB with alpha 0). The stream
+                // codec uses BE INT, unlike the persistent RGB color codec.
+                // Keep the vanilla 24-bit subset; do not apply or show tint.
+                if input.take(4)?[0] != 0 {
+                    return Err(InvalidDyedColor);
                 }
             }
             POTION_CONTENTS_COMPONENT => input.potion_contents()?,
@@ -1098,6 +1109,61 @@ mod tests {
         assert_eq!(
             decode_clientbound(CLIENTBOUND_CONTAINER_CONTENT, &content),
             Err(InventoryError::UnsupportedComponents)
+        );
+    }
+
+    #[test]
+    fn stock_dyed_leather_receipt_is_bounded_exact_and_readonly() {
+        // Mojang 26.2 SHA-1 2dc72797acbc1b63fc16a11c4ac393605f453754,
+        // leather_helmet_dyed recipe + DyeColor.RED and DyedItemColor.applyDyes.
+        // Fresh leather helmet 982, one dye, 0x00b02e26.
+        const HELMET: &[u8] = &[1, 0xd6, 7, 1, 0, 44, 0, 0xb0, 0x2e, 0x26];
+        let mut tagged = HELMET.to_vec();
+        tagged.extend([0x5a, 0xff]);
+        assert_eq!(validate_received_stack_prefix(&tagged), Ok(HELMET));
+        for end in 0..HELMET.len() {
+            assert_eq!(
+                validate_received_stack_prefix(&HELMET[..end]),
+                Err(StackReceiptError::Incomplete)
+            );
+        }
+        assert_eq!(
+            decode_clientbound(CLIENTBOUND_CURSOR_ITEM, HELMET),
+            Err(InventoryError::UnsupportedComponents)
+        );
+
+        let mut inventory = ReadonlyInventory::default();
+        inventory
+            .observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(5))
+            .unwrap();
+        let mut correction = vec![39]; // Dedicated player inventory raw head slot.
+        correction.extend(HELMET);
+        inventory
+            .observe(CLIENTBOUND_PLAYER_INVENTORY, &correction)
+            .unwrap();
+        let prior = inventory.view().unwrap();
+        assert_eq!(
+            prior.equipment[0],
+            ReadonlySlot {
+                count: 1,
+                has_components: true
+            }
+        );
+        assert_eq!(prior.revision, 5);
+        correction[7] = 0xff;
+        assert_eq!(
+            inventory.observe(CLIENTBOUND_PLAYER_INVENTORY, &correction),
+            Err(ReadonlyInventoryError::Stack(
+                StackReceiptError::InvalidDyedColor
+            ))
+        );
+        assert_eq!(inventory.view(), Some(prior));
+        assert_eq!(
+            &*inventory.snapshot.as_ref().unwrap().slots[5]
+                .as_ref()
+                .unwrap()
+                .wire,
+            HELMET
         );
     }
 

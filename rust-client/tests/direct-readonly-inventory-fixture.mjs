@@ -130,6 +130,7 @@ try {
     const gear = label => equipment.getByRole('listitem').filter({ hasText: new RegExp(`^${label}:`) });
     assert.equal(await equipment.getByRole('listitem').count(), 5);
     assert.equal(await gear('Offhand').textContent(), 'Offhand: empty');
+    const headTextColor = await gear('Head').evaluate(node => getComputedStyle(node).color);
 
     if (route === routes[1]) {
       const beforeInvalid = received.length;
@@ -176,7 +177,7 @@ try {
       assert.doesNotMatch(await panel.textContent(), /X|959/, 'wire names and item IDs never surface in the report');
       // Exact raw player inventory indices (not equipment packet ordinals):
       // main inventory 35, head 39, offhand 40, and internal-only body 41.
-      const helmet = Buffer.from('01e20701000307', 'hex'); // iron helmet with DAMAGE 7
+      const helmet = Buffer.from('01d60701002c00b02e26', 'hex'); // Stock red-dyed leather helmet.
       const beforeGear = received.length;
       peer.sendPlay(playerSlot(39, helmet));
       peer.sendPlay(playerSlot(40, sword));
@@ -186,6 +187,8 @@ try {
       await until(() => peer.keepAliveReplies === 6, 'dedicated corrections did not reach heartbeat');
       assert.deepEqual(received.slice(beforeGear).map(body => body[0]), [0x1c]);
       assert.equal(await gear('Head').textContent(), 'Head: 1 item, with components');
+      assert.equal(await gear('Head').evaluate(node => getComputedStyle(node).color), headTextColor,
+        'read-only inventory must not apply item dye to the panel');
       assert.equal(await gear('Chest').textContent(), 'Chest: empty');
       assert.equal(await gear('Offhand').textContent(), 'Offhand: 1 item, with components');
       assert.equal(await row(1).textContent(), 'Slot 1: 3 items');
@@ -198,7 +201,7 @@ try {
       assert.equal(await gear('Offhand').textContent(), 'Offhand: empty');
       assert.match(await panel.locator('output').textContent(),
         /revision 3 · 4 occupied slots · 2 with components · 11 items · cursor 1/);
-      assert.doesNotMatch(await panel.textContent(), /1274|994|959|X/);
+      assert.doesNotMatch(await panel.textContent(), /1274|982|959|[Bb]02[Ee]26|11546150|X/);
       assert.deepEqual(received.slice(beforeGear).map(body => body[0]), [0x1c, 0x1c]);
       const beforePotion = received.length;
       peer.sendPlay(playerSlot(8, healing));
@@ -220,7 +223,7 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, accepts retained enchantment, stored-enchantment, repair-cost, and potion patches, shows armor/offhand corrections, and rejects malformed snapshots.');
+  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, accepts retained enchantment, stored-enchantment, repair-cost, potion, and dyed-leather patches, shows armor/offhand corrections, and rejects malformed snapshots.');
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
