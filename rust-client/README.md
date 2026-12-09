@@ -14,6 +14,25 @@ Chromium also exercises protocol 776 login and configuration over local syntheti
 
 Radio's [checked-in deployment artifact](https://github.com/Alastor-Hartfelt/radio-client/blob/6db624363f11ea7dcbdeae77cedb5d516255798b/docs/26.2-source-build.md#L67-L77) has separate transports: [Wispcraft's Wisp v1 Java TCP route](https://github.com/MercuryWorkshop/wispcraft/blob/64077e47dcb7dac3295cd4c5aa72a2750c5b2a4b/src/connection/epoxy.ts#L18-L35) and regular EaglerX over the [native WebSocket](https://github.com/Alastor-Hartfelt/radio-client/blob/6db624363f11ea7dcbdeae77cedb5d516255798b/build.py#L212-L225). The raw relay remains a test adapter, not evidence of either production route. Direct EaglerX uses its own message framing. The independent v5 no-auth loopback now advances through unframed Configuration, Play spawn, and a rendered terrain column. It rejects TCP-prefixed and coalesced Java packets and handles bounded opaque Eagler addon sidebands without acting on them. The one-column capture closes before local keyboard collision. A separate sustained browser fixture sends movement and collision flags on the open socket, answers signed keepalives, unloads and reloads terrain, and joins again after a normal close. Both use synthetic peers; original-client negotiation, authentication, and real-server compatibility remain unverified. The Wisp probe contacts only loopback and requests a fixed synthetic destination.
 
+
+### Browser capabilities
+
+The WebGL2 loopback branch exercises real Chromium pixels and an explicitly armed
+menu-0 swap. The displayed hotbar does not change until a newer authoritative
+full snapshot arrives; a foreign screen disables the action. This is not general
+inventory or crafting compatibility.
+
+The direct Play probe can also upload and replace its mesh through a WebGPU
+backend, including clearing the canvas when a chunk unloads. Pinned CI checks the
+Rust/Wasm callback handoff, JavaScript device lifecycle with a mock, and startup
+fallback to real WebGL2. That does **not** verify native WebGPU pixels. Run
+`npm run test:webgpu` on a compatible Chromium host to require actual WebGPU
+rendering. A device lost after startup needs a reload; no mid-session migration
+is claimed.
+
+The bounded vertical contact solver is tested in Rust against slabs and unloaded
+regions. It is not yet wired into live browser gravity or jumping.
+
 ## Build and test the preview
 
 From `rust-client`, with Rust, Node and Python installed:
