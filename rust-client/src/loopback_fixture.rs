@@ -19,14 +19,21 @@ pub fn port(url: &str) -> Option<u16> {
 /// The combined preview derives a single fixed WS endpoint from the
 /// browser's canonical page URL, never from user input or runtime settings.
 pub(crate) fn combined_target_from_href(href: &str) -> Option<String> {
-    let raw_port = href
-        .strip_prefix("http://127.0.0.1:")?
-        .strip_suffix("/local-play.html")?;
+    fixed_page_target(href, "/local-play.html", "/local-direct-play")
+}
+
+pub(crate) fn craft_target_from_href(href: &str) -> Option<String> {
+    fixed_page_target(href, "/local-craft.html", "/local-direct-craft")
+}
+
+// Paths come only from the two wrappers above, never from browser input.
+fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
+    let raw_port = href.strip_prefix("http://127.0.0.1:")?.strip_suffix(page)?;
     let port = raw_port.parse::<u16>().ok()?;
     if port == 0 || port.to_string() != raw_port {
         return None;
     }
-    Some(format!("ws://127.0.0.1:{port}/local-direct-play"))
+    Some(format!("ws://127.0.0.1:{port}{target}"))
 }
 
 #[cfg(test)]
@@ -52,6 +59,31 @@ mod tests {
             "http://127.0.0.1:41767/local-play.html#elsewhere",
         ] {
             assert_eq!(combined_target_from_href(href), None, "{href}");
+        }
+    }
+
+    #[test]
+    fn crafting_page_routes_only_to_its_fixed_same_origin_peer() {
+        for port in [1, 41767, 65535] {
+            let href = format!("http://127.0.0.1:{port}/local-craft.html");
+            let expected = format!("ws://127.0.0.1:{port}/local-direct-craft");
+            assert_eq!(craft_target_from_href(&href).as_deref(), Some(expected.as_str()));
+            assert_eq!(combined_target_from_href(&href), None);
+        }
+        for href in [
+            "http://127.0.0.1/local-craft.html",
+            "http://127.0.0.1:+1/local-craft.html",
+            "http://127.0.0.1:001/local-craft.html",
+            "http://127.0.0.1:0/local-craft.html",
+            "http://127.0.0.1:65536/local-craft.html",
+            "http://localhost:41767/local-craft.html",
+            "https://127.0.0.1:41767/local-craft.html",
+            "http://127.0.0.1:41767/local-play.html",
+            "http://127.0.0.1:41767/other/local-craft.html",
+            "http://127.0.0.1:41767/local-craft.html?name=Radio",
+            "http://127.0.0.1:41767/local-craft.html#other",
+        ] {
+            assert_eq!(craft_target_from_href(href), None, "{href}");
         }
     }
 
