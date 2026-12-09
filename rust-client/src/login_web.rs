@@ -9,7 +9,7 @@ use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
-    browser::{self, ActionTarget, FixtureAction, LiveTerrain},
+    browser::{self, ActionTarget, FixtureAction, LiveGpuHooks, LiveTerrain},
     camera::Camera,
     direct_play::DirectPlay,
     direct_transport,
@@ -91,6 +91,7 @@ fn enqueue_wisp(outbox: &mut WispOutbox, bytes: &[u8]) -> Result<(), JsValue> {
 }
 
 struct LiveProbe {
+    gpu: Option<LiveGpuHooks>,
     terrain: Rc<RefCell<LiveTerrain>>,
     started: bool,
     last_motion: Option<f64>,
@@ -102,6 +103,7 @@ struct LiveProbe {
 impl LiveProbe {
     fn new() -> Result<Self, JsValue> {
         Ok(Self {
+            gpu: None,
             terrain: Rc::new(RefCell::new(LiveTerrain {
                 cache: TerrainCache::new(4)
                     .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
@@ -452,7 +454,7 @@ impl Probe {
             let weak_action = probe.clone();
             let weak_selection = probe.clone();
             browser::start_live_fixture(
-                None,
+                live.gpu.take(),
                 Rc::clone(&live.terrain),
                 camera,
                 Box::new(move |time, camera, collided| {
@@ -691,6 +693,33 @@ pub fn probe_wisp_local_interactive(url: &str, username: &str) -> Result<Promise
 /// No public endpoints, account authentication, or real-world compatibility claim.
 #[wasm_bindgen]
 pub fn probe_eagler_local_interactive(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(url, username, None)
+}
+
+/// Direct loopback Play using an explicitly initialized browser WebGPU
+/// backend. Choose the ordinary probe when WebGPU startup is unavailable.
+#[wasm_bindgen]
+pub fn probe_eagler_local_interactive_webgpu(
+    url: &str,
+    username: &str,
+    draw: Function,
+    replace_mesh: Function,
+) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        Some(LiveGpuHooks {
+            draw,
+            upload: replace_mesh,
+        }),
+    )
+}
+
+fn local_direct_live(
+    url: &str,
+    username: &str,
+    gpu: Option<LiveGpuHooks>,
+) -> Result<Promise, JsValue> {
     fixture_port(url)
         .ok_or_else(|| JsValue::from_str("direct fixture requires ws://127.0.0.1:<port>"))?;
     let mut session = DirectPlay::new_live(username)
@@ -698,7 +727,8 @@ pub fn probe_eagler_local_interactive(url: &str, username: &str) -> Result<Promi
     let first = session
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
-    let live = LiveProbe::new()?;
+    let mut live = LiveProbe::new()?;
+    live.gpu = gpu;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
     let socket = WebSocket::new(url)?;
     socket.set_binary_type(BinaryType::Arraybuffer);
