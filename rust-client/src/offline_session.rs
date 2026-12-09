@@ -2540,7 +2540,7 @@ mod tests {
         let (mut state, hit) = fixture_table_test_setup();
         mining_inventory(&mut state, false);
         state.encode_fixture_table_use(hit, 5310).unwrap();
-        feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, b"\x01\x0c\x08\x00\x05Craft");
+        feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, b"\x65\x0c\x08\x00\x05Craft"); // 101 is outside the stock counter.
         assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::NotConfirmed);
         feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, FIXTURE_TABLE_OPEN);
         assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::NotConfirmed);
@@ -2557,6 +2557,96 @@ mod tests {
         feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[1]); // Open before ACK also valid.
         feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, FIXTURE_TABLE_OPEN);
         assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::NotConfirmed);
+    }
+
+
+    fn table_menu_open_fields(id: u8) -> [u8; 10] {
+        [id, 12, 8, 0, 5, b'C', b'r', b'a', b'f', b't']
+    }
+
+    fn table_menu_stock(id: u8, revision: u8, filled: bool, picked: bool) -> Vec<u8> {
+        let mut fields = vec![id, revision, 46];
+        for slot in 0..46 {
+            match slot {
+                0 if filled => fields.extend([4, 63, 0, 0]),
+                5 if filled => fields.extend([1, 0xa1, 1, 0, 0]),
+                10 => fields.extend([if filled || picked { 1 } else { 2 }, 0xa1, 1, 0, 0]),
+                _ => fields.push(0),
+            }
+        }
+        if picked {
+            fields.extend([4, 63, 0, 0]);
+        } else {
+            fields.push(0);
+        }
+        fields
+    }
+
+    #[test]
+    fn fixture_table_stock_id_follows_every_command_and_full_snapshot() {
+        for id in [1, 100] {
+            let (mut state, hit) = fixture_table_test_setup();
+            mining_inventory(&mut state, false);
+            state.encode_fixture_table_use(hit, 5310).unwrap();
+            feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, &table_menu_open_fields(id));
+            assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::WaitingForSnapshot);
+            feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+                &table_menu_stock(id, 1, false, false));
+            assert_eq!(state.fixture_craft().snapshot().unwrap().container_id, i32::from(id));
+            assert_eq!(state.fill_fixture_recipe().unwrap(), [4, 0x27, id, 7, 0]);
+            feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+                &table_menu_stock(id, 2, true, false));
+            let pickup = state.pickup_fixture_craft_output().unwrap();
+            let (body, consumed) = decode_uncompressed_frame(&pickup).unwrap();
+            assert_eq!(consumed, pickup.len());
+            assert_eq!(&body[..3], &[0x12, id, 2]); // Click Container scopes slot zero to this menu.
+            assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::PickupPending);
+            feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+                &table_menu_stock(id, 3, false, true));
+            assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::PickupConfirmed);
+            assert_eq!(state.fixture_craft().pickup_cursor().unwrap().count, 4);
+            feed_swap_fixture(&mut state, CLIENTBOUND_CONTAINER_CLOSE, &[id]);
+            assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::Closed);
+            feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, &table_menu_open_fields(id));
+            assert!(state.fixture_craft().pickup_cursor().is_none());
+            assert!(state.pickup_fixture_craft_output().is_err());
+        }
+    }
+
+    #[test]
+    fn fixture_table_foreign_or_wrapped_id_cannot_confirm_or_retire_as_owner() {
+        for foreign in [inventory_wire::CLIENTBOUND_CONTAINER_CONTENT, CLIENTBOUND_CONTAINER_CLOSE, CLIENTBOUND_OPEN_SCREEN] {
+            let (mut state, hit) = fixture_table_test_setup();
+            mining_inventory(&mut state, false);
+            state.encode_fixture_table_use(hit, 5310).unwrap();
+            feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, &table_menu_open_fields(100));
+            feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+                &table_menu_stock(100, 1, false, false));
+            state.fill_fixture_recipe().unwrap();
+            feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+                &table_menu_stock(100, 2, true, false));
+            state.pickup_fixture_craft_output().unwrap();
+            // 1 would be the wrapped successor of 100, not the currently bound menu.
+            let wrong = match foreign {
+                inventory_wire::CLIENTBOUND_CONTAINER_CONTENT => table_menu_stock(1, 3, false, true),
+                CLIENTBOUND_CONTAINER_CLOSE => vec![1],
+                _ => table_menu_open_fields(1).to_vec(),
+            };
+            feed_swap_fixture(&mut state, foreign, &wrong);
+            assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::NotConfirmed);
+            feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+                &table_menu_stock(100, 3, false, true));
+            assert!(state.fixture_craft().pickup_cursor().is_none());
+            assert!(state.pickup_fixture_craft_output().is_err());
+        }
+
+        let mut legacy = OfflineSession::default();
+        legacy.arm_fixture_craft_pickup().unwrap();
+        legacy.begin_direct_configuration().unwrap();
+        let mut legacy = respawn_test_configure(legacy);
+        feed_swap_fixture(&mut legacy, CLIENTBOUND_OPEN_SCREEN, &table_menu_open_fields(1));
+        assert_eq!(legacy.fixture_craft().status(), FixtureCraftStatus::NotConfirmed);
+        assert!(legacy.fixture_craft().snapshot().is_none());
     }
 
     fn respawn_test_teleport(flags: u32) -> Vec<u8> {
