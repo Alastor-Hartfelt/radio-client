@@ -620,3 +620,29 @@ The server's readback packet is an explicit fixture publication, not
 evidence that arbitrary servers echo a held-slot change. The wrapper
 again did not observe a normal upstream close. This witness does not
 verify general Survival play, equipment edits, durability, or pickup.
+
+## One native Direct Survival stone break after an early abort
+
+The separate exact local operator loads a prepared Survival lane with an
+undamaged stone pickaxe selected on the server. One trusted early release
+sends START, a swing, then ABORT. The independent pinned server's first
+next-tick census verifies the target is still stone and the inventory is
+unchanged. The next fresh hold waits for the matching START acknowledgment
+before accruing its client-side 600 ms continuation. In packaged Chromium
+the observed acknowledgment to FINISH took about 628 ms. The server was
+not used to certify the timing rule.
+
+The independent server ran the ordinary native break, with no fixture
+block replacement or acknowledgment. Its next-tick census found only the
+designated lower stone had become AIR and the complete inventory was
+unchanged. The upper opening started as AIR and remained unchanged.
+Chromium waited for both the final acknowledgment and exact AIR before
+allowing fresh passage, observed 13,342 changed pixels at the original
+camera, and crossed the gap in nine grounded movement updates on the
+same socket. Synthetic browser tests exercise both ACK-first and
+AIR-first delivery and verify that holding before START acknowledgment
+does not count toward completion.
+
+The native proxy close was not normal. This result covers exactly one
+controlled Survival break. It does not verify durability, drops, loot,
+general combat, player-authenticated servers, or a stable release.
