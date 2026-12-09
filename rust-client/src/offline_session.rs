@@ -2197,4 +2197,16 @@ mod tests {
             assert!(state.take_combat_observations().is_empty());
         }
     }
+
+    #[test]
+    fn server_presentation_validation_does_not_bypass_play_phase() {
+        let body = [0x62, 1, 0]; // clear sidebar: valid only after the Play join.
+        let mut state = begin();
+        state.step(&login_finished()).unwrap();
+        state.step(&[1, 3]).unwrap();
+        state.enter_play().unwrap();
+        let input = state.encode_body(&body).unwrap();
+        assert_eq!(state.step(&input), Err(SessionError::WrongPhase));
+        assert_eq!(state.phase, Phase::Stopped);
+    }
 }
