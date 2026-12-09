@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { get } from 'node:http';
 import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -62,8 +63,20 @@ test('exact loopback page forwards binary only and never launders an upstream fa
       assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
       assert.match(response.headers.get('content-security-policy'), /connect-src http:\/\/127\.0\.0\.1:\d+\/pkg\/radio_rust_web_bg\.wasm ws:\/\/127\.0\.0\.1:\d+\/local-direct-preview;/);
     }
+    // Exact request-target tests must not rely on fetch's URL
+    // serialization, which can remove an empty query on Node 22.
+    function rawStatus(path) {
+      return new Promise((resolve, reject) => {
+        get({ host: page.hostname, port: page.port, path, agent: false }, response => {
+          response.resume();
+          response.once('end', () => resolve(response.statusCode));
+          response.once('error', reject);
+        }).once('error', reject);
+      });
+    }
+    assert.equal(await rawStatus('/local-preview.html'), 200);
     for (const path of ['/', '/index.html', '/local-preview.html?', '/local-preview.js?x=1', '/local-direct-preview']) {
-      assert.equal((await fetch(new URL(path, page))).status, 404);
+      assert.equal(await rawStatus(path), 404, 'exact request-target ' + path);
     }
     assert.equal((await fetch(page, { headers: { Origin: 'http://127.0.0.1:1' } })).status, 403);
     assert.equal(requests, 0, 'loading packaged files must not dial the proxy');
