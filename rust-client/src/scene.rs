@@ -451,6 +451,7 @@ fn network_color(state: u32) -> [f32; 3] {
                     crate::block_registry::PlantKind::Cornflower => [0.29, 0.39, 0.81],
                 },
                 ShapeMaterial::SoulSand => [0.47, 0.35, 0.30],
+                ShapeMaterial::OakDoor => [0.79, 0.55, 0.29], // original, untextured oak
                 _ => [0.75, 0.36, 0.75],
             },
             _ => [0.75, 0.36, 0.75],

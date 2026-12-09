@@ -1,5 +1,5 @@
 use crate::{
-    block_registry::{full_terrain_material, glass_kind, leaf_state, plant_kind, water_state},
+    block_registry::{full_terrain_material, glass_kind, leaf_state, oak_door_state, plant_kind, water_state},
     block_shapes::{lookup_block_shape, ShapeLookup},
     terrain_view::unverified_raw_state,
     world::{BlockState, World},
@@ -27,8 +27,15 @@ impl MeshFace {
     pub fn light_position(self) -> [i32; 3] {
         let direction = self.face.direction;
         let position = self.face.position;
+        let door_cut = match (self.surface, direction) {
+            (FaceSurface::OakDoor(bounds), 0) => bounds[1] != CELL_Y,
+            (FaceSurface::OakDoor(bounds), 1) => bounds[0] != 0,
+            (FaceSurface::OakDoor(bounds), 4) => bounds[3] != CELL_Y,
+            (FaceSurface::OakDoor(bounds), 5) => bounds[2] != 0,
+            _ => false,
+        };
         if matches!(self.surface, FaceSurface::CrossedPlant | FaceSurface::WaterSurface(_)) ||
-            (direction == 2 && self.y[1] != CELL_Y) || (direction == 3 && self.y[0] != 0)
+            door_cut || (direction == 2 && self.y[1] != CELL_Y) || (direction == 3 && self.y[0] != 0)
         {
             position
         } else {
@@ -48,6 +55,9 @@ pub enum FaceSurface {
     LeafCutout,
     CrossedPlant,
     WaterSurface(u8),
+    /// An opaque thin leaf; unlike a full cube it contributes no whole-cell
+    /// neighbor occlusion. X min/max then Z min/max in sixteenths.
+    OakDoor([u8; 4]),
 }
 
 impl FaceSurface {
@@ -109,6 +119,7 @@ fn solid_span(state: BlockState) -> Option<[u8; 2]> {
         // Explicit local full-block preview material IDs, not raw registry IDs.
         1..=5 => Some([0, CELL_Y]),
         _ if full_terrain_material(state).is_some() => Some([0, CELL_Y]),
+        _ if oak_door_state(state).is_some() => None,
         // Explicit fallback storage policy, not a declaration about the raw
         // Minecraft state's real collision shape, opacity, or materials.
         _ if unverified_raw_state(state).is_some() => Some([0, CELL_Y]),
@@ -126,6 +137,15 @@ fn solid_span(state: BlockState) -> Option<[u8; 2]> {
             ])
         }
     }
+}
+
+fn oak_door_bounds(state: BlockState) -> Option<[u8; 4]> {
+    oak_door_state(state)?;
+    let ShapeLookup::Solid(shape) = lookup_block_shape(state) else { return None; };
+    let bounds = shape.visual_bounds();
+    let min = bounds.min();
+    let max = bounds.max();
+    Some([min[0], max[0], min[2], max[2]].map(|coord| (coord * f64::from(CELL_Y)) as u8))
 }
 
 fn render_surface(state: BlockState) -> FaceSurface {
@@ -203,6 +223,23 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
                     }
                     continue;
                 }
+                if let Some(footprint) = oak_door_bounds(state) {
+                    for (direction, normal) in NORMALS.into_iter().enumerate() {
+                        // Matching vertical leaves share only their identical
+                        // thin caps; never use the full-width slab rule.
+                        if matches!(direction, 2 | 3) && adjacent(position, normal)
+                            .is_some_and(|[nx, ny, nz]| oak_door_bounds(world.block(nx, ny, nz)) == Some(footprint))
+                        {
+                            continue;
+                        }
+                        faces.push(MeshFace {
+                            face: Face { position, direction: direction as u8, state },
+                            y: [0, CELL_Y],
+                            surface: FaceSurface::OakDoor(footprint),
+                        });
+                    }
+                    continue;
+                }
                 let Some(own) = solid_span(state) else {
                     continue;
                 };
@@ -248,6 +285,52 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
 mod tests {
     use super::*;
     use crate::geometry::triangles;
+
+    #[test]
+    fn strict_oak_door_quads_follow_exact_local_footprint_and_light_planes() {
+        use crate::block_registry::{OAK_DOOR_LOWER_CLOSED, OAK_DOOR_LOWER_OPEN,
+            OAK_DOOR_UPPER_CLOSED, OAK_DOOR_UPPER_OPEN};
+        for (raw, lo, hi, inner_dir, outer_dir, next) in [
+            (OAK_DOOR_LOWER_CLOSED, [0.0, 0.0, 13.0 / 16.0], [1.0, 1.0, 1.0], 5, 4, [0, 0, 1]),
+            (OAK_DOOR_UPPER_CLOSED, [0.0, 0.0, 13.0 / 16.0], [1.0, 1.0, 1.0], 5, 4, [0, 0, 1]),
+            (OAK_DOOR_LOWER_OPEN, [0.0; 3], [3.0 / 16.0, 1.0, 1.0], 0, 1, [-1, 0, 0]),
+            (OAK_DOOR_UPPER_OPEN, [0.0; 3], [3.0 / 16.0, 1.0, 1.0], 0, 1, [-1, 0, 0]),
+        ] {
+            let mut world = World::default();
+            world.set_block(0, 0, 0, raw);
+            let faces = mesh_section(&world, [0; 3]);
+            assert_eq!(faces.len(), 6);
+            assert_eq!(faces.iter().find(|q| q.face.direction == inner_dir).unwrap().light_position(), [0; 3]);
+            assert_eq!(faces.iter().find(|q| q.face.direction == outer_dir).unwrap().light_position(), next);
+            let vertices = triangles(&faces);
+            assert_eq!(vertices.len(), 36);
+            for axis in 0..3 {
+                let low = vertices.iter().map(|v| v.position[axis]).fold(f32::INFINITY, f32::min);
+                let high = vertices.iter().map(|v| v.position[axis]).fold(f32::NEG_INFINITY, f32::max);
+                assert_eq!([low, high], [lo[axis], hi[axis]]);
+            }
+        }
+    }
+
+    #[test]
+    fn oak_door_neighbor_does_not_cull_cube_and_only_matching_caps_merge() {
+        use crate::block_registry::{OAK_DOOR_LOWER_CLOSED, OAK_DOOR_UPPER_CLOSED, OAK_DOOR_UPPER_OPEN};
+        let mut world = World::default();
+        world.set_block(15, 15, 0, OAK_DOOR_LOWER_CLOSED);
+        world.set_block(15, 16, 0, OAK_DOOR_UPPER_CLOSED);
+        world.set_block(16, 15, 0, 5); // Preview stone in adjacent column.
+        let lower = mesh_section(&world, [0; 3]);
+        let upper = mesh_section(&world, [0, 1, 0]);
+        let adjacent = mesh_section(&world, [1, 0, 0]);
+        assert_eq!(lower.len(), 5);
+        assert_eq!(upper.len(), 5);
+        assert!(adjacent.iter().any(|q| q.face.direction == 1));
+        assert!(!lower.iter().any(|q| q.face.direction == 2));
+        assert!(!upper.iter().any(|q| q.face.direction == 3));
+        world.set_block(15, 16, 0, OAK_DOOR_UPPER_OPEN);
+        assert!(mesh_section(&world, [0; 3]).iter().any(|q| q.face.direction == 2));
+        assert!(mesh_section(&world, [0, 1, 0]).iter().any(|q| q.face.direction == 3));
+    }
 
     #[test]
     fn water_surfaces_keep_local_heights_and_skip_covered_tops_across_sections() {
