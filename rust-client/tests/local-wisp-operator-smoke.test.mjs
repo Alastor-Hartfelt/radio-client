@@ -8,6 +8,7 @@ import { deflateSync } from 'node:zlib';
 import { parseOperatorArgs, runOperatorSmoke } from './local-wisp-operator-smoke.mjs';
 import { startLocalWispTcpPeer } from './local-wisp-tcp-peer.mjs';
 import { createLoginPeer, expectedTrace } from './login-relay-peer.mjs';
+import { fixtureOverworldDimension } from './network-terrain-peer.mjs';
 
 const command = fileURLToPath(new URL('./local-wisp-operator-smoke.mjs', import.meta.url));
 
@@ -138,7 +139,7 @@ function playDisconnect(kind, mode) {
 
 async function liveSyntheticTcp(t, {
   closeEarly = false, soak = false, disconnect = null,
-  modes = ['/compression-mixed', '/compression-mixed'], splitLogin = false,
+  modes = ['/compression-mixed', '/compression-mixed'], splitLogin = false, dimension,
 } = {}) {
   const connections = [];
   const errors = [];
@@ -167,7 +168,7 @@ async function liveSyntheticTcp(t, {
       const part = loginParts++;
       assert.ok(part < 3);
       loginTimers.push(setTimeout(() => write(bytes), part * 35));
-    }, 'radio-fixture.invalid', true, true, true);
+    }, 'radio-fixture.invalid', true, true, true, undefined, dimension);
     const closed = once(socket, 'close');
     const soakConnection = soak && connections.length === 0;
     connections.push({ socket, peer, closed, get heartbeats() { return heartbeats; }, get loginParts() { return loginParts; } });
@@ -278,9 +279,28 @@ test('actual Wisp reconnect renegotiates independent threshold-zero and raw Java
     assert.deepEqual(errors, []);
   });
 
-test('explicit read-only wall probe confirms horizontal blocking on both synthetic TCP sessions',
+// The known stock-height column places the visible wall at y=1..3 rather
+// than at its section-local index (which would misplace the world by 64).
+function assertStockWall(peer) {
+  assert.equal(peer.chunkAcks, 1, 'each stock-height column batch must be acknowledged');
+  const first = peer.movement[0];
+  const hit = peer.movement.find(({ collided }) => collided);
+  assert.ok(first && first.z > 9, 'first move precedes the controlled stone wall');
+  // Wall face z=8 and radius=.30. Wisp rejects a penetrant integration step of
+  // at most .20; it does not necessarily snap to the exact contact plane.
+  const contact = 8.3;
+  assert.ok(hit && hit.z >= contact - 0.001 && hit.z <= contact + 0.20 + 0.001,
+    'blocked feet must stay outside the stock-height wall, within one integration step');
+  assert.ok(peer.movement.every(({ x, y, z }) =>
+    Math.abs(x - 8) < 0.001 && Math.abs(y - 1) < 0.0003 && z >= contact - 0.001),
+  'actual wire feet stay on the grass floor and never cross the wall');
+  assert.ok(Math.abs(peer.movement.at(-1).z - hit.z) < 0.001, 'release leaves the same supported blocked position');
+}
+
+test('explicit read-only wall probe confirms y=1 footing and blocking on both stock-height synthetic joins',
   { skip: !packaged, timeout: 20_000 }, async t => {
-    const { port, connections, errors } = await liveSyntheticTcp(t);
+    assert.deepEqual(fixtureOverworldDimension, { minY: -64, height: 384 });
+    const { port, connections, errors } = await liveSyntheticTcp(t, { dimension: fixtureOverworldDimension });
     const report = await runOperatorSmoke({
       backendPort: port, authorized: true, mode: 'observe', syntheticObservationMs: 1600,
       requireWallCollision: true,
@@ -292,17 +312,7 @@ test('explicit read-only wall probe confirms horizontal blocking on both synthet
     assert.equal(connections.length, 2);
     for (const [i, { peer, closed }] of connections.entries()) {
       await closed;
-      const first = peer.movement[0];
-      const hit = peer.movement.find(({ collided }) => collided);
-      assert.ok(first.z > 9, 'first move precedes the controlled stone wall');
-      // Wall face z=8 and avatar radius=.30. The Wisp preview rejects a
-      // penetrant integration substep (max .20), rather than snapping to contact.
-      const contact = 8 + 0.30;
-      const substep = 0.20;
-      assert.ok(hit && hit.z >= contact - 0.001 && hit.z <= contact + substep + 0.001,
-        'blocked feet must stay outside the wall and within one bounded integration step');
-      assert.ok(peer.movement.every(({ z }) => z >= contact - 0.001), 'no reported position crossed the wall');
-      assert.ok(Math.abs(peer.movement.at(-1).z - hit.z) < 0.001, 'release leaves the same supported blocked position');
+      assertStockWall(peer);
       const result = report.observations[i];
       assert.ok(result.wallCollision.horizontalCollisionReports >= 1 && result.voluntaryClose);
       assert.deepEqual(peer.actions, []);
@@ -362,11 +372,14 @@ test('fragmented Play disconnect is structurally verified and redacted, unlike a
 const fiveMinuteSoak = process.env.RADIO_TEST_OPERATOR_SOAK === '1';
 test('five-minute synthetic soak keeps real Chromium Wisp Play and a fresh reconnect',
   { skip: !fiveMinuteSoak, timeout: 350_000 }, async t => {
-    const { port, connections, errors } = await liveSyntheticTcp(t, { soak: true });
+    assert.deepEqual(fixtureOverworldDimension, { minY: -64, height: 384 });
+    const { port, connections, errors } = await liveSyntheticTcp(t, {
+      soak: true, dimension: fixtureOverworldDimension,
+    });
     const startedUtc = new Date().toISOString();
-    console.log('Synthetic Wisp soak starting (not a real Java server):', startedUtc);
+    console.log('Synthetic stock-height Wisp soak starting (not a real Java server):', startedUtc);
     const report = await runOperatorSmoke({
-      backendPort: port, authorized: true, mode: 'observe', observationMs: 300_000,
+      backendPort: port, authorized: true, mode: 'observe', observationMs: 300_000, requireWallCollision: true,
     });
     const completedUtc = new Date().toISOString();
     assert.equal(report.ok, true, JSON.stringify({ report, errors }));
@@ -384,15 +397,16 @@ test('five-minute synthetic soak keeps real Chromium Wisp Play and a fresh recon
       assert.ok(peer.movement.at(-1).z < peer.movement[0].z);
       assert.ok(evidence.heartbeatReplies >= (i ? 1 : 50) && heartbeats >= (i ? 2 : 50) &&
         peer.playPongs >= (i ? 2 : 50), 'independently timed Java heartbeat replies are required');
-      assert.ok(evidence.voluntaryClose);
+      assert.ok(evidence.voluntaryClose && evidence.wallCollision.horizontalCollisionReports >= 1);
+      assertStockWall(peer);
       assert.deepEqual(peer.trace, expectedTrace('/compression-mixed', true));
       assert.deepEqual(peer.actions, []);
       assert.deepEqual(peer.selections, []);
       assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0);
     }
     assert.deepEqual(errors, []);
-    console.log('Synthetic Wisp soak completed (not a real Java server):', JSON.stringify({
-      startedUtc, completedUtc, artifacts: report.artifacts, observations: report.observations,
+    console.log('Synthetic stock-height Wisp soak completed (not a real Java server):', JSON.stringify({
+      startedUtc, completedUtc, dimension: fixtureOverworldDimension, artifacts: report.artifacts, observations: report.observations,
       peerHeartbeatReplies: connections.map(({ peer }) => peer.playPongs),
       peerMovementReports: connections.map(({ peer }) => peer.movement.length),
     }));
