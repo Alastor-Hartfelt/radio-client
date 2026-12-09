@@ -1977,9 +1977,10 @@ impl OfflineSession {
                     })
                     .map_err(SessionError::EntityCache)?;
                 self.velocity.insert(spawn.id, spawn.velocity);
+                self.note_scoped_entity_pose(spawn.id, spawn.position, spawn.position, false);
             }
             EntityPacket::Relative(relative) => {
-                let Some(old) = self.entities.get(relative.id) else {
+                let Some(old) = self.entities.get(relative.id).copied() else {
                     return Ok(Vec::new());
                 };
                 let position = relative
@@ -1995,11 +1996,16 @@ impl OfflineSession {
                         relative.on_ground,
                     )
                     .map_err(SessionError::EntityCache)?;
+                let next = position.unwrap_or(old.position);
+                let [yaw, pitch] = relative.rotation.map_or([old.yaw, old.pitch], |rot| [rot.yaw, rot.pitch]);
+                if next != old.position || yaw != old.yaw || pitch != old.pitch {
+                    self.note_scoped_entity_pose(relative.id, old.position, next, next != old.position);
+                }
             }
             EntityPacket::Sync(sync) => {
-                if self.entities.get(sync.id).is_none() {
+                let Some(old) = self.entities.get(sync.id).copied() else {
                     return Ok(Vec::new());
-                }
+                };
                 self.entities
                     .update_pose(
                         sync.id,
@@ -2009,13 +2015,21 @@ impl OfflineSession {
                     )
                     .map_err(SessionError::EntityCache)?;
                 self.velocity.insert(sync.id, sync.velocity);
+                // Periodic absolute syncs that repeat the rendered target (even
+                // with ground/velocity updates) do not break an admitted blend.
+                if sync.position != old.position || sync.rotation.yaw != old.yaw
+                    || sync.rotation.pitch != old.pitch
+                {
+                    self.note_scoped_entity_pose(sync.id, old.position, sync.position, false);
+                }
             }
             EntityPacket::Teleport(teleport) => {
                 let Some(old) = self.entities.get(teleport.id) else {
                     return Ok(Vec::new());
                 };
+                let old_position = old.position;
                 let previous = Transform {
-                    position: old.position,
+                    position: old_position,
                     velocity: self.velocity.get(&teleport.id).copied().unwrap_or([0.0; 3]),
                     rotation: play::Rotation {
                         yaw: old.yaw,
@@ -2043,6 +2057,7 @@ impl OfflineSession {
                     .map_err(SessionError::EntityCache)?;
                 self.velocity.insert(teleport.id, transform.velocity);
                 self.entity_snaps.insert(teleport.id);
+                self.note_scoped_entity_pose(teleport.id, old_position, transform.position, false);
             }
             EntityPacket::Remove(ids) => {
                 self.combat_observations
@@ -2050,6 +2065,7 @@ impl OfflineSession {
                 for id in ids {
                     self.entities.remove(id);
                     self.entity_snaps.remove(&id);
+                    self.scoped_entity_pose_pending.remove(&id);
                     self.velocity.remove(&id);
                 }
             }
