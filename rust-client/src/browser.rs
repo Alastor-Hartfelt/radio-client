@@ -733,6 +733,27 @@ impl LiveFixtureHandle {
         })
     }
 
+    /// Retire the owned crafting panel without stopping its canvas, frame, or socket.
+    pub(crate) fn retire_craft_pickup(&self) {
+        let mounted = FRAME.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let frame = slot.as_mut().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            let resources = frame.fixture.as_mut()?;
+            let panel = resources.craft_pickup.take()?;
+            Some((panel, resources.canvas.clone(), resources.controls.clone()))
+        });
+        if let Some((panel, canvas, controls)) = mounted {
+            let pointer = controls.borrow().pointer.map(|(id, _, _)| id);
+            clear_fixture_controls(&controls);
+            // DOM operations can fire events synchronously; do neither
+            // while holding the frame slot or controls borrow.
+            if let Some(id) = pointer {
+                let _ = canvas.release_pointer_capture(id);
+            }
+            panel.retire_if_focused(&canvas);
+        }
+    }
+
     pub(crate) fn own_combined_inventory(
         &self,
         panel: ReadonlyInventoryPanel,
