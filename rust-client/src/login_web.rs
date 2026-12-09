@@ -21,7 +21,7 @@ use crate::{
     entity_combat_wire::CombatPacket,
     entity_hurt_visual::{EntityHurtFlash, EntityLifetime},
     entity_visual::EntityVisual,
-    fixture_craft::{FixtureCraft, FixtureCraftStatus, FIXTURE_RECIPE_DISPLAY_ID},
+    fixture_craft::{FixtureCraft, FixtureCraftCloseProof, FixtureCraftStatus, FIXTURE_RECIPE_DISPLAY_ID},
     interactions::{BlockFace, BlockHit, BlockPosition, DigAction},
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
@@ -154,6 +154,9 @@ struct LiveProbe {
     craft_control: Option<(CraftPanel, Rc<Cell<CraftPanelState>>)>,
     craft_pickup_control: Option<(Weak<CraftPanel>, Rc<Cell<CraftPanelState>>)>,
     craft_pickup_observed: bool,
+    craft_close_proof: FixtureCraftCloseProof,
+    craft_close_origin: Option<[f64; 2]>,
+    craft_resume_observed: bool,
     terrain: Rc<RefCell<LiveTerrain>>,
     renderer: Option<LiveFixtureHandle>,
     started: bool,
@@ -203,6 +206,9 @@ impl LiveProbe {
             craft_control: None,
             craft_pickup_control: None,
             craft_pickup_observed: false,
+            craft_close_proof: FixtureCraftCloseProof::None,
+            craft_close_origin: None,
+            craft_resume_observed: false,
             terrain: Rc::new(RefCell::new(LiveTerrain {
                 cache: TerrainCache::new(4)
                     .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
@@ -485,10 +491,16 @@ impl Probe {
             let dz = camera.position[2] - z;
             dx * dx + dz * dz >= 0.05_f32.powi(2)
         });
+        let resumed_craft_motion = live.craft_close_origin.is_some_and(|[x, z]| {
+            let dx = f64::from(camera.position[0]) - x;
+            let dz = f64::from(camera.position[2]) - z;
+            dx * dx + dz * dz >= 0.05_f64.powi(2)
+        });
         self.send_session_frames(&bytes)?;
-        if displaced && !bytes.is_empty() {
+        if !bytes.is_empty() {
             if let Some(live) = &mut self.live {
-                live.combined_motion_observed = true;
+                live.combined_motion_observed |= displaced;
+                live.craft_resume_observed |= resumed_craft_motion;
             }
         }
         Ok(())
@@ -902,6 +914,8 @@ impl Probe {
             live.combined_motion_observed = false;
             if live.craft_table_probe {
                 live.craft_pickup_observed = false;
+                live.craft_close_origin = None;
+                live.craft_resume_observed = false;
             }
             if live.combined_play {
                 live.system_chat_observed = false;
@@ -1155,6 +1169,11 @@ impl Probe {
             if live.combined_play {
                 live.combined_anchor = Some([camera.position[0], camera.position[2]]);
             }
+            if live.craft_close_proof != FixtureCraftCloseProof::None
+                && !live.craft_resume_observed
+            {
+                live.craft_close_origin = Some([spawn.position[0], spawn.position[2]]);
+            }
             live.terrain.borrow_mut().correction = Some(camera);
             live.correction_revision = revision;
         } else if !live.started && live.terrain.borrow().cache.columns().len() > 0 {
@@ -1315,7 +1334,28 @@ impl Probe {
             });
             panel.sync()?;
         }
-        if live.started && live.craft_pickup_probe && !self.engine.session().bundle_open() {
+        if live.started && live.craft_table_probe && !self.engine.session().bundle_open()
+            && live.craft_close_proof == FixtureCraftCloseProof::None
+        {
+            let session = self.engine.session();
+            let proof = session.fixture_craft().close_proof();
+            if proof != FixtureCraftCloseProof::None {
+                live.craft_close_proof = proof;
+                live.craft_close_origin = session.play_entry().and_then(|entry| entry.position)
+                    .map(|position| [position.position[0], position.position[2]]);
+                // Remove old event authority before returning focus to the
+                // original owner. Closed native state cannot mount it again.
+                if let Some((_, view)) = live.craft_pickup_control.take() {
+                    view.set(CraftPanelState::Closed);
+                }
+                if let Some(renderer) = &live.renderer {
+                    renderer.retire_craft_pickup();
+                }
+            }
+        }
+        if live.started && live.craft_pickup_probe && !self.engine.session().bundle_open()
+            && live.craft_close_proof == FixtureCraftCloseProof::None
+        {
             if live.craft_pickup_control.is_none() {
                 let document = self.window.document()
                     .ok_or_else(|| JsValue::from_str("craft pickup fixture needs a document"))?;
@@ -2287,7 +2327,11 @@ fn start_probe(
                                 && view.hotbar.iter().any(|slot| slot.count > 0)
                         })
                 } else if live.craft_pickup_probe {
-                    live.craft_pickup_observed
+                    live.craft_pickup_observed && match live.craft_close_proof {
+                        FixtureCraftCloseProof::None => true,
+                        FixtureCraftCloseProof::OwnerClosed => false,
+                        FixtureCraftCloseProof::OwnerClosedAfterConfirmedPickup => live.craft_resume_observed,
+                    }
                 } else if live.system_chat_probe {
                     live.system_chat_observed
                 } else if live.sidebar_probe {
