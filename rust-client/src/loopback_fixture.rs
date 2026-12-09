@@ -30,6 +30,11 @@ pub(crate) fn door_target_from_href(href: &str) -> Option<String> {
     fixed_page_target(href, "/local-door.html", "/local-direct-door")
 }
 
+pub(crate) fn half_step_target_matches(href: &str, supplied_ws: &str) -> bool {
+    fixed_page_target(href, "/local-half-step.html", "/local-direct-half-step")
+        .is_some_and(|fixed| fixed == supplied_ws)
+}
+
 // Fixed page and socket paths come only from wrappers, never from browser input.
 fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
     let raw_port = href.strip_prefix("http://127.0.0.1:")?.strip_suffix(page)?;
@@ -112,6 +117,51 @@ mod tests {
             "http://127.0.0.1:41767/local-door.html#door",
         ] {
             assert_eq!(door_target_from_href(href), None, "{href}");
+        }
+    }
+
+    #[test]
+    fn half_step_page_accepts_only_its_exact_same_port_socket() {
+        for port in [1, 41767, 65535] {
+            let href = format!("http://127.0.0.1:{port}/local-half-step.html");
+            let socket = format!("ws://127.0.0.1:{port}/local-direct-half-step");
+            assert!(half_step_target_matches(&href, &socket));
+            assert_eq!(combined_target_from_href(&href), None);
+            assert_eq!(craft_target_from_href(&href), None);
+            assert_eq!(door_target_from_href(&href), None);
+        }
+        const PAGE: &str = "http://127.0.0.1:41767/local-half-step.html";
+        const SOCKET: &str = "ws://127.0.0.1:41767/local-direct-half-step";
+        for href in [
+            "http://127.0.0.1/local-half-step.html",
+            "http://127.0.0.1:0/local-half-step.html",
+            "http://127.0.0.1:+41767/local-half-step.html",
+            "http://127.0.0.1:041767/local-half-step.html",
+            "http://127.0.0.1:65536/local-half-step.html",
+            "http://localhost:41767/local-half-step.html",
+            "https://127.0.0.1:41767/local-half-step.html",
+            "http://127.0.0.1:41767@elsewhere.invalid/local-half-step.html",
+            "http://127.0.0.1:41767/local-play.html",
+            "http://127.0.0.1:41767/x/local-half-step.html",
+            "http://127.0.0.1:41767/local-half-step.html?",
+            "http://127.0.0.1:41767/local-half-step.html#",
+        ] {
+            assert!(!half_step_target_matches(href, SOCKET), "{href}");
+        }
+        for socket in [
+            "ws://127.0.0.1:41768/local-direct-half-step",
+            "ws://127.0.0.1:041767/local-direct-half-step",
+            "ws://127.0.0.1:0/local-direct-half-step",
+            "ws://127.0.0.1:65536/local-direct-half-step",
+            "ws://localhost:41767/local-direct-half-step",
+            "wss://127.0.0.1:41767/local-direct-half-step",
+            "ws://127.0.0.1:41767@elsewhere.invalid/local-direct-half-step",
+            "ws://127.0.0.1:41767/local-direct-door",
+            "ws://127.0.0.1:41767/local-direct-half-step/",
+            "ws://127.0.0.1:41767/local-direct-half-step?mode=other",
+            "ws://127.0.0.1:41767/local-direct-half-step#other",
+        ] {
+            assert!(!half_step_target_matches(PAGE, socket), "{socket}");
         }
     }
 
