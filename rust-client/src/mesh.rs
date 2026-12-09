@@ -18,7 +18,7 @@ pub struct MeshFace {
     // Local bounds in sixteenths of a block. Slab side coverage can be clipped
     // independently of the height of the underlying block.
     y: [u8; 2],
-    framed: bool,
+    surface: FaceSurface,
 }
 
 impl MeshFace {
@@ -38,10 +38,24 @@ impl MeshFace {
     }
 }
 
+/// Render coverage only. Selection and physical bounds use the block shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaceSurface {
+    Opaque,
+    GlassFrame,
+    LeafCutout,
+}
+
+impl FaceSurface {
+    const fn is_cutout(self) -> bool {
+        !matches!(self, Self::Opaque)
+    }
+}
+
 pub trait Quad {
     fn face(&self) -> Face;
     fn y_span(&self) -> [f32; 2];
-    fn framed(&self) -> bool { false }
+    fn surface(&self) -> FaceSurface { FaceSurface::Opaque }
 }
 
 impl Quad for Face {
@@ -60,7 +74,7 @@ impl Quad for MeshFace {
     fn y_span(&self) -> [f32; 2] {
         self.y.map(|units| f32::from(units) / f32::from(CELL_Y))
     }
-    fn framed(&self) -> bool { self.framed }
+    fn surface(&self) -> FaceSurface { self.surface }
 }
 
 const CELL_Y: u8 = 16;
@@ -99,6 +113,14 @@ fn solid_span(state: BlockState) -> Option<[u8; 2]> {
                 (visual.max()[1] * f64::from(CELL_Y)) as u8,
             ])
         }
+    }
+}
+
+fn render_surface(state: BlockState) -> FaceSurface {
+    if glass_kind(state).is_some() {
+        FaceSurface::GlassFrame
+    } else {
+        FaceSurface::Opaque
     }
 }
 
@@ -154,15 +176,15 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
                 let Some(own) = solid_span(state) else {
                     continue;
                 };
-                let framed = glass_kind(state).is_some();
+                let surface = render_surface(state);
                 for (direction, normal) in NORMALS.into_iter().enumerate() {
                     let neighbor = adjacent(position, normal).and_then(|[nx, ny, nz]| {
                         let neighbor_state = world.block(nx, ny, nz);
-                        let neighbor_framed = glass_kind(neighbor_state).is_some();
+                        let neighbor_surfaces = render_surface(neighbor_state);
                         // A solid behind a glass frame must still draw. Merge
                         // touching framed cells at their interior boundary,
                         // without creating a coincident back-to-back surface.
-                        if neighbor_framed && !framed {
+                        if neighbor_surfaces.is_cutout() && !surface.is_cutout() {
                             None
                         } else {
                             solid_span(neighbor_state)
@@ -176,7 +198,7 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
                                 state,
                             },
                             y,
-                            framed,
+                            surface,
                         });
                     }
                 }
@@ -199,10 +221,10 @@ mod tests {
         w.set_block(17, 2, 2, 7_112);
         let opaque = mesh_section(&w, [0, 0, 0]);
         assert_eq!(opaque.len(), 6);
-        assert!(opaque.iter().any(|q| q.face.direction == 0 && !q.framed()));
+        assert!(opaque.iter().any(|q| q.face.direction == 0 && q.surface() == FaceSurface::Opaque));
         let glass = mesh_section(&w, [1, 0, 0]);
         assert_eq!(glass.len(), 9);
-        assert!(glass.iter().all(Quad::framed));
+        assert!(glass.iter().all(|q| q.surface() == FaceSurface::GlassFrame));
         assert!(glass.iter().any(|q| q.face.position[0] == 17 && q.face.direction == 0));
         assert!(!glass.iter().any(|q| q.face.position[0] == 16 && q.face.direction <= 1));
     }

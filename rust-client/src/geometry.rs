@@ -1,4 +1,4 @@
-use crate::mesh::Quad;
+use crate::mesh::{FaceSurface, Quad};
 #[derive(Clone, Copy, Debug)]
 pub struct Vertex {
     pub position: [f32; 3],
@@ -24,10 +24,13 @@ const NORMALS: [[f32; 3]; 6] = [
 /// Opaque frame rails are an asset-free cutout proxy. They do not claim
 /// alpha blending, refraction, or vanilla texture coverage.
 const FRAME_WIDTH: f32 = 1.0 / 16.0;
-const INNER: f32 = 1.0 - FRAME_WIDTH;
+const LEAF_WIDTH: f32 = 1.0 / 4.0;
 
 pub(crate) fn quad_count(face: &impl Quad) -> usize {
-    if face.framed() { 4 } else { 1 }
+    match face.surface() {
+        FaceSurface::Opaque => 1,
+        FaceSurface::GlassFrame | FaceSurface::LeafCutout => 4,
+    }
 }
 
 pub(crate) fn visit_quad_vertices(quad: &impl Quad, mut visit: impl FnMut(Vertex)) {
@@ -43,19 +46,24 @@ pub(crate) fn visit_quad_vertices(quad: &impl Quad, mut visit: impl FnMut(Vertex
             state: f.state,
         });
     };
-    if !quad.framed() {
-        for i in [0, 1, 2, 0, 2, 3] {
-            emit(corners[i]);
+    let width = match quad.surface() {
+        FaceSurface::Opaque => {
+            for i in [0, 1, 2, 0, 2, 3] {
+                emit(corners[i]);
+            }
+            return;
         }
-        return;
-    }
+        FaceSurface::GlassFrame => FRAME_WIDTH,
+        FaceSurface::LeafCutout => LEAF_WIDTH,
+    };
+    let inner = 1.0 - width;
     // Four disjoint strips; opposed strips own the corners once. Their
     // internal opening and front winding are consistent for all six normals.
     for [u0, u1, v0, v1] in [
-        [0.0, FRAME_WIDTH, 0.0, 1.0],
-        [INNER, 1.0, 0.0, 1.0],
-        [FRAME_WIDTH, INNER, 0.0, FRAME_WIDTH],
-        [FRAME_WIDTH, INNER, INNER, 1.0],
+        [0.0, width, 0.0, 1.0],
+        [inner, 1.0, 0.0, 1.0],
+        [width, inner, 0.0, width],
+        [width, inner, inner, 1.0],
     ] {
         for [u, v] in [[u0,v0], [u1,v0], [u1,v1], [u0,v0], [u1,v1], [u0,v1]] {
             emit(std::array::from_fn(|axis| {
@@ -80,12 +88,37 @@ mod tests {
     use super::*;
     use crate::mesh::Face;
     #[test]
+    fn leaf_cutout_has_three_quarters_coverage_with_no_extra_quad_budget() {
+        struct Leaf;
+        impl Quad for Leaf {
+            fn face(&self) -> Face { Face { position: [0; 3], direction: 4, state: 0 } }
+            fn y_span(&self) -> [f32; 2] { [0.0, 1.0] }
+            fn surface(&self) -> FaceSurface { FaceSurface::LeafCutout }
+        }
+        let vertices = triangles(&[Leaf]);
+        assert_eq!(quad_count(&Leaf), 4);
+        assert_eq!(vertices.len(), 24);
+        let total_area: f32 = vertices.chunks_exact(3).map(|v| {
+            let [a, b, c] = [v[0].position, v[1].position, v[2].position];
+            assert_eq!([a[2], b[2], c[2]], [1.0; 3]);
+            let center_is_covered = (0..2).all(|axis| {
+                let mid = (a[axis] + b[axis] + c[axis]) / 3.0;
+                (0.25..0.75).contains(&mid)
+            });
+            assert!(!center_is_covered);
+            ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * 0.5
+        }).sum();
+        assert_eq!(total_area, 0.75);
+    }
+
+    #[test]
     fn glass_frame_has_pinned_open_center_and_outward_non_overlapping_strips() {
         use crate::{mesh::mesh_section, world::World};
         let mut world = World::default();
         world.set_block(-1, 0, 0, 562);
         let faces = mesh_section(&world, [-1, 0, 0]);
         assert_eq!(faces.len(), 6);
+        let inner = 1.0 - FRAME_WIDTH;
         for face in faces {
             let axis = usize::from(face.face.direction) / 2;
             let yz = (0..3).filter(|other| *other != axis).collect::<Vec<_>>();
@@ -99,7 +132,7 @@ mod tests {
                 }
                 assert!(yz.iter().any(|&i| {
                     tri.iter().all(|v| v.position[i] - base[i] <= FRAME_WIDTH)
-                        || tri.iter().all(|v| v.position[i] - base[i] >= INNER)
+                        || tri.iter().all(|v| v.position[i] - base[i] >= inner)
                 }));
                 let ab: [f32; 3] = std::array::from_fn(|i| tri[1].position[i] - tri[0].position[i]);
                 let ac: [f32; 3] = std::array::from_fn(|i| tri[2].position[i] - tri[0].position[i]);
@@ -109,7 +142,7 @@ mod tests {
                 assert!(area > 0.0);
                 double_area += area;
             }
-            assert_eq!(double_area, 2.0 * (1.0 - (INNER - FRAME_WIDTH).powi(2)));
+            assert_eq!(double_area, 2.0 * (1.0 - (inner - FRAME_WIDTH).powi(2)));
         }
     }
 
