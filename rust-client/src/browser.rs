@@ -54,7 +54,7 @@ fn shader(gl: &Gl, kind: u32, source: &str) -> Result<WebGlShader, JsValue> {
     Ok(result)
 }
 
-struct Renderer {
+struct WebGlRenderer {
     gl: Gl,
     count: i32,
     view: WebGlUniformLocation,
@@ -64,11 +64,11 @@ struct Renderer {
     _vertices: WebGlBuffer,
 }
 
-impl Renderer {
+impl WebGlRenderer {
     fn new(canvas: &HtmlCanvasElement) -> Result<Self, JsValue> {
         let gl = canvas
             .get_context("webgl2")?
-            .ok_or_else(|| err("WebGL2 is unavailable. WebGPU is not implemented yet."))?
+            .ok_or_else(|| err("WebGL2 is unavailable."))?
             .dyn_into::<Gl>()?;
         let vertex = shader(&gl, Gl::VERTEX_SHADER, VERTEX_SHADER)?;
         let fragment = shader(&gl, Gl::FRAGMENT_SHADER, FRAGMENT_SHADER)?;
@@ -136,6 +136,82 @@ impl Renderer {
         );
         gl.draw_arrays(Gl::TRIANGLES, 0, self.count);
     }
+}
+
+enum Renderer {
+    WebGl(WebGlRenderer),
+    WebGpu(js_sys::Function, u32),
+}
+
+impl Renderer {
+    fn label(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::WebGl(_) => ("webgl2", "WebGL2"),
+            Self::WebGpu(_, _) => ("webgpu", "WebGPU"),
+        }
+    }
+
+    fn count(&self) -> u32 {
+        match self {
+            Self::WebGl(gl) => gl.count as u32,
+            Self::WebGpu(_, count) => *count,
+        }
+    }
+
+    fn draw(&self, camera: &Camera, width: u32, height: u32, first: bool) -> Result<(), JsValue> {
+        match self {
+            Self::WebGl(renderer) => {
+                if renderer.gl.is_context_lost() {
+                    return Err(err("WebGL2 context was lost."));
+                }
+                renderer.draw(camera, width, height);
+                if first {
+                    let error = renderer.gl.get_error();
+                    if error != Gl::NO_ERROR {
+                        return Err(err(&format!("WebGL2 could not draw the terrain (error 0x{error:04x}).")));
+                    }
+                }
+            }
+            Self::WebGpu(draw, _) => {
+                // WGSL uses the 0..1 clip-depth range (WebGL2 uses -1..1).
+                let y = 1.0 / (65.0_f32.to_radians() / 2.0).tan();
+                let (near, far) = (0.1_f32, 120.0_f32);
+                let mut uniform = [0.0_f32; 20];
+                uniform[..16].copy_from_slice(&scene::view_matrix(camera));
+                uniform[16..].copy_from_slice(&[
+                    y * height as f32 / width as f32,
+                    y,
+                    far / (far - near),
+                    -far * near / (far - near),
+                ]);
+                draw.call3(
+                    &JsValue::UNDEFINED,
+                    &js_sys::Float32Array::from(uniform.as_slice()),
+                    &JsValue::from(width),
+                    &JsValue::from(height),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[wasm_bindgen]
+pub fn terrain_vertices() -> Vec<f32> {
+    scene::demo_vertices()
+}
+
+#[wasm_bindgen]
+pub fn start_webgl() -> Result<(), JsValue> {
+    start(None)
+}
+
+#[wasm_bindgen]
+pub fn start_webgpu(draw: js_sys::Function, count: u32) -> Result<(), JsValue> {
+    if count == 0 || count % 3 != 0 {
+        return Err(err("WebGPU terrain mesh must contain complete triangles."));
+    }
+    start(Some(Renderer::WebGpu(draw, count)))
 }
 
 #[derive(Default)]
@@ -232,8 +308,10 @@ thread_local! {
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
 }
 
-#[wasm_bindgen(start)]
-pub fn start() -> Result<(), JsValue> {
+fn start(renderer: Option<Renderer>) -> Result<(), JsValue> {
+    if FRAME.with(|frame| frame.borrow().is_some()) {
+        return Err(err("Terrain preview is already running."));
+    }
     let window = web_sys::window().ok_or_else(|| err("No browser window."))?;
     let document = window
         .document()
@@ -245,7 +323,10 @@ pub fn start() -> Result<(), JsValue> {
         .get_element_by_id("game")
         .ok_or_else(|| err("Missing terrain canvas."))?
         .dyn_into::<HtmlCanvasElement>()?;
-    let renderer = Renderer::new(&canvas)?;
+    let renderer = match renderer {
+        Some(renderer) => renderer,
+        None => Renderer::WebGl(WebGlRenderer::new(&canvas)?),
+    };
     let controls = Rc::new(RefCell::new(Controls::default()));
     attach_controls(&canvas, &controls)?;
 
@@ -262,13 +343,6 @@ pub fn start() -> Result<(), JsValue> {
             .replace(timestamp)
             .map_or(0.0, |last| ((timestamp - last) * 0.001).clamp(0.0, 0.05))
             as f32;
-        if renderer.gl.is_context_lost() {
-            set_failed(
-                &status,
-                "WebGL2 context was lost. Reload to retry the preview.",
-            );
-            return;
-        }
         let (dx, dy, side, forward) = {
             let mut controls = controls.borrow_mut();
             let [dx, dy] = controls.input.take_mouse();
@@ -292,20 +366,19 @@ pub fn start() -> Result<(), JsValue> {
                 canvas.set_width(width);
                 canvas.set_height(height);
             }
-            renderer.draw(&camera, width, height);
+            if let Err(error) = renderer.draw(&camera, width, height, frame_index == 0) {
+                set_failed(
+                    &status,
+                    &format!("Terrain rendering stopped: {} Reload to retry.", error.as_string().unwrap_or_default()),
+                );
+                return;
+            }
             if frame_index == 0 {
-                let error = renderer.gl.get_error();
-                if error != Gl::NO_ERROR {
-                    set_failed(
-                        &status,
-                        &format!("WebGL2 could not draw the terrain (error 0x{error:04x})."),
-                    );
-                    return;
-                }
-                let _ = canvas.set_attribute("data-vertices", &renderer.count.to_string());
-                let _ = status.set_attribute("data-renderer", "webgl2");
+                let (backend, label) = renderer.label();
+                let _ = canvas.set_attribute("data-vertices", &renderer.count().to_string());
+                let _ = status.set_attribute("data-renderer", backend);
                 let _ = status.set_attribute("data-state", "ready");
-                status.set_text_content(Some("Rust/WebAssembly terrain running on WebGL2. WebGPU and multiplayer are pending."));
+                status.set_text_content(Some(&format!("Rust/WebAssembly terrain running on {label}. Multiplayer is pending.")));
             }
             frame_index += 1;
             let _ = canvas.set_attribute("data-frame", &frame_index.to_string());

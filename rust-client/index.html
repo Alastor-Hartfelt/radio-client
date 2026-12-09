@@ -20,12 +20,36 @@
   <p id="hint">Focus the view and use WASD to move; drag to look around. This is a local terrain demo, not a playable Minecraft client.</p>
   <script type="module">
     const status = document.getElementById("status");
-    import("./pkg/radio_rust_web.js")
-      .then(({ default: init }) => init())
-      .catch(err => {
-        status.dataset.state = "error";
-        status.textContent = "Rust preview failed: " + (err instanceof Error ? err.message : String(err));
-      });
+    const renderer = new URLSearchParams(location.search).get("renderer");
+    const message = error => error instanceof Error ? error.message : String(error);
+    function fail(error) {
+      status.dataset.state = "error";
+      status.textContent = "Rust preview failed: " + message(error);
+    }
+    async function start() {
+      const wasm = await import("./pkg/radio_rust_web.js");
+      await wasm.default();
+      if (renderer !== "webgl2") {
+        const canvas = document.getElementById("game");
+        let backend;
+        try {
+          const { makeWebGpuRenderer } = await import("./webgpu.js");
+          backend = await makeWebGpuRenderer(canvas, wasm.terrain_vertices, reason => {
+            fail(reason + " Reload with ?renderer=webgl2 to use the fallback.");
+          });
+          wasm.start_webgpu(backend.draw, backend.count);
+          return;
+        } catch (error) {
+          backend?.dispose();
+          if (renderer === "webgpu") throw error;
+          status.dataset.fallback = message(error);
+          // A canvas remembers its first context type, even after setup fails.
+          canvas.replaceWith(canvas.cloneNode(true));
+        }
+      }
+      wasm.start_webgl();
+    }
+    start().catch(fail);
   </script>
 </body>
 </html>
