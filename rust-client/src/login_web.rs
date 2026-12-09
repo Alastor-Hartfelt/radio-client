@@ -100,6 +100,7 @@ struct LiveProbe {
     inventory_probe: bool,
     jump_probe: bool,
     touch_probe: bool,
+    placement_probe: bool,
     projection_policy: ProjectionPolicy,
     inventory_armed: bool,
     swap_control: Option<InventorySwapControl>,
@@ -119,12 +120,14 @@ impl LiveProbe {
             inventory_probe: false,
             jump_probe: false,
             touch_probe: false,
+            placement_probe: false,
             projection_policy: ProjectionPolicy::VerifiedOnly,
             inventory_armed: false,
             swap_control: None,
             terrain: Rc::new(RefCell::new(LiveTerrain {
                 cache: TerrainCache::new(4)
                     .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
+                layout: None,
                 revision: 0,
                 lighting: None,
                 hotbar: Default::default(),
@@ -426,6 +429,7 @@ impl Probe {
             display.hotbar = self.engine.session().hotbar();
             display.player_status = self.engine.session().status_snapshot();
             display.bundle_open = self.engine.session().bundle_open();
+            display.layout = self.engine.session().play_entry().map(|entry| entry.layout);
             let mut sounds = self.engine.session_mut().take_sounds();
             sounds.truncate(32usize.saturating_sub(display.sounds.len()));
             display.sounds.extend(sounds);
@@ -531,6 +535,7 @@ impl Probe {
                 live.gpu.take(),
                 live.jump_probe,
                 live.touch_probe,
+                live.placement_probe,
                 Rc::clone(&live.terrain),
                 camera,
                 Box::new(move |time, camera, collided, grounded, force| {
@@ -872,6 +877,20 @@ pub fn probe_eagler_local_touch(url: &str, username: &str) -> Result<Promise, Js
     )
 }
 
+/// Render and request a conservative fixture placement. Terrain and held
+/// stacks still change only on authority packets from the loopback peer.
+#[wasm_bindgen]
+pub fn probe_eagler_local_placement(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            placement_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]
@@ -895,6 +914,7 @@ struct DirectFixtureOptions {
     inventory_probe: bool,
     jump_probe: bool,
     touch_probe: bool,
+    placement_probe: bool,
     projection_policy: ProjectionPolicy,
 }
 
@@ -919,6 +939,7 @@ fn local_direct_live(
     live.inventory_probe = options.inventory_probe;
     live.jump_probe = options.jump_probe;
     live.touch_probe = options.touch_probe;
+    live.placement_probe = options.placement_probe;
     live.projection_policy = options.projection_policy;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
     let socket = WebSocket::new(url)?;

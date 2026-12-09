@@ -8,14 +8,17 @@ use web_sys::{
 use crate::{
     browser_touch::TouchControls,
     camera::Camera,
+    dimension::DimensionLayout,
     entity_cache::EntitySnapshot,
     entity_mesh::{
         entity_vertices, EntityProxy, ProxyKind, MAX_ENTITY_PROXIES, MAX_PROXY_COORDINATE,
     },
     entity_registry::{entity_type, EntityKind},
     entity_target::{self, EntityHit, TargetBounds},
+    fixture_placement::preflight_placement,
     fixture_vertical::{FixtureVertical, VerticalInput},
     input::Input,
+    interactions::{BlockFace, BlockHit, BlockPosition},
     light_cache::LightCache,
     offline_session::{HotbarSnapshot, SoundCue, StatusSnapshot},
     scene,
@@ -427,6 +430,7 @@ thread_local! {
 
 pub(crate) struct LiveTerrain {
     pub cache: TerrainCache,
+    pub layout: Option<DimensionLayout>,
     pub lighting: Option<LightCache>,
     pub hotbar: HotbarSnapshot,
     pub player_status: StatusSnapshot,
@@ -459,6 +463,7 @@ enum TerrainPreview {
         motion: MotionHook,
         vertical: Option<FixtureVertical>,
         touch_enabled: bool,
+        placement_enabled: bool,
         action: ActionHook,
         select: SelectionHook,
     },
@@ -572,6 +577,56 @@ fn aim_target(world: &LiveTerrain, camera: Camera) -> Option<ActionTarget> {
     }
 }
 
+fn placement_target(scene: &LiveTerrain, camera: Camera) -> Option<(Hit, [i32; 3])> {
+    if !scene.connected || scene.bundle_open {
+        return None;
+    }
+    let ActionTarget::Block(hit) = aim_target(scene, camera)? else {
+        return None;
+    };
+    let [x, y, z] = hit.block;
+    let face = match hit.face {
+        voxel_target::Face::Down => BlockFace::Down,
+        voxel_target::Face::Up => BlockFace::Up,
+        voxel_target::Face::North => BlockFace::North,
+        voxel_target::Face::South => BlockFace::South,
+        voxel_target::Face::West => BlockFace::West,
+        voxel_target::Face::East => BlockFace::East,
+    };
+    let placement = preflight_placement(
+        &scene.cache,
+        scene.layout?,
+        BlockHit {
+            position: BlockPosition { x, y, z },
+            face,
+            cursor: hit.cursor,
+            inside_block: false,
+            world_border: false,
+        },
+        scene
+            .hotbar
+            .slots
+            .get(scene.hotbar.selected)
+            .copied()
+            .flatten(),
+        camera.position,
+    )
+    .ok()?;
+    Some((
+        hit,
+        [placement.target.x, placement.target.y, placement.target.z],
+    ))
+}
+
+fn with_placement_outline(mut vertices: Vec<f32>, destination: Option<[i32; 3]>) -> Vec<f32> {
+    if vertices.len() <= 65_536 * 54 - scene::PLACEMENT_OUTLINE_FLOATS {
+        if let Some(outline) = destination.and_then(scene::placement_outline_vertices) {
+            vertices.extend(outline);
+        }
+    }
+    vertices
+}
+
 pub(crate) struct LiveGpuHooks {
     pub draw: js_sys::Function,
     pub upload: js_sys::Function,
@@ -581,6 +636,7 @@ pub(crate) fn start_live_fixture(
     gpu: Option<LiveGpuHooks>,
     jump_enabled: bool,
     touch_enabled: bool,
+    placement_enabled: bool,
     state: Rc<RefCell<LiveTerrain>>,
     camera: Camera,
     motion: MotionHook,
@@ -612,6 +668,7 @@ pub(crate) fn start_live_fixture(
                 motion,
                 vertical: jump_enabled.then(FixtureVertical::default),
                 touch_enabled,
+                placement_enabled,
                 action,
                 select,
             },
@@ -767,6 +824,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     let mut last_hotbar = None;
     let mut blocked = false;
     let mut grounded = None;
+    let mut past_destination = None;
     let mut motion_was_held = false;
     let mut revision = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => state.borrow().revision,
@@ -808,8 +866,12 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
             select(slot);
         }
         let mut refreshed = false;
+        let mut scene_changed = false;
         if let Some(TerrainPreview::Live {
-            state, vertical, ..
+            state,
+            vertical,
+            placement_enabled,
+            ..
         }) = &mut terrain
         {
             let mut world = state.borrow_mut();
@@ -919,10 +981,14 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 refreshed = true;
             }
             if revision != world.revision {
-                let updated = live_vertices(&world).and_then(|data| renderer.replace_mesh(&data));
-                if let Err(error) = updated {
-                    set_failed(&status, &error.as_string().unwrap_or_default());
-                    return;
+                scene_changed = true;
+                if !*placement_enabled {
+                    let updated =
+                        live_vertices(&world).and_then(|data| renderer.replace_mesh(&data));
+                    if let Err(error) = updated {
+                        set_failed(&status, &error.as_string().unwrap_or_default());
+                        return;
+                    }
                 }
                 revision = world.revision;
                 refreshed = true;
@@ -1039,12 +1105,40 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 }
             }
         }
-        if let (Some(command), Some(TerrainPreview::Live { state, action, .. })) =
-            (requested_action, &mut terrain)
+        if let Some(TerrainPreview::Live {
+            state,
+            action,
+            placement_enabled,
+            ..
+        }) = &mut terrain
         {
-            let target = aim_target(&state.borrow(), camera);
-            if let Some(target) = target {
-                action(target, command);
+            if *placement_enabled {
+                let scene = state.borrow();
+                let placement = placement_target(&scene, camera);
+                let destination = placement.map(|(_, dest)| dest);
+                if scene_changed || past_destination != destination {
+                    let updated = live_vertices(&scene)
+                        .map(|vertices| with_placement_outline(vertices, destination))
+                        .and_then(|vertices| renderer.replace_mesh(&vertices));
+                    if let Err(error) = updated {
+                        set_failed(&status, &error.as_string().unwrap_or_default());
+                        return;
+                    }
+                    past_destination = destination;
+                    let label =
+                        destination.map_or_else(String::new, |[x, y, z]| format!("{x},{y},{z}"));
+                    let _ = canvas.set_attribute("data-placement-outline", &label);
+                    refreshed = true;
+                }
+                drop(scene);
+                if let (Some((hit, _)), Some(FixtureAction::Use)) = (placement, requested_action) {
+                    action(ActionTarget::Block(hit), FixtureAction::Use);
+                }
+            } else if let Some(command) = requested_action {
+                let target = aim_target(&state.borrow(), camera);
+                if let Some(target) = target {
+                    action(target, command);
+                }
             }
         }
         let ratio = browser.device_pixel_ratio().clamp(1.0, 2.0);
