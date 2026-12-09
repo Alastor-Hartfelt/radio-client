@@ -246,9 +246,19 @@ struct FixtureMining {
     active: Option<MiningAttempt>,
 }
 
+/// Main-hand evidence from the explicitly enabled fixture's component-free
+/// player inventory decoder. Item IDs are from mc26-data v0.262.2 registries.json.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FixtureMiningHand {
+    Empty,
+    WoodenPickaxe,
+    StonePickaxe,
+}
+
 struct MiningAttempt {
     target: BlockPosition,
     slot: usize,
+    hand: FixtureMiningHand,
     interrupted: bool,
 }
 
@@ -945,11 +955,24 @@ impl OfflineSession {
         // Do not touch connection-wide interaction sequences or pending ACKs.
     }
 
-    pub(crate) fn fixture_mining_empty_hand(&self) -> bool {
-        self.fixture_mining.enabled
-            && self.fixture_mining.menu_snapshot_seen
-            && self.readonly_inventory.is_none()
-            && self.inventory.held().is_none()
+    pub(crate) fn fixture_mining_hand(&self) -> Option<FixtureMiningHand> {
+        if !self.fixture_mining.enabled
+            || !self.fixture_mining.menu_snapshot_seen
+            || self.readonly_inventory.is_some()
+        {
+            return None;
+        }
+        match self.inventory.held() {
+            None => Some(FixtureMiningHand::Empty),
+            Some(ItemStack { item_id: 941, count: 1 }) => Some(FixtureMiningHand::WoodenPickaxe),
+            Some(ItemStack { item_id: 951, count: 1 }) => Some(FixtureMiningHand::StonePickaxe),
+            Some(_) => None,
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn fixture_mining_interrupted(&self) -> bool {
+        self.fixture_mining.active.as_ref().is_some_and(|attempt| attempt.interrupted)
     }
 
     /// Continuation cannot accrue before the server accounts for START.
@@ -960,15 +983,17 @@ impl OfflineSession {
     }
 
     fn interrupt_fixture_mining_if_ineligible(&mut self) {
-        let eligible = self.fixture_mining_empty_hand()
-            && self.player_status.mode == Some(GameMode::Survival);
+        let hand = self.fixture_mining_hand();
+        let survival = self.player_status.mode == Some(GameMode::Survival);
         if let Some(active) = self.fixture_mining.active.as_mut() {
-            active.interrupted |= !eligible || active.slot != self.inventory.selected_slot();
+            active.interrupted |= !survival
+                || hand != Some(active.hand)
+                || active.slot != self.inventory.selected_slot();
         }
     }
 
     /// The explicit loopback input owner checks resident target/range, grounded
-    /// empty-hand hold timing and a fresh press. This reducer does not predict
+    /// hand-specific hold timing and a fresh press. This reducer does not predict
     /// world, inventory, drops or whether the server accepts a dig.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn encode_fixture_mining(
@@ -984,8 +1009,8 @@ impl OfflineSession {
             return Ok(Vec::new());
         }
 
-        let eligible = self.fixture_mining_empty_hand()
-            && self.player_status.mode == Some(GameMode::Survival);
+        let hand = self.fixture_mining_hand();
+        let eligible = hand.is_some() && self.player_status.mode == Some(GameMode::Survival);
         let active = self.fixture_mining.active.as_ref();
         match action {
             DigAction::Start if !eligible || active.is_some() => return Ok(Vec::new()),
@@ -994,6 +1019,7 @@ impl OfflineSession {
                     !attempt.interrupted
                         && attempt.target == hit.position
                         && attempt.slot == self.inventory.selected_slot()
+                        && hand == Some(attempt.hand)
                 }) => return Ok(Vec::new()),
             DigAction::Abort
                 if !active.is_some_and(|attempt| attempt.target == hit.position) =>
@@ -1023,15 +1049,14 @@ impl OfflineSession {
         }
         let mut bytes = self.framing.encode(id, &payload).map_err(SessionError::Framing)?;
         bytes.extend(swing);
-        self.fixture_mining.active = if action == DigAction::Start {
-            Some(MiningAttempt {
+        self.fixture_mining.active = hand
+            .filter(|_| action == DigAction::Start)
+            .map(|hand| MiningAttempt {
                 target: hit.position,
                 slot: self.inventory.selected_slot(),
+                hand,
                 interrupted: false,
-            })
-        } else {
-            None
-        };
+            });
         Ok(bytes)
     }
 
@@ -2104,7 +2129,7 @@ mod tests {
         let (mut state, hit) = mining_fixture_setup();
         assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
         feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &[0, 0, 0, 36, 0]);
-        assert!(!state.fixture_mining_empty_hand());
+        assert_eq!(state.fixture_mining_hand(), None);
         mining_inventory(&mut state, true);
         assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
         mining_inventory(&mut state, false);
@@ -2124,14 +2149,14 @@ mod tests {
         respawn[mode] = 0;
         respawn.push(0);
         feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn);
-        assert!(!state.fixture_mining_empty_hand());
+        assert_eq!(state.fixture_mining_hand(), None);
         assert!(state.encode_fixture_mining(hit, DigAction::Abort).unwrap().is_empty());
         mining_inventory(&mut state, false);
         assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
         feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &respawn_test_teleport(0));
         assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 2);
         state.finish_play_input().unwrap();
-        assert!(!state.fixture_mining_empty_hand());
+        assert_eq!(state.fixture_mining_hand(), None);
         assert!(state.encode_fixture_mining(hit, DigAction::Abort).unwrap().is_empty());
     }
 
