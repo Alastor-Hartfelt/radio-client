@@ -12,6 +12,7 @@ use crate::{
     browser::{self, ActionTarget, FixtureAction, LiveGpuHooks, LiveTerrain},
     browser_craft::{CraftChoice, CraftPanel, CraftPanelState},
     browser_inventory::{InventorySwapControl, InventorySwapView},
+    browser_scoreboard::ScoreboardPanel,
     camera::Camera,
     direct_play::DirectPlay,
     direct_transport,
@@ -114,6 +115,10 @@ struct LiveProbe {
     craft_probe: bool,
     entity_visual_probe: bool,
     hurt_observed: bool,
+    sidebar_probe: bool,
+    sidebar_observed: bool,
+    sidebar_panel: Option<ScoreboardPanel>,
+    sidebar_revision: Option<u64>,
     projection_policy: ProjectionPolicy,
     inventory_armed: bool,
     swap_control: Option<InventorySwapControl>,
@@ -138,6 +143,10 @@ impl LiveProbe {
             craft_probe: false,
             entity_visual_probe: false,
             hurt_observed: false,
+            sidebar_probe: false,
+            sidebar_observed: false,
+            sidebar_panel: None,
+            sidebar_revision: None,
             projection_policy: ProjectionPolicy::VerifiedOnly,
             inventory_armed: false,
             swap_control: None,
@@ -215,7 +224,9 @@ impl Probe {
             return;
         }
         self.done = true;
-        if let Some(live) = self.live.as_ref() {
+        if let Some(live) = self.live.as_mut() {
+            // Removing the panel also removes its last visible fixture text.
+            live.sidebar_panel.take();
             {
                 let mut display = live.terrain.borrow_mut();
                 display.connected = false;
@@ -232,6 +243,7 @@ impl Probe {
             }
         }
         self.engine.session_mut().disconnect_fixture_craft();
+        self.engine.session_mut().disconnect_fixture_sidebar();
         self.engine.session_mut().discard_combat_observations();
         if let Some(timer) = self.timer.take() {
             self.window.clear_timeout_with_handle(timer);
@@ -480,6 +492,36 @@ impl Probe {
         true
     }
 
+    fn sync_sidebar(
+        window: &Window,
+        session: &OfflineSession,
+        live: &mut LiveProbe,
+    ) -> Result<(), JsValue> {
+        if !live.started || !live.sidebar_probe {
+            return Ok(());
+        }
+        let Some(revision) = session.fixture_sidebar_revision() else {
+            live.sidebar_panel.take();
+            live.sidebar_revision = None;
+            return Ok(());
+        };
+        if live.sidebar_revision == Some(revision) {
+            return Ok(());
+        }
+        if live.sidebar_panel.is_none() {
+            let document = window.document().ok_or_else(|| JsValue::from_str("fixture sidebar requires a document"))?;
+            let body = document.body().ok_or_else(|| JsValue::from_str("fixture sidebar requires a body"))?;
+            live.sidebar_panel = Some(ScoreboardPanel::mount(&document, &body)?);
+        }
+        if let Some(panel) = live.sidebar_panel.as_ref() {
+            let view = session.fixture_sidebar_view();
+            panel.set(view.as_ref())?;
+            live.sidebar_observed |= view.as_ref().is_some_and(|view| !view.rows.is_empty());
+            live.sidebar_revision = Some(revision);
+        }
+        Ok(())
+    }
+
     fn update_live(&mut self, probe: &Weak<RefCell<Self>>) -> Result<(), JsValue> {
         let Some(live) = self.live.as_mut() else {
             return Ok(());
@@ -642,6 +684,7 @@ impl Probe {
                 state.revision = state.revision.wrapping_add(1);
             }
         }
+        Self::sync_sidebar(&self.window, self.engine.session(), live)?;
         let Some(entry) = self.engine.session().play_entry() else {
             return Ok(());
         };
@@ -701,6 +744,7 @@ impl Probe {
             )?;
             live.started = true;
             live.correction_revision = revision;
+            Self::sync_sidebar(&self.window, self.engine.session(), live)?;
             if live.inventory_probe {
                 let body = self
                     .window
@@ -1108,6 +1152,16 @@ pub fn probe_eagler_local_hurt(url: &str, username: &str) -> Result<Promise, JsV
     )
 }
 
+/// Show a bounded, inert sidebar for a synthetic Direct loopback session.
+#[wasm_bindgen]
+pub fn probe_eagler_local_sidebar(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions { sidebar_probe: true, ..Default::default() },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]
@@ -1135,6 +1189,7 @@ struct DirectFixtureOptions {
     craft_probe: bool,
     entity_visual_probe: bool,
     hurt_probe: bool,
+    sidebar_probe: bool,
     projection_policy: ProjectionPolicy,
 }
 
@@ -1157,6 +1212,10 @@ fn local_direct_live(
             .arm_fixture_craft()
             .map_err(|e| JsValue::from_str(&format!("could not arm crafting fixture: {e:?}")))?;
     }
+    if options.sidebar_probe {
+        session.session_mut().arm_fixture_sidebar()
+            .map_err(|_| JsValue::from_str("could not arm fixture sidebar"))?;
+    }
     let first = session
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
@@ -1168,6 +1227,7 @@ fn local_direct_live(
     live.placement_probe = options.placement_probe;
     live.craft_probe = options.craft_probe;
     live.entity_visual_probe = options.entity_visual_probe;
+    live.sidebar_probe = options.sidebar_probe;
     if live.entity_visual_probe {
         live.terrain.borrow_mut().visual_entities = Some(EntityVisual::default());
     }
@@ -1302,7 +1362,11 @@ fn start_probe(
         let closed = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
             let mut state = state.borrow_mut();
             let has_fixture_evidence = state.live.as_ref().is_some_and(|live| {
-                live.started && (live.last_motion.is_some() || live.hurt_observed)
+                live.started && if live.sidebar_probe {
+                    live.sidebar_observed
+                } else {
+                    live.last_motion.is_some() || live.hurt_observed
+                }
             });
             let result = if let Engine::Direct(direct) = &mut state.engine {
                 if event.was_clean() && event.code() == 1000 && has_fixture_evidence {

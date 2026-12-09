@@ -33,6 +33,9 @@ pub mod framing;
 #[cfg(target_arch = "wasm32")]
 mod login_web;
 
+#[cfg(target_arch = "wasm32")]
+mod browser_scoreboard;
+
 pub mod registry_catalog;
 
 pub mod dimension;
