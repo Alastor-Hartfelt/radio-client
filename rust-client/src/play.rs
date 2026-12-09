@@ -20,6 +20,7 @@ use crate::{
     system_chat_wire::{self, SystemChatError},
     scoreboard_wire::{self, ScoreboardWireError},
     teams_wire::{self, TeamError},
+    tracking_notice_wire::{self, TrackingNoticeError},
     framing::MAX_PACKET_BYTES,
     player_info_wire::{self, PlayerInfoError},
     recipe_sync_wire::{self, RecipeSyncError},
@@ -69,6 +70,7 @@ pub enum PlayError {
     Passengers(PassengerWireError),
     Attributes(AttributeError),
     Advancement(AdvancementWireError),
+    TrackingNotice(TrackingNoticeError),
     StartupMetadata(PlayStartupError),
     BorderDelta(PlayMetadataError),
     SystemChat(SystemChatError),
@@ -216,6 +218,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             player_info_wire::validate_player_info_update(payload).map_err(PlayError::PlayerInfo)?,
         player_info_wire::PLAY_PLAYER_INFO_REMOVE_ID =>
             player_info_wire::validate_player_info_remove(payload).map_err(PlayError::PlayerInfo)?,
+        tracking_notice_wire::BLOCK_DESTRUCTION_ID | tracking_notice_wire::PROJECTILE_POWER_ID =>
+            tracking_notice_wire::discard_tracking_notice(id, payload).map_err(PlayError::TrackingNotice)?,
         advancement_wire::UPDATE_ADVANCEMENTS_ID =>
             advancement_wire::discard_update_advancements(payload).map_err(PlayError::Advancement)?,
         recipe_sync_wire::RECIPE_BOOK_ADD_ID =>

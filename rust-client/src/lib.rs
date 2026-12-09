@@ -133,6 +133,7 @@ pub mod container_click;
 
 pub mod advancement_wire;
 pub mod block_entity_data_wire;
+pub mod tracking_notice_wire;
 pub mod block_shapes;
 
 pub mod direct_play;
