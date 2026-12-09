@@ -258,12 +258,16 @@ try {
   await fence();
 
   async function paneProofs() {
+    const hud = page.locator('#local-door-hud');
+    assert.equal(await hud.count(), 1);
     if (noChat) {
       assert.equal(await line.count(), 0);
       assert.equal(await bar.isHidden(), true);
     } else {
       await until(async () => await bar.isVisible() && (await bar.textContent()) === 'Door room overlay',
         'actual literal door overlay did not render');
+      assert.equal(await hud.locator('#fixture-action-bar').count(), 1);
+      assert.equal(await hud.locator('#fixture-system-chat').count(), 1);
       if (clearChat) assert.equal(await line.count(), 0, 'clear case has no alternate chat proof');
       else {
         await until(async () => await line.count() === 1 && await line.textContent() === 'Door room <b>literal</b>',
@@ -276,6 +280,7 @@ try {
       await selected().getAttribute('data-slot') === String(expectedSlot) &&
       (await selected().textContent())?.endsWith('empty'),
     'numeric server-confirmed selected empty slot not visible');
+    assert.equal(await hud.locator('#fixture-readonly-inventory').count(), 1);
     if (noHotbar) {
       assert.equal((await readonly.locator('.fixture-readonly-hotbar-slot').allTextContents())
         .every(text => text.endsWith('empty')), true, 'no unrelated occupied hotbar slot');
