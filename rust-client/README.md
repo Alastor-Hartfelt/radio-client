@@ -375,3 +375,9 @@ for up to 315 seconds and then close its local connection through trusted
 Leave. The initial 15 seconds still apply until proof, and the observation
 sends no further gameplay writes. The owned check verified five minutes of
 post-action liveness and a read-only rejoin, not a stable release.
+
+The separate Local Sandbox exercises more than one aimed Creative edit on a
+disposable owned Direct plot. It keeps movement available while awaiting
+the server, and the edit status advances only after an exact ACK, an
+authoritative block update and a current draw. It is not a general server
+client; ordinary Local Preview remains read-only.

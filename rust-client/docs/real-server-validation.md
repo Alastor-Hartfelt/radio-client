@@ -1102,3 +1102,29 @@ observed 1006 on both attempts without forcing its grace timer. No valid
 upstream close frame was established. This tests a five-minute observation
 after one verified action, not five minutes of active gameplay, arbitrary
 server play, world saves or restarts, or a stable release.
+
+### Reusable Creative actions in the owned Direct sandbox
+
+The dedicated numeric-loopback sandbox admitted two distinct trusted mouse
+actions in one normal Creative movement session. Before either action,
+stock 26.2 confirmed the complete one-stone inventory, the current grounded
+pose, a rendered native column and signed liveness. The first action
+left-clicked one aimed Stone block to break it; after fresh sideways motion
+and a new trusted aim, the second action right-clicked the top of a separate
+Stone support to place. The target cells were selected by the actual drawn
+camera, not fixed action coordinates in the client.
+
+The independent server confirmed both native requests, authoritative AIR
+and STONE, ACK sequences 1 and 2, movement before, between and after the
+edits, and an unchanged non-target ground and inventory census. Chromium
+observed 14,825 and 15,123 changed pixels from respective fixed camera
+comparisons. The only optional writes were break, swing, place, swing.
+Both endpoints observed matching signed liveness around gameplay. Trusted
+Leave confirmed local code 1000, and the native room retired. This does
+not demonstrate a normal upstream close.
+
+This deliberately disposable Creative sandbox has a bounded fixed plot,
+admitted block states, one in-flight action, eight total attempts, and a
+two-minute session. It does not expose mutations in ordinary Local Preview.
+It does not establish representative Creative/Survival gameplay, public
+server authentication, physical devices, or stable release parity.
