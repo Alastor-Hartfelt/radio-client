@@ -110,6 +110,16 @@ starts with fresh state. It neither sends chat nor modifies inventory or
 terrain. This is an integrated synthetic preview, not real-server support.
 The normal `index.html` does not load these optional page assets.
 
+Local Play tries the packaged WebGPU renderer before connecting. If setup
+cannot finish, it uses WebGL2 without dialing twice. If a running WebGPU
+device stops, click Join again to retry on WebGL2; it never reconnects on
+its own. The test harness reports the selected backend. Normal Chromium
+CI checks real WebGL2 pixels, an intentionally rejected GPU setup, and
+a WebGPU lifecycle mock driven by actual Rust mesh uploads. Its separate
+`--webgpu` mode tests the actual production renderer when supported or
+verifies fallback when the browser cannot submit a WebGPU frame. A
+fallback pass is not a WebGPU pixel pass or a hardware performance result.
+
 ### Reading build-size and startup measurements
 
 Run `node scripts/report-preview-size.mjs` after packaging, or open the Rust CI job summary. The report counts startup files the browser actually needs, not TypeScript declarations or the artifact ZIP. It lists forced WebGL2 and the additional WebGPU-attempt cost separately. Gzip sizes are estimates, not measured network transfer.
