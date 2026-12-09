@@ -79,7 +79,7 @@ pub(crate) fn network_vertices(
             data.extend_from_slice(&color);
         }
     }
-    (!data.is_empty()).then_some(data)
+    Some(data)
 }
 
 /// Column-major affine transform matching `Camera::view` (positive depth).

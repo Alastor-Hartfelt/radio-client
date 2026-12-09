@@ -9,6 +9,7 @@ use crate::{
     camera::Camera,
     input::Input,
     scene,
+    terrain_cache::TerrainCache,
     voxel_collision::{self, EYE_HEIGHT},
     world::World,
 };
@@ -124,6 +125,21 @@ impl WebGlRenderer {
             _program: program,
             _vertices: vertices,
         })
+    }
+
+    fn replace_mesh(&mut self, data: &[f32]) -> Result<(), JsValue> {
+        let count = i32::try_from(data.len() / 9).map_err(|_| err("Terrain mesh is too large."))?;
+        self.gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self._vertices));
+        self.gl.buffer_data_with_array_buffer_view(
+            Gl::ARRAY_BUFFER,
+            &js_sys::Float32Array::from(data),
+            Gl::DYNAMIC_DRAW,
+        );
+        if self.gl.get_error() != Gl::NO_ERROR {
+            return Err(err("WebGL2 rejected a terrain mesh update."));
+        }
+        self.count = count;
+        Ok(())
     }
 
     fn draw(&self, camera: &Camera, width: u32, height: u32) {
@@ -315,10 +331,80 @@ thread_local! {
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
 }
 
+pub(crate) struct LiveTerrain {
+    pub cache: TerrainCache,
+    pub revision: u64,
+    pub correction: Option<Camera>,
+}
+
+type MotionHook = Box<dyn FnMut(f64, Camera, bool)>;
+
+enum TerrainPreview {
+    Captured(World),
+    Live {
+        state: Rc<RefCell<LiveTerrain>>,
+        motion: MotionHook,
+    },
+}
+
 struct NetworkPreview {
-    world: World,
+    source: TerrainPreview,
     vertices: Vec<f32>,
     camera: Camera,
+}
+
+pub(crate) fn camera_from_spawn(spawn: [f64; 3], yaw: f32, pitch: f32) -> Result<Camera, JsValue> {
+    if spawn
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > 1_000_000.0)
+        || !yaw.is_finite()
+        || !pitch.is_finite()
+    {
+        return Err(err("Network fixture spawn is outside preview bounds."));
+    }
+    Ok(Camera {
+        position: [
+            spawn[0] as f32,
+            spawn[1] as f32 + EYE_HEIGHT,
+            spawn[2] as f32,
+        ],
+        yaw: std::f32::consts::PI + yaw.to_radians(),
+        pitch: -pitch.to_radians(),
+    })
+}
+
+fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
+    let mut all = Vec::new();
+    for (coords, column) in state.cache.columns() {
+        let next = scene::network_vertices(
+            state.cache.world(),
+            coords,
+            column.first_section_y * 16,
+            column.section_count,
+        )
+        .ok_or_else(|| err("Live terrain column exceeds preview limits."))?;
+        if next.len() > 65_536 * 54 - all.len() {
+            return Err(err("Live terrain mesh exceeds the display budget."));
+        }
+        all.extend(next);
+    }
+    Ok(all)
+}
+
+pub(crate) fn start_live_fixture(
+    state: Rc<RefCell<LiveTerrain>>,
+    camera: Camera,
+    motion: MotionHook,
+) -> Result<(), JsValue> {
+    let vertices = live_vertices(&state.borrow())?;
+    start(
+        None,
+        Some(NetworkPreview {
+            source: TerrainPreview::Live { state, motion },
+            vertices,
+            camera,
+        }),
+    )
 }
 
 pub(crate) fn start_network_fixture(
@@ -327,30 +413,17 @@ pub(crate) fn start_network_fixture(
     min_y: i32,
     section_count: usize,
     spawn: [f64; 3],
-    yaw_degrees: f32,
-    pitch_degrees: f32,
+    yaw: f32,
+    pitch: f32,
 ) -> Result<(), JsValue> {
-    if spawn
-        .iter()
-        .any(|v| !v.is_finite() || v.abs() > 1_000_000.0)
-    {
-        return Err(err("Network fixture spawn is outside preview bounds."));
-    }
     let vertices = scene::network_vertices(&world, column, min_y, section_count)
+        .filter(|vertices| !vertices.is_empty())
         .ok_or_else(|| err("Network fixture terrain is missing or exceeds preview limits."))?;
-    let camera = Camera {
-        position: [
-            spawn[0] as f32,
-            spawn[1] as f32 + EYE_HEIGHT,
-            spawn[2] as f32,
-        ],
-        yaw: std::f32::consts::PI + yaw_degrees.to_radians(),
-        pitch: -pitch_degrees.to_radians(),
-    };
+    let camera = camera_from_spawn(spawn, yaw, pitch)?;
     start(
         None,
         Some(NetworkPreview {
-            world,
+            source: TerrainPreview::Captured(world),
             vertices,
             camera,
         }),
@@ -372,7 +445,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         .get_element_by_id("game")
         .ok_or_else(|| err("Missing terrain canvas."))?
         .dyn_into::<HtmlCanvasElement>()?;
-    let renderer = match renderer {
+    let mut renderer = match renderer {
         Some(renderer) => renderer,
         None => {
             let owned;
@@ -388,8 +461,8 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     let controls = Rc::new(RefCell::new(Controls::default()));
     attach_controls(&canvas, &controls)?;
 
-    let (collision_world, mut camera) = match preview {
-        Some(preview) => (Some(preview.world), preview.camera),
+    let (mut terrain, mut camera) = match preview {
+        Some(preview) => (Some(preview.source), preview.camera),
         None => (
             None,
             Camera {
@@ -400,6 +473,10 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         ),
     };
     let mut blocked = false;
+    let mut revision = match &terrain {
+        Some(TerrainPreview::Live { state, .. }) => state.borrow().revision,
+        _ => 0,
+    };
     let mut last_time = None::<f64>;
     let mut frame_index = 0_u64;
     let browser = window.clone();
@@ -414,24 +491,57 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
             let [side, forward] = controls.input.movement();
             (dx, dy, side, forward)
         };
+        let mut refreshed = false;
+        if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+            let mut world = state.borrow_mut();
+            if let Some(corrected) = world.correction.take() {
+                camera = corrected;
+                refreshed = true;
+            }
+            if revision != world.revision {
+                let updated = live_vertices(&world).and_then(|data| match &mut renderer {
+                    Renderer::WebGl(renderer) => renderer.replace_mesh(&data),
+                    _ => Err(err("Live fixture requires WebGL2")),
+                });
+                if let Err(error) = updated {
+                    set_failed(&status, &error.as_string().unwrap_or_default());
+                    return;
+                }
+                revision = world.revision;
+                refreshed = true;
+            }
+        }
         let moved = (dt > 0.0 && (side != 0.0 || forward != 0.0)) || dx != 0.0 || dy != 0.0;
         if moved {
             camera.look(dx as f32, dy as f32);
-            if let Some(world) = &collision_world {
-                let mut target = camera;
-                target.move_horizontal(side, forward, 5.0 * dt);
-                (camera.position, blocked) = voxel_collision::move_horizontal(
-                    world,
-                    camera.position,
-                    [
-                        target.position[0] - camera.position[0],
-                        target.position[2] - camera.position[2],
-                    ],
-                );
-            } else {
-                camera.move_horizontal(side, forward, 5.0 * dt);
-                for axis in &mut camera.position {
-                    *axis = axis.clamp(-48.0, 48.0);
+            let mut target = camera;
+            target.move_horizontal(side, forward, 5.0 * dt);
+            let delta = [
+                target.position[0] - camera.position[0],
+                target.position[2] - camera.position[2],
+            ];
+            match &mut terrain {
+                Some(TerrainPreview::Captured(world)) => {
+                    (camera.position, blocked) =
+                        voxel_collision::move_horizontal(world, camera.position, delta);
+                }
+                Some(TerrainPreview::Live { state, motion }) => {
+                    let world = state.borrow();
+                    if world.cache.columns().len() != 0 {
+                        (camera.position, blocked) = voxel_collision::move_horizontal(
+                            world.cache.world(),
+                            camera.position,
+                            delta,
+                        );
+                        drop(world);
+                        motion(timestamp, camera, blocked);
+                    }
+                }
+                None => {
+                    for axis in &mut target.position {
+                        *axis = axis.clamp(-48.0, 48.0);
+                    }
+                    camera = target;
                 }
             }
         }
@@ -439,7 +549,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         let width = (f64::from(canvas.client_width()) * ratio).min(2048.0) as u32;
         let height = (f64::from(canvas.client_height()) * ratio).min(1536.0) as u32;
         let resized = width != canvas.width() || height != canvas.height();
-        if width > 0 && height > 0 && (frame_index == 0 || moved || resized) {
+        if width > 0 && height > 0 && (frame_index == 0 || moved || resized || refreshed) {
             if resized {
                 canvas.set_width(width);
                 canvas.set_height(height);
@@ -459,7 +569,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 let _ = canvas.set_attribute("data-vertices", &renderer.count().to_string());
                 let _ = status.set_attribute("data-renderer", backend);
                 let _ = status.set_attribute("data-state", "ready");
-                let source = if collision_world.is_some() {
+                let source = if terrain.is_some() {
                     "synthetic-network"
                 } else {
                     "generated-demo"
@@ -471,6 +581,8 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
             }
             frame_index += 1;
             let _ = canvas.set_attribute("data-frame", &frame_index.to_string());
+            let _ = canvas.set_attribute("data-terrain-revision", &revision.to_string());
+            let _ = canvas.set_attribute("data-vertices", &renderer.count().to_string());
             let _ =
                 canvas.set_attribute("data-collision", if blocked { "blocked" } else { "clear" });
             let _ = canvas.set_attribute(

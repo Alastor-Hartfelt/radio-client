@@ -1,22 +1,33 @@
 //! Browser transport for offline login/configuration on a synthetic loopback peer.
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
 
 use js_sys::{ArrayBuffer, Function, Promise, Uint8Array};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{BinaryType, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
+    browser::{self, LiveTerrain},
+    camera::Camera,
     loopback_fixture::{port as fixture_port, HOST},
     offline_session::{OfflineSession, Phase},
+    play::{Movement, MovementChange, Rotation},
     protocol::MAX_FRAME_BYTES,
-    wisp_v1::{WispClientClose, WispError, WispEvent, WispState, WispTcpStream},
+    terrain_cache::TerrainCache,
+    voxel_collision::EYE_HEIGHT,
+    wisp_outbox::WispOutbox,
+    wisp_v1::{WispClientClose, WispError, WispEvent, WispServerClose, WispState, WispTcpStream},
 };
 
 const WISP_FIXTURE_HOST: &str = "radio-fixture.invalid";
 const WISP_FIXTURE_PORT: u16 = 25565;
 const DEADLINE_MS: i32 = 5_000;
 const MESSAGE_LIMIT: usize = MAX_FRAME_BYTES + 3;
+const MAX_BROWSER_BUFFER: usize = 2 * 1024 * 1024;
 const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
+const SUSTAINED: &str = "Synthetic interactive session completed";
 const TERRAIN: &str = "Synthetic network terrain loaded";
 const SPAWNED: &str = "Synthetic Play spawn acknowledged";
 const FINISHED: &str = "Configuration finished (not in play)";
@@ -29,6 +40,8 @@ enum Transport {
     Wisp {
         stream: WispTcpStream,
         pending: Option<Vec<u8>>,
+        initial_drained: bool,
+        outbox: WispOutbox,
     },
 }
 
@@ -36,10 +49,44 @@ fn wisp_error(error: WispError) -> JsValue {
     JsValue::from_str(&format!("invalid Wisp fixture exchange: {error:?}"))
 }
 
+fn flush_wisp(
+    socket: &WebSocket,
+    stream: &mut WispTcpStream,
+    outbox: &mut WispOutbox,
+) -> Result<(), JsValue> {
+    while stream.credits() > 0 && !outbox.is_empty() {
+        let pending = outbox.next_payload_len().unwrap_or(0).saturating_add(5);
+        if socket.buffered_amount() as usize > MAX_BROWSER_BUFFER.saturating_sub(pending) {
+            return Err(JsValue::from_str(
+                "Wisp browser send buffer exceeded its limit",
+            ));
+        }
+        let Some(frame) = outbox.next_message(stream).map_err(wisp_error)? else {
+            break;
+        };
+        socket.send_with_u8_array(&frame)?;
+    }
+    Ok(())
+}
+
+fn enqueue_wisp(outbox: &mut WispOutbox, bytes: &[u8]) -> Result<(), JsValue> {
+    outbox
+        .push(bytes)
+        .map_err(|e| JsValue::from_str(&format!("Wisp outbox exceeded its limits: {e:?}")))
+}
+
+struct LiveProbe {
+    terrain: Rc<RefCell<LiveTerrain>>,
+    started: bool,
+    last_motion: Option<f64>,
+    correction_revision: u64,
+}
+
 struct Probe {
     transport: Transport,
     test_spawn: bool,
     test_terrain: bool,
+    live: Option<LiveProbe>,
     session: OfflineSession,
     socket: WebSocket,
     window: Window,
@@ -47,6 +94,7 @@ struct Probe {
     received: usize,
     opened: bool,
     done: bool,
+    waiting_for_flush: bool,
     resolve: Function,
     reject: Function,
 }
@@ -82,7 +130,9 @@ impl Probe {
             Ok(()) => {
                 let _ = self.resolve.call1(
                     &JsValue::UNDEFINED,
-                    &JsValue::from_str(if self.test_terrain {
+                    &JsValue::from_str(if self.live.is_some() {
+                        SUSTAINED
+                    } else if self.test_terrain {
                         TERRAIN
                     } else if self.test_spawn {
                         SPAWNED
@@ -97,7 +147,118 @@ impl Probe {
         }
     }
 
-    fn receive(&mut self, event: MessageEvent) -> Result<bool, JsValue> {
+    fn send_tcp(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        match &mut self.transport {
+            Transport::Raw => self.socket.send_with_u8_array(bytes),
+            Transport::Wisp { stream, outbox, .. } => {
+                enqueue_wisp(outbox, bytes)?;
+                flush_wisp(&self.socket, stream, outbox)
+            }
+        }
+    }
+
+    fn finish_when_writes_drain(&mut self) -> bool {
+        if let Transport::Wisp { outbox, .. } = &self.transport {
+            if !outbox.is_empty() {
+                self.waiting_for_flush = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn send_motion(&mut self, time: f64, camera: Camera, collided: bool) -> Result<(), JsValue> {
+        let Some(live) = self.live.as_mut() else {
+            return Ok(());
+        };
+        if self.done || !live.started || live.last_motion.is_some_and(|last| time - last < 95.0) {
+            return Ok(());
+        }
+        live.last_motion = Some(time);
+        let movement = Movement {
+            change: MovementChange::PositionRotation(
+                [
+                    camera.position[0] as f64,
+                    (camera.position[1] - EYE_HEIGHT) as f64,
+                    camera.position[2] as f64,
+                ],
+                Rotation {
+                    yaw: camera.yaw.to_degrees() - 180.0,
+                    pitch: -camera.pitch.to_degrees(),
+                },
+            ),
+            // The loopback world is a flat floor. There is no vertical simulation yet.
+            on_ground: true,
+            horizontal_collision: collided,
+        };
+        let bytes = self
+            .session
+            .encode_and_record_movement(movement)
+            .map_err(|e| JsValue::from_str(&format!("fixture movement error: {e:?}")))?;
+        self.send_tcp(&bytes)
+    }
+
+    fn update_live(&mut self, probe: &Weak<RefCell<Self>>) -> Result<(), JsValue> {
+        let Some(live) = self.live.as_mut() else {
+            return Ok(());
+        };
+        let next = self.session.take_terrain();
+        let forget = self.session.take_unloaded_column();
+        let reset = self.session.take_dimension_reset();
+        if next.is_some() || forget.is_some() || reset {
+            let mut state = live.terrain.borrow_mut();
+            if reset {
+                state.cache =
+                    TerrainCache::new(4).map_err(|_| JsValue::from_str("invalid terrain cache"))?;
+            }
+            if let Some(chunk) = next {
+                state
+                    .cache
+                    .insert(chunk)
+                    .map_err(|e| JsValue::from_str(&format!("invalid cached terrain: {e:?}")))?;
+            }
+            if let Some(column) = forget {
+                state.cache.unload(column);
+            }
+            state.revision = state.revision.wrapping_add(1);
+        }
+        let Some(entry) = self.session.play_entry() else {
+            return Ok(());
+        };
+        let Some(spawn) = entry.position else {
+            return Ok(());
+        };
+        let revision = self.session.position_revision();
+        let camera =
+            browser::camera_from_spawn(spawn.position, spawn.rotation.yaw, spawn.rotation.pitch)?;
+        if live.started && live.correction_revision != revision {
+            live.terrain.borrow_mut().correction = Some(camera);
+            live.correction_revision = revision;
+        } else if !live.started && live.terrain.borrow().cache.columns().len() > 0 {
+            let weak = probe.clone();
+            browser::start_live_fixture(
+                Rc::clone(&live.terrain),
+                camera,
+                Box::new(move |time, camera, collided| {
+                    if let Some(state) = weak.upgrade() {
+                        let mut state = state.borrow_mut();
+                        if let Err(e) = state.send_motion(time, camera, collided) {
+                            state.settle(Err(e));
+                        }
+                    }
+                }),
+            )?;
+            live.started = true;
+            live.correction_revision = revision;
+        }
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        event: MessageEvent,
+        probe: &Weak<RefCell<Self>>,
+    ) -> Result<bool, JsValue> {
         if !self.opened {
             return Err(JsValue::from_str("login fixture sent data before opening"));
         }
@@ -115,43 +276,50 @@ impl Probe {
         let bytes = Uint8Array::new(&source).to_vec();
         let tcp_data = match &mut self.transport {
             Transport::Raw => bytes.as_slice(),
-            Transport::Wisp { stream, pending } => {
-                match stream.receive(&bytes).map_err(wisp_error)? {
-                    WispEvent::Greeting { .. } => {
-                        let connect = stream
-                            .connect(WISP_FIXTURE_HOST, WISP_FIXTURE_PORT)
-                            .map_err(wisp_error)?;
-                        self.socket.send_with_u8_array(&connect)?;
-                        if stream.credits() > 0 {
-                            if let Some(initial) = pending.take() {
-                                let data = stream.send(&initial).map_err(wisp_error)?;
-                                self.socket.send_with_u8_array(&data)?;
-                            }
-                        }
-                        return Ok(false);
+            Transport::Wisp {
+                stream,
+                pending,
+                initial_drained,
+                outbox,
+            } => match stream.receive(&bytes).map_err(wisp_error)? {
+                WispEvent::Greeting { .. } => {
+                    let connect = stream
+                        .connect(WISP_FIXTURE_HOST, WISP_FIXTURE_PORT)
+                        .map_err(wisp_error)?;
+                    self.socket.send_with_u8_array(&connect)?;
+                    if let Some(initial) = pending.take() {
+                        enqueue_wisp(outbox, &initial)?;
                     }
-                    WispEvent::Credit { .. } => {
-                        if stream.credits() > 0 {
-                            if let Some(initial) = pending.take() {
-                                let data = stream.send(&initial).map_err(wisp_error)?;
-                                self.socket.send_with_u8_array(&data)?;
-                            }
-                        }
-                        return Ok(false);
-                    }
-                    WispEvent::Closed(reason) => {
-                        return Err(JsValue::from_str(&format!(
-                            "Wisp fixture closed before completion: {reason:?}"
-                        )));
-                    }
-                    WispEvent::Data(data) => {
-                        if pending.is_some() {
-                            return Err(JsValue::from_str("Wisp fixture sent data before login"));
-                        }
-                        data
-                    }
+                    flush_wisp(&self.socket, stream, outbox)?;
+                    *initial_drained = outbox.is_empty();
+                    return Ok(false);
                 }
-            }
+                WispEvent::Credit { .. } => {
+                    flush_wisp(&self.socket, stream, outbox)?;
+                    *initial_drained |= outbox.is_empty();
+                    return Ok(self.waiting_for_flush && outbox.is_empty());
+                }
+                WispEvent::Closed(WispServerClose::Voluntary)
+                    if self
+                        .live
+                        .as_ref()
+                        .is_some_and(|live| live.started && live.last_motion.is_some())
+                        && outbox.is_empty() =>
+                {
+                    return Ok(true);
+                }
+                WispEvent::Closed(reason) => {
+                    return Err(JsValue::from_str(&format!(
+                        "Wisp fixture closed before completion: {reason:?}"
+                    )));
+                }
+                WispEvent::Data(data) => {
+                    if !*initial_drained || self.waiting_for_flush {
+                        return Err(JsValue::from_str("Wisp fixture sent data before login"));
+                    }
+                    data
+                }
+            },
         };
         let mut unread = tcp_data;
         while !unread.is_empty() {
@@ -165,15 +333,11 @@ impl Probe {
             }
             unread = &unread[step.consumed..];
             if !step.send.is_empty() {
-                match &mut self.transport {
-                    Transport::Raw => self.socket.send_with_u8_array(&step.send)?,
-                    Transport::Wisp { stream, .. } => {
-                        let data = stream.send(&step.send).map_err(wisp_error)?;
-                        self.socket.send_with_u8_array(&data)?;
-                    }
-                }
+                self.send_tcp(&step.send)?;
             }
-            if self.test_terrain {
+            if self.live.is_some() {
+                self.update_live(probe)?;
+            } else if self.test_terrain {
                 if let Some(chunk) = self.session.take_terrain() {
                     let entry = self
                         .session
@@ -191,7 +355,7 @@ impl Probe {
                         spawn.rotation.yaw,
                         spawn.rotation.pitch,
                     )?;
-                    return Ok(true);
+                    return Ok(self.finish_when_writes_drain());
                 }
             }
             match self.session.phase {
@@ -200,7 +364,7 @@ impl Probe {
                         JsValue::from_str(&format!("fixture could not enter Play: {error:?}"))
                     })?;
                 }
-                Phase::ConfigurationFinished => return Ok(true),
+                Phase::ConfigurationFinished => return Ok(self.finish_when_writes_drain()),
                 Phase::Play
                     if !self.test_terrain
                         && self
@@ -209,7 +373,7 @@ impl Probe {
                             .and_then(|entry| entry.position)
                             .is_some() =>
                 {
-                    return Ok(true);
+                    return Ok(self.finish_when_writes_drain());
                 }
                 Phase::Stopped => {
                     return Err(JsValue::from_str("login fixture rejected the login"))
@@ -225,28 +389,34 @@ impl Probe {
 /// Eaglercraft transport, or entering Play. This is a fixture API, not a server list.
 #[wasm_bindgen]
 pub fn probe_local_login(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_login(url, username, false, false, false)
+    local_login(url, username, false, false, false, false)
 }
 
 /// Test the Wisp v1 transport with a loopback relay and fixed synthetic target.
 /// This does not resolve or connect to a public relay or Minecraft server.
 #[wasm_bindgen]
 pub fn probe_wisp_local_login(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_login(url, username, true, false, false)
+    local_login(url, username, true, false, false, false)
 }
 
 /// Smoke-test an absolute spawn in a local synthetic Play exchange. This
 /// does not load world terrain or establish playable connectivity.
 #[wasm_bindgen]
 pub fn probe_wisp_local_spawn(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_login(url, username, true, true, false)
+    local_login(url, username, true, true, false, false)
 }
 
 /// Render one server-provided local fixture column, then close the exchange.
 /// Keyboard controls operate on the captured terrain, not a live session.
 #[wasm_bindgen]
 pub fn probe_wisp_local_terrain(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_login(url, username, true, true, true)
+    local_login(url, username, true, true, true, false)
+}
+
+/// Keep a controlled loopback fixture connected for interactive terrain tests.
+#[wasm_bindgen]
+pub fn probe_wisp_local_interactive(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_login(url, username, true, true, true, true)
 }
 
 fn local_login(
@@ -255,6 +425,7 @@ fn local_login(
     wisp: bool,
     test_spawn: bool,
     test_terrain: bool,
+    interactive: bool,
 ) -> Result<Promise, JsValue> {
     let port = fixture_port(url)
         .ok_or_else(|| JsValue::from_str("login fixture requires ws://127.0.0.1:<port>"))?;
@@ -276,21 +447,39 @@ fn local_login(
             Transport::Wisp {
                 stream: WispTcpStream::new(1).map_err(wisp_error)?,
                 pending: Some(initial),
+                initial_drained: false,
+                outbox: WispOutbox::new(),
             },
             None,
         )
     } else {
         (Transport::Raw, Some(initial))
     };
-    let mut initialized = Some((session, transport, raw_initial));
+    let live = if interactive {
+        Some(LiveProbe {
+            terrain: Rc::new(RefCell::new(LiveTerrain {
+                cache: TerrainCache::new(4)
+                    .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
+                revision: 0,
+                correction: None,
+            })),
+            started: false,
+            last_motion: None,
+            correction_revision: 0,
+        })
+    } else {
+        None
+    };
+    let mut initialized = Some((session, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
-        let (session, transport, initial) = initialized
+        let (session, transport, initial, live) = initialized
             .take()
             .expect("Promise initializer executes once");
         let probe = Rc::new(RefCell::new(Probe {
             transport,
             test_spawn,
             test_terrain,
+            live,
             session,
             socket: socket.clone(),
             window: window.clone(),
@@ -298,6 +487,7 @@ fn local_login(
             received: 0,
             opened: false,
             done: false,
+            waiting_for_flush: false,
             resolve,
             reject,
         }));
@@ -316,9 +506,10 @@ fn local_login(
         socket.set_onopen(Some(open.unchecked_ref()));
 
         let state = Rc::clone(&probe);
+        let weak = Rc::downgrade(&probe);
         let message = Closure::wrap(Box::new(move |event: MessageEvent| {
             let mut state = state.borrow_mut();
-            match state.receive(event) {
+            match state.receive(event, &weak) {
                 Ok(false) => {}
                 Ok(true) => state.settle(Ok(())),
                 Err(e) => state.settle(Err(e)),
@@ -346,7 +537,7 @@ fn local_login(
         .into_js_value();
         match window.set_timeout_with_callback_and_timeout_and_arguments_0(
             timeout.unchecked_ref(),
-            DEADLINE_MS,
+            if interactive { 15_000 } else { DEADLINE_MS },
         ) {
             Ok(timer) => probe.borrow_mut().timer = Some(timer),
             Err(e) => probe.borrow_mut().settle(Err(e)),
