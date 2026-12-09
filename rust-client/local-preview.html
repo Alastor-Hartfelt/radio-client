@@ -22,6 +22,8 @@
     #local-preview-status { min-block-size:1.6em; margin:.9rem 0 0; }
     #game { display:block; margin-block-start:1rem; inline-size:100%; aspect-ratio:16/9; background:#101d30; border:1px solid #304464; border-radius:.65rem; }
     #game[data-touch-look-enabled="true"] { touch-action:none; }
+    #game[data-mouse-look-enabled="true"] { cursor:grab; user-select:none; }
+    #game[data-mouse-look-active="true"] { cursor:grabbing; }
     #status { display:none; }
     #local-preview-notices { margin-block-start:1rem; padding:.75rem 1rem 0; border:1px solid #304464; border-radius:.65rem; }
     #local-preview-notices h2 { font-size:1rem; margin:0; color:#b9ddd8; }
