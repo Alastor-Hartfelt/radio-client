@@ -52,10 +52,18 @@ pub(crate) fn wisp_creative_target_matches(href: &str, endpoint: &str) -> bool {
 }
 
 pub(crate) fn direct_observer_target_from_href(href: &str, proxy_port: u16) -> Option<String> {
+    fixed_direct_operator_target(href, "/local-direct-observe.html", proxy_port)
+}
+
+pub(crate) fn direct_creative_target_from_href(href: &str, proxy_port: u16) -> Option<String> {
+    fixed_direct_operator_target(href, "/local-direct-creative.html", proxy_port)
+}
+
+fn fixed_direct_operator_target(href: &str, page: &str, proxy_port: u16) -> Option<String> {
     if proxy_port == 0 {
         return None;
     }
-    let page_target = fixed_page_target(href, "/local-direct-observe.html", "/")?;
+    let page_target = fixed_page_target(href, page, "/")?;
     let endpoint = format!("{WS_PREFIX}{proxy_port}/");
     // The operator hosts the page and dials its separately owned proxy.
     (page_target != endpoint).then_some(endpoint)
@@ -73,6 +81,25 @@ fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_creative_requires_a_separate_exact_operator_page() {
+        let href = "http://127.0.0.1:43000/local-direct-creative.html";
+        assert_eq!(direct_creative_target_from_href(href, 30267).as_deref(),
+            Some("ws://127.0.0.1:30267/"));
+        assert!(direct_creative_target_from_href(href, 43000).is_none());
+        assert!(direct_creative_target_from_href(href, 0).is_none());
+        assert!(direct_observer_target_from_href(href, 30267).is_none());
+        for bad in [
+            "http://127.0.0.1:43000/local-direct-observe.html",
+            "http://127.0.0.1:43000/local-direct-operator.html",
+            "http://127.0.0.1:43000/local-direct-creative.html?else=1",
+            "http://127.0.0.1:043000/local-direct-creative.html",
+            "http://localhost:43000/local-direct-creative.html",
+        ] {
+            assert!(direct_creative_target_from_href(bad, 30267).is_none());
+        }
+    }
 
     #[test]
     fn direct_observer_requires_exact_page_and_distinct_numeric_proxy() {
