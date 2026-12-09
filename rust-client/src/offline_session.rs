@@ -291,6 +291,7 @@ struct MiningAttempt {
 struct MiningWearFence {
     before: MiningHandEvidence,
     updated: Option<MiningHandEvidence>,
+    contradicted: bool,
 }
 
 pub(crate) const FIXTURE_CHAT_MAX_LINES: usize = 8;
@@ -1263,14 +1264,24 @@ impl OfflineSession {
                 .map(|receipt| MiningHandEvidence::from(receipt.hand));
             let current = self.fixture_mining_observed_hand();
             if let Some(fence) = self.fixture_mining.wear_fence.as_mut() {
+                let expected = fence.before.damage.checked_add(1);
+                // An explicit same-slot replacement, jump or rollback is not
+                // coherent one-use wear, even if it later returns to +1.
+                fence.contradicted |= current.is_some_and(|observed| {
+                    observed.slot == fence.before.slot
+                        && (observed.hand != fence.before.hand
+                            || (observed.damage != fence.before.damage
+                                && Some(observed.damage) != expected)
+                            || (fence.updated.is_some() && observed.damage == fence.before.damage))
+                });
                 if fence.updated != current {
                     fence.updated = None;
                 }
                 if let Some(receipt) = receipt.filter(|receipt| {
-                    Some(*receipt) == current
+                    !fence.contradicted && Some(*receipt) == current
                         && receipt.slot == fence.before.slot
                         && receipt.hand == fence.before.hand
-                        && Some(receipt.damage) == fence.before.damage.checked_add(1)
+                        && Some(receipt.damage) == expected
                 }) {
                     fence.updated = Some(receipt);
                 }
@@ -1394,7 +1405,7 @@ impl OfflineSession {
         if let Some(fence) = &self.fixture_mining.wear_fence {
             // A post-STOP ACK, full-menu replacement, other-slot update or
             // unchanged echo cannot unlock another pickaxe use.
-            if fence.updated != Some(current) {
+            if fence.contradicted || fence.updated != Some(current) {
                 return None;
             }
         }
@@ -1488,7 +1499,11 @@ impl OfflineSession {
                 && self.fixture_mining.readonly_authority
                 && evidence.hand != FixtureMiningHand::Empty
             {
-                self.fixture_mining.wear_fence = Some(MiningWearFence { before: evidence, updated: None });
+                self.fixture_mining.wear_fence = Some(MiningWearFence {
+                    before: evidence,
+                    updated: None,
+                    contradicted: false,
+                });
             }
         }
         self.fixture_mining.active = evidence
