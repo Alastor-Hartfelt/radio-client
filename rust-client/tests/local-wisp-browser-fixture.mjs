@@ -7,6 +7,8 @@ import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 import { expectedTrace, loginUsername } from './login-relay-peer.mjs';
 import { startLocalWispRelay, LOCAL_WISP_PATH } from './local-wisp-relay.mjs';
+import { inflateSync } from 'node:zlib';
+import { wispMetadataBodies } from './wisp-play-metadata.mjs';
 import { startLocalWispTcpPeer } from './local-wisp-tcp-peer.mjs';
 
 const host = '127.0.0.1';
@@ -54,6 +56,53 @@ function proofOfRendering(image) {
   assert.ok(grass > 100 && stone > 100, `expected visible grass and stone pixels, got ${grass}/${stone}`);
 }
 
+// TCP reads and Wisp DATA frames may split/coalesce arbitrarily. Verify the
+// independently decoded Java packet suffix before authorizing initial terrain.
+function metadataArrived(messages, expected) {
+  const data = Buffer.concat(messages
+    .filter(body => Buffer.isBuffer(body) && body[0] === 2 && body.readUInt32LE(1) === 1)
+    .map(body => body.subarray(5)));
+  function readVarInt(start, end) {
+    let value = 0;
+    for (let i = 0; i < 3 && start + i < end; i++) {
+      const byte = data[start + i];
+      value |= (byte & 0x7f) << (i * 7);
+      if (!(byte & 0x80)) return [value, start + i + 1];
+    }
+    return null;
+  }
+  const packets = [];
+  for (let offset = 0; offset < data.length;) {
+    const header = readVarInt(offset, data.length);
+    if (!header) break;
+    const [length, start] = header;
+    const end = start + length;
+    if (end > data.length) break;
+    if (!packets.length) {
+      assert.deepEqual(data.subarray(start, end), Buffer.from([3, 8]), 'negotiated compression threshold');
+      packets.push(data.subarray(start, end));
+    } else {
+      const [expanded, body] = readVarInt(start, end);
+      const packet = expanded ? inflateSync(data.subarray(body, end), { maxOutputLength: expanded })
+        : data.subarray(body, end);
+      if (expanded) assert.equal(packet.length, expanded);
+      packets.push(packet);
+    }
+    offset = end;
+  }
+  return packets.length > expected.length
+    && packets.slice(-expected.length).every((body, index) => body.equals(expected[index]));
+}
+
+async function until(check, label) {
+  const deadline = Date.now() + 5000;
+  while (!check()) {
+    if (Date.now() >= deadline) assert.fail(label);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
+const metadataOnly = process.argv.includes('--metadata');
 let browser;
 try {
   await new Promise((resolve, reject) => {
@@ -67,7 +116,9 @@ try {
     '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist',
   ] });
 
-  for (const mode of ['configuration', 'terrain']) {
+  for (const mode of metadataOnly ? ['metadata', 'malformed-metadata'] : ['configuration', 'terrain']) {
+    const terrain = mode !== 'configuration';
+    const malformed = mode === 'malformed-metadata';
     let backend;
     let relay;
     let page;
@@ -104,14 +155,30 @@ try {
         return route.abort();
       });
       await page.goto(origin);
-      const value = await within(page.evaluate(async ({ endpoint, username, mode }) => {
+      await page.evaluate(async ({ endpoint, username, terrain }) => {
         const wasm = await import('/pkg/radio_rust_web.js');
         await wasm.default();
-        return mode === 'terrain'
-          ? await wasm.probe_wisp_local_terrain(endpoint, username)
-          : await wasm.probe_wisp_local_login(endpoint, username);
-      }, { endpoint: relay.url, username: loginUsername, mode }), `Wasm ${mode} probe timed out`);
-      assert.equal(value, mode === 'terrain' ? 'Synthetic network terrain loaded' : 'Configuration finished (not in play)');
+        globalThis.wispProbe = (terrain
+          ? wasm.probe_wisp_local_terrain(endpoint, username)
+          : wasm.probe_wisp_local_login(endpoint, username))
+          .then(ok => ({ ok }), error => ({ error: String(error) }));
+      }, { endpoint: relay.url, username: loginUsername, terrain });
+
+      if (metadataOnly) {
+        const expected = wispMetadataBodies(malformed);
+        await until(() => metadataArrived(inbound, expected), 'exact raw Java metadata never reached Wisp Chromium');
+        assert.equal(await page.locator('#game').getAttribute('data-terrain-source'), null);
+        assert.equal(await page.locator('#game').getAttribute('data-frame'), null);
+        if (malformed) assert.throws(() => backend.connections[0].releaseTerrain(), /not available/);
+        else backend.connections[0].releaseTerrain();
+      }
+      const value = await within(page.evaluate(() => globalThis.wispProbe), `Wasm ${mode} probe timed out`);
+      if (malformed) {
+        assert.match(value.error ?? '', /invalid Wisp fixture exchange/i);
+        assert.doesNotMatch(value.error, /Radio|help|overworld/);
+      } else {
+        assert.deepEqual(value, { ok: terrain ? 'Synthetic network terrain loaded' : 'Configuration finished (not in play)' });
+      }
 
       assert.equal(backend.connections.length, 1, 'one actual loopback TCP backend connection');
       const tcp = backend.connections[0];
@@ -119,7 +186,7 @@ try {
         `Wisp ${mode} did not voluntarily tear down both WebSocket and TCP`, 4000);
       assert.equal(tcp.error, null);
       assert.equal(tcp.complete, true);
-      assert.deepEqual(tcp.trace, expectedTrace('/compression-mixed', mode === 'terrain'));
+      assert.deepEqual(tcp.trace, expectedTrace('/compression-mixed', terrain));
       assert.equal(websocketCount, 1);
       assert.deepEqual(errors, []);
       assert.deepEqual(inbound[0], Buffer.from([3, 0, 0, 0, 0, 0, 0, 0, 0]), 'real adapter starts with zero credit');
@@ -128,14 +195,19 @@ try {
       assert.deepEqual(outbound[0], Buffer.concat([
         Buffer.from([1, 1, 0, 0, 0, 1, 0xdd, 0x63]), Buffer.from('radio-fixture.invalid'),
       ]), 'exact reserved virtual destination, mapped by adapter to loopback TCP');
-      assert.deepEqual(outbound.at(-1), Buffer.from([4, 1, 0, 0, 0, 2]), 'Wasm sent voluntary Wisp CLOSE');
+      if (!malformed) assert.deepEqual(outbound.at(-1), Buffer.from([4, 1, 0, 0, 0, 2]), 'Wasm sent voluntary Wisp CLOSE');
 
-      if (mode === 'terrain') {
+      if (terrain && !malformed) {
         await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
           null, { timeout: 4000 });
         assert.equal(await page.locator('#status').getAttribute('data-renderer'), 'webgl2');
         proofOfRendering(await page.locator('#game').screenshot());
         assert.deepEqual(errors, []);
+      }
+      if (metadataOnly) {
+        assert.equal(await page.locator('a, dialog, input, [role="dialog"]').count(), 0);
+        assert.doesNotMatch(await page.locator('body').innerText(), /help|Radio|radio:fixture|minecraft:overworld/i);
+        if (malformed) assert.equal(await page.locator('#game').getAttribute('data-frame'), null);
       }
     } finally {
       // Explicit disposal even when a probe, timeout or assertion fails.
@@ -146,7 +218,8 @@ try {
       }
     }
   }
-  console.log('Chromium/WASM → local Wisp v1 relay → synthetic Java TCP verified Configuration, acknowledged Play spawn and rendered terrain; both connections closed voluntarily.');
+  if (metadataOnly) console.log('Chromium/WASM → local Wisp → synthetic Java TCP: exact receipt-only Play metadata before first rendered terrain; malformed known metadata rejected without rendering.');
+  else console.log('Chromium/WASM → local Wisp v1 relay → synthetic Java TCP verified Configuration, acknowledged Play spawn and rendered terrain; both connections closed voluntarily.');
 } finally {
   try { await browser?.close(); }
   finally {

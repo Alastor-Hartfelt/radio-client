@@ -1,0 +1,17 @@
+// Exact 26.2 Play vectors, synthetic only. These must remain receipt-only.
+import { expectedMetadata, playMetadataPath, malformedMetadataPath } from './play-metadata-peer.mjs';
+
+export function wispMetadataBodies(malformed = false) {
+  if (malformed) return expectedMetadata(malformedMetadataPath);
+  return [
+    ...expectedMetadata(playMetadataPath),
+    // Start waiting for level chunks (game event 13), then respawn marker.
+    Buffer.from('260d00000000', 'hex'),
+    // Local entity status code 24 (permission zero) and eight recipe book flags.
+    Buffer.from('220000001718', 'hex'),
+    Buffer.from('4c0100000100000000', 'hex'),
+    Buffer.from('61136d696e6563726166743a6f766572776f726c6400000000000000400000000000000000', 'hex'),
+    // Entity 23; max-health and movement-speed attributes with an inert fixture modifier.
+    Buffer.from('83011702173ff0000000000000010d726164696f3a666978747572653fc0000000000000011a3fb999999999999a00', 'hex'),
+  ];
+}

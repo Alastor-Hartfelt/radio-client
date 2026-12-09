@@ -4,6 +4,8 @@
 import { createServer } from 'node:net';
 import { createLoginPeer, expectedTrace } from './login-relay-peer.mjs';
 
+import { wispMetadataBodies } from './wisp-play-metadata.mjs';
+
 const HOST = '127.0.0.1';
 const VIRTUAL_HOST = 'radio-fixture.invalid';
 const VIRTUAL_PORT = 25565;
@@ -22,10 +24,11 @@ const LIFETIME_MS = 20_000;
  * Exposes only verified packet labels and fixed error descriptions, never bytes.
  */
 export async function startLocalWispTcpPeer({ mode = 'terrain' } = {}) {
-  if (mode !== 'terrain' && mode !== 'configuration') {
-    throw new RangeError('TCP fixture mode must be terrain or configuration');
+  if (!['terrain', 'configuration', 'metadata', 'malformed-metadata'].includes(mode)) {
+    throw new RangeError('TCP fixture mode must be a supported synthetic scenario');
   }
-  const terrain = mode === 'terrain';
+  const terrain = mode !== 'configuration';
+  const metadata = mode === 'metadata' || mode === 'malformed-metadata';
   const traceLength = expectedTrace(COMPRESSION_MODE, terrain).length;
   const connections = [];
   let active;
@@ -78,11 +81,22 @@ export async function startLocalWispTcpPeer({ mode = 'terrain' } = {}) {
       });
     }
 
-    peer = createLoginPeer(COMPRESSION_MODE, VIRTUAL_PORT, send, VIRTUAL_HOST, terrain, terrain);
+    let releaseTerrain;
+    const stageMetadata = metadata ? (sendBody, sendTerrain) => {
+      for (const body of wispMetadataBodies(mode === 'malformed-metadata')) sendBody(body);
+      if (mode === 'metadata') releaseTerrain = sendTerrain;
+    } : undefined;
+    peer = createLoginPeer(COMPRESSION_MODE, VIRTUAL_PORT, send, VIRTUAL_HOST, terrain, terrain, false, stageMetadata);
     connections.push(Object.freeze({
       get trace() { return [...peer.trace]; },
       get error() { return error; },
       get complete() { return complete(); },
+      releaseTerrain() {
+        if (!releaseTerrain || socket.destroyed) throw new Error('synthetic terrain is not available');
+        const release = releaseTerrain;
+        releaseTerrain = undefined;
+        release();
+      },
       closed,
     }));
 

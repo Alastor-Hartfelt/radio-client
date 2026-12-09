@@ -131,7 +131,7 @@ export function expectedTrace(mode, spawn = false) {
   return config;
 }
 
-export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false, terrain = false, live = false) {
+export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false, terrain = false, live = false, beforeTerrain) {
   assert.ok(Object.hasOwn(modes, mode));
   const options = modes[mode];
   const trace = [];
@@ -416,7 +416,10 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
           packet(Buffer.from([0x5e, 0, 0]), threshold),
           packet(Buffer.from([0x5f, 8]), threshold),
         ]));
-        if (terrain) sendChunk();
+        if (terrain) {
+          if (beforeTerrain) beforeTerrain(body => send(packet(body, threshold)), sendChunk);
+          else sendChunk();
+        }
         if (live) send(Buffer.concat([packet(keepAlivePlay, threshold), packet(playPing, threshold),
           packet(hotbar(), threshold), packet(Buffer.from([0x69, 0]), threshold), ...stats().map(body => packet(body, threshold))]));
         break;
