@@ -216,6 +216,7 @@ const COMPONENT_COUNT: i32 = 111;
 const MAX_RECEIPT_STACK_BYTES: usize = 64 * 1024;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 const ENCHANTMENTS_COMPONENT: i32 = 13;
+const REPAIR_COST_COMPONENT: i32 = 19;
 const STORED_ENCHANTMENTS_COMPONENT: i32 = 42;
 const MAX_ENCHANTMENTS: usize = 64;
 const ENCHANTMENT_REFERENCE_LIMIT: usize = 4_096;
@@ -231,6 +232,7 @@ pub enum StackReceiptError {
     DuplicateComponent,
     UnsupportedComponents,
     InvalidDamage,
+    InvalidRepairCost,
     InvalidText,
     InvalidLoreCount,
     InvalidEnchantmentCount,
@@ -285,6 +287,16 @@ pub(crate) fn validate_received_stack_prefix(bytes: &[u8]) -> Result<&[u8], Stac
                 }
             }
             ENCHANTMENTS_COMPONENT | STORED_ENCHANTMENTS_COMPONENT => input.enchantments()?,
+            REPAIR_COST_COMPONENT => {
+                // 26.2 DataComponents.REPAIR_COST uses NON_NEGATIVE_INT for
+                // data and VAR_INT on the wire (Mojang client SHA-1
+                // 2dc72797acbc1b63fc16a11c4ac393605f453754). AnvilMenu.createResult
+                // writes this cost to its output; accept up to i32::MAX, as
+                // the producer saturates there. Do not compute or change cost.
+                if input.varint()? < 0 {
+                    return Err(InvalidRepairCost);
+                }
+            }
             _ => return Err(UnsupportedComponents),
         }
     }
@@ -1002,6 +1014,64 @@ mod tests {
         assert_eq!(
             decode_clientbound(CLIENTBOUND_CONTAINER_CONTENT, &content),
             Err(InventoryError::UnsupportedComponents)
+        );
+    }
+
+    #[test]
+    fn anvil_repair_cost_receipt_is_exact_nonnegative_and_does_not_enable_edits() {
+        // Iron sword with a repaired damage value, one enchantment and the
+        // prior-work cost 3 emitted by the stock 2 * previous + 1 rule.
+        const SWORD: &[u8] = &[1, 0xbf, 7, 3, 0, 3, 7, 13, 1, 0, 2, 19, 3];
+        let mut tagged = SWORD.to_vec();
+        tagged.push(0x5a);
+        assert_eq!(validate_received_stack_prefix(&tagged), Ok(SWORD));
+        assert_eq!(
+            validate_received_stack_prefix(&SWORD[..SWORD.len() - 1]),
+            Err(StackReceiptError::Incomplete)
+        );
+        assert_eq!(
+            decode_clientbound(CLIENTBOUND_CURSOR_ITEM, SWORD),
+            Err(InventoryError::UnsupportedComponents)
+        );
+        assert_eq!(
+            validate_received_stack_prefix(&[1, 1, 1, 0, 19, 0]),
+            Ok(&[1, 1, 1, 0, 19, 0][..])
+        );
+        let high = [1, 1, 1, 0, 19, 0xff, 0xff, 0xff, 0xff, 0x07];
+        assert_eq!(validate_received_stack_prefix(&high), Ok(high.as_slice()));
+
+        let mut inventory = ReadonlyInventory::default();
+        inventory
+            .observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(4))
+            .unwrap();
+        let mut update = vec![0, 5, 0, 36];
+        update.extend(SWORD);
+        inventory
+            .observe(CLIENTBOUND_CONTAINER_SLOT, &update)
+            .unwrap();
+        let prior = inventory.view().unwrap();
+        assert_eq!(prior.revision, 5);
+        assert_eq!(
+            prior.hotbar[0],
+            ReadonlySlot {
+                count: 1,
+                has_components: true
+            }
+        );
+        let invalid = [0, 6, 0, 36, 1, 1, 1, 0, 19, 0xff, 0xff, 0xff, 0xff, 0x0f];
+        assert_eq!(
+            inventory.observe(CLIENTBOUND_CONTAINER_SLOT, &invalid),
+            Err(ReadonlyInventoryError::Stack(
+                StackReceiptError::InvalidRepairCost
+            ))
+        );
+        assert_eq!(inventory.view(), Some(prior));
+        assert_eq!(
+            &*inventory.snapshot.as_ref().unwrap().slots[36]
+                .as_ref()
+                .unwrap()
+                .wire,
+            SWORD
         );
     }
 

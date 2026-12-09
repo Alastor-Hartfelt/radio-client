@@ -48,10 +48,10 @@ relay.on('connection', (socket, route) => {
   });
 });
 
-// Exact 776 component bytes; enchantment references are synthetic raw IDs.
-const sword = Buffer.from('01bf07050103070406080001580b010800014c0d02000380010200', 'hex');
+// Exact 776 component bytes, including anvil repair cost 3; enchantment refs are synthetic.
+const sword = Buffer.from('01bf07060103070406080001580b010800014c0d020003800102130300', 'hex');
 const enchantedBook = Buffer.from('01fa0901002a020001800102', 'hex');
-const invalid = Buffer.from('01bf070100000a00', 'hex');
+const invalid = Buffer.from('01bf07010013ffffffff0f', 'hex'); // Negative repair cost.
 const empty = Buffer.from([0]);
 const full = (state, first, second = empty, carried = empty) => Buffer.concat([
   Buffer.from([0x12, 0, state, 46]), Buffer.alloc(36), first, second, Buffer.alloc(8), carried,
@@ -132,7 +132,7 @@ try {
     if (route === routes[1]) {
       const beforeInvalid = received.length;
       peer.sendPlay(full(2, invalid));
-      assert.match((await settle()).error ?? '', /Read.?[Oo]nly|UnsupportedComponent/);
+      assert.match((await settle()).error ?? '', /InvalidRepairCost/);
       assert.equal(received.length, beforeInvalid);
       assert.equal(await panel.count(), 0, 'retired fixture removes only its own report');
     } else {
@@ -208,7 +208,7 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, accepts retained enchantment and stored-enchantment patches, shows armor/offhand corrections, and rejects malformed snapshots.');
+  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, accepts retained enchantment, stored-enchantment, and anvil repair-cost patches, shows armor/offhand corrections, and rejects malformed snapshots.');
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
