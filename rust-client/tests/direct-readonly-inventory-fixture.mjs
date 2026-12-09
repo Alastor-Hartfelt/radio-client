@@ -48,7 +48,9 @@ relay.on('connection', (socket, route) => {
   });
 });
 
-const sword = Buffer.from('01bf07040103070406080001580b010800014c00', 'hex');
+// Exact 776 component bytes; enchantment references are synthetic raw IDs.
+const sword = Buffer.from('01bf07050103070406080001580b010800014c0d02000380010200', 'hex');
+const enchantedBook = Buffer.from('01fa0901002a020001800102', 'hex');
 const invalid = Buffer.from('01bf070100000a00', 'hex');
 const empty = Buffer.from([0]);
 const full = (state, first, second = empty, carried = empty) => Buffer.concat([
@@ -140,7 +142,7 @@ try {
       const two = Buffer.from(sword);
       two[0] = 2;
       peer.sendPlay(slot(2, two));
-      peer.sendPlay(cursor(sword));
+      peer.sendPlay(cursor(enchantedBook));
       peer.keepAlive();
       await until(() => peer.keepAliveReplies === 3, 'inventory update did not reach heartbeat');
       assert.deepEqual(received.slice(known).map(body => body[0]), [0x1c, 0x1c], 'hotkey must not send a write');
@@ -153,7 +155,7 @@ try {
       assert.equal(await row(2).getAttribute('aria-current'), null, 'trusted Digit2 cannot replace server selection');
 
       const threePlain = Buffer.from([3, 1, 0, 0]);
-      peer.sendPlay(full(3, two, threePlain, sword));
+      peer.sendPlay(full(3, two, threePlain, enchantedBook));
       peer.keepAlive();
       await until(() => peer.keepAliveReplies === 4, 'two-slot snapshot did not reach heartbeat');
       assert.equal(await row(1).textContent(), 'Slot 1: 2 items, with components');
@@ -161,7 +163,7 @@ try {
       const aggregate = await panel.locator('output').textContent();
 
       // Same state ID, cursor and aggregate counts, but authoritative positions reversed.
-      peer.sendPlay(full(3, threePlain, two, sword));
+      peer.sendPlay(full(3, threePlain, two, enchantedBook));
       peer.keepAlive();
       await until(() => peer.keepAliveReplies === 5, 'reordered snapshot did not reach heartbeat');
       assert.equal(await row(1).textContent(), 'Slot 1: 3 items');
@@ -194,7 +196,7 @@ try {
       assert.equal(await gear('Offhand').textContent(), 'Offhand: empty');
       assert.match(await panel.locator('output').textContent(),
         /revision 3 · 4 occupied slots · 2 with components · 11 items · cursor 1/);
-      assert.doesNotMatch(await panel.textContent(), /994|959|X/);
+      assert.doesNotMatch(await panel.textContent(), /1274|994|959|X/);
       assert.deepEqual(received.slice(beforeGear).map(body => body[0]), [0x1c, 0x1c]);
       await page.keyboard.down('w');
       try { await until(() => peer.movement.length, 'read-only mode must preserve movement'); }
@@ -206,7 +208,7 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, shows authoritative armor/offhand corrections, and rejects malformed snapshots.');
+  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, accepts retained enchantment and stored-enchantment patches, shows armor/offhand corrections, and rejects malformed snapshots.');
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
