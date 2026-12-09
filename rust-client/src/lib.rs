@@ -70,3 +70,5 @@ pub mod block_updates;
 pub mod chunk_flow;
 pub mod interactions;
 pub mod interaction_ack;
+
+pub mod play_metadata;
