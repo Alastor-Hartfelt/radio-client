@@ -10,7 +10,9 @@ import {
 } from './direct-interactive-peer.mjs';
 
 const host = '127.0.0.1';
+const malformed = process.argv.includes('--malformed');
 const paths = ['/chat-first', '/chat-default', '/chat-reconnect'];
+const badPath = '/chat-malformed-actionbar';
 const mime = new Map([
   ['/pkg/radio_rust_web.js', 'text/javascript'],
   ['/pkg/radio_rust_web_bg.wasm', 'application/wasm'],
@@ -33,14 +35,15 @@ const site = createServer(async ({ url }, reply) => {
 });
 const relay = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 site.on('upgrade', (request, socket, head) => {
-  if (!paths.includes(request.url) || sessions.has(request.url) ||
+  if ((!paths.includes(request.url) && !(malformed && request.url === badPath)) || sessions.has(request.url) ||
       request.headers.origin !== `http://${host}:${site.address().port}`) return socket.destroy();
   relay.handleUpgrade(request, socket, head, ws => relay.emit('connection', ws, request.url));
 });
 relay.on('connection', (socket, path) => {
   const peer = createDirectInteractivePeer({ send: bytes => socket.send(bytes) });
   const raw = [];
-  sessions.set(path, { peer, socket, raw });
+  const entry = { peer, socket, raw, rejected: false };
+  sessions.set(path, entry);
   socket.on('error', error => errors.push(error.message));
   socket.on('message', (bytes, binary) => {
     try {
@@ -50,6 +53,7 @@ relay.on('connection', (socket, path) => {
     } catch (error) { errors.push(error.message); socket.close(1002, 'unexpected fixture packet'); }
   });
   socket.once('close', (code, reason) => {
+    if (path === badPath && entry.rejecting) { entry.rejected = true; return; }
     try { peer.observeClose(code, reason); }
     catch (error) { errors.push(error.message); }
   });
@@ -251,6 +255,39 @@ try {
   assert.equal(await page.getByText(/Default .* forbidden/).count(), 0);
   await moveAndClose(defaults);
 
+  if (malformed) {
+    const broken = await open(badPath, true);
+    send(broken, system(literal('This old session must vanish')), actionBar(literal('Old active action')));
+    await hasLines(['This old session must vanish']);
+    await until(async () => await overlay.isVisible() && await overlay.textContent() === 'Old active action',
+      'prior valid overlay was not visible before the malformed packet');
+    await fence(broken);
+    const before = broken.raw.length;
+    await overlay.evaluate(element => {
+      globalThis.invalidActionObserved = false;
+      const observer = new MutationObserver(records => {
+        const marker = 'Do not publish malformed payload';
+        if (element.textContent.includes(marker) || records.some(record =>
+          [...record.addedNodes].some(node => node.textContent.includes(marker)))) {
+          globalThis.invalidActionObserved = true;
+        }
+      });
+      observer.observe(element, { subtree: true, childList: true, characterData: true });
+    });
+    broken.rejecting = true;
+    // Dedicated Action Bar is exactly TEXT, without the System Chat bool.
+    send(broken, Buffer.concat([actionBar(literal('Do not publish malformed payload')), Buffer.from([1])]));
+    const rejected = await settle(page.evaluate(() => globalThis.chatTestDone));
+    assert.equal(rejected.ok, undefined, 'invalid Action Bar must not resolve as clean interactive completion');
+    assert.match(rejected.error, /Play\(SystemChat\(TrailingBytes\)\)/);
+    assert.doesNotMatch(rejected.error, /Do not publish|Old active action/);
+    await until(() => broken.rejected, 'malformed client did not close the Direct socket');
+    assert.equal(broken.raw.length, before, 'malformed chat emitted no extra packet');
+    assert.equal(await page.evaluate(() => invalidActionObserved), false, 'malformed text was never submitted to the panel');
+    assert.equal(await chat.count(), 0);
+    assert.equal(await overlay.count(), 0);
+    assert.equal(await canvas.getAttribute('data-fixture-render-active'), 'false');
+  }
   const fresh = await open(paths[2], true);
   await until(async () => await chat.count() === 1 && await overlay.count() === 1, 'fresh chat panels not mounted');
   await hasLines([]);
