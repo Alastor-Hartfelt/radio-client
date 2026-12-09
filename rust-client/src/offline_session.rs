@@ -1,12 +1,12 @@
-//! A synthetic Java 26.2 Login → Configuration exchange.
-//! Implements the compression boundary, but not encryption, authentication,
-//! Eagler transport, registry installation, or actual Play.
+//! Synthetic Java 26.2 Login, Configuration and initial Play packet exchange.
+//! Does not implement authentication, full registries, world updates or gameplay.
 use crate::{
     config_extras::{self, ClientboundConfigExtra, ConfigExtraError},
     configuration::{self, ConfigurationError, ConfigurationPacket},
     dimension::{DimensionError, DimensionLayout},
     framing::{FrameCodec, FrameError, Packet},
     login::{self, ClientboundLogin, LoginError, WireUuid},
+    play::{self, Movement, PlayError, PlayPacket, PlayerPosition},
     protocol::{decode_uncompressed_frame, decode_varint, encode_login_handshake, StatusError},
     registry_catalog::{CatalogError, RegistryCatalog},
 };
@@ -18,6 +18,8 @@ pub enum Phase {
     Login,
     Configuration,
     ConfigurationFinished,
+    AwaitingPlayLogin,
+    Play,
     Stopped,
 }
 
@@ -31,6 +33,9 @@ pub enum SessionError {
     Catalog(CatalogError),
     Dimension(DimensionError),
     TooManyDimensions,
+    UnknownDimension(i32),
+    RelativePositionUnsupported(u32),
+    Play(PlayError),
     WrongPhase,
     RepeatedCompression,
     EncryptionRequired,
@@ -46,6 +51,14 @@ pub struct Step {
     pub send: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub struct PlayEntry {
+    pub player_id: i32,
+    pub dimension: String,
+    pub layout: DimensionLayout,
+    pub position: Option<PlayerPosition>,
+}
+
 #[derive(Default)]
 pub struct OfflineSession {
     pub phase: Phase,
@@ -53,6 +66,7 @@ pub struct OfflineSession {
     compression_negotiated: bool,
     catalog: RegistryCatalog,
     dimensions: Vec<Option<DimensionLayout>>,
+    play_entry: Option<PlayEntry>,
 }
 
 impl OfflineSession {
@@ -67,6 +81,31 @@ impl OfflineSession {
             .get(usize::try_from(id).ok()?)
             .copied()
             .flatten()
+    }
+
+    /// Call after sending the Configuration Finished acknowledgement.
+    pub fn enter_play(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::ConfigurationFinished {
+            return Err(SessionError::WrongPhase);
+        }
+        self.phase = Phase::AwaitingPlayLogin;
+        Ok(())
+    }
+
+    pub fn play_entry(&self) -> Option<&PlayEntry> {
+        self.play_entry.as_ref()
+    }
+
+    /// Wire-only: the caller must obtain movement from its gameplay simulation.
+    pub fn encode_play_movement(&self, motion: Movement) -> Result<Vec<u8>, SessionError> {
+        if self.phase != Phase::Play || self.play_entry().and_then(|entry| entry.position).is_none()
+        {
+            return Err(SessionError::WrongPhase);
+        }
+        let (id, body) = play::encode_movement(motion).map_err(SessionError::Play)?;
+        self.framing
+            .encode(id, &body)
+            .map_err(SessionError::Framing)
     }
 
     pub fn begin(
@@ -89,7 +128,10 @@ impl OfflineSession {
     /// suffix after `consumed` on the next call; that next frame can use a new
     /// compression format and/or a different protocol phase.
     pub fn step(&mut self, input: &[u8]) -> Result<Step, SessionError> {
-        if !matches!(self.phase, Phase::Login | Phase::Configuration) {
+        if !matches!(
+            self.phase,
+            Phase::Login | Phase::Configuration | Phase::AwaitingPlayLogin | Phase::Play
+        ) {
             return Err(SessionError::WrongPhase);
         }
         let result = self.step_active(input);
@@ -111,6 +153,8 @@ impl OfflineSession {
         let send = match self.phase {
             Phase::Login => self.step_login(&packet)?,
             Phase::Configuration => self.step_configuration(&packet)?,
+            Phase::AwaitingPlayLogin | Phase::Play => self.step_play(&packet)?,
+
             _ => return Err(SessionError::WrongPhase),
         };
         Ok(Step {
@@ -226,6 +270,57 @@ impl OfflineSession {
         }
     }
 
+    fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
+        let event = play::decode_clientbound_packet(packet.id, &packet.payload)
+            .map_err(SessionError::Play)?;
+        match event {
+            PlayPacket::Login(login) if self.phase == Phase::AwaitingPlayLogin => {
+                let layout = self
+                    .dimension_layout(login.spawn.dimension_type)
+                    .ok_or(SessionError::UnknownDimension(login.spawn.dimension_type))?;
+                self.play_entry = Some(PlayEntry {
+                    player_id: login.player_id,
+                    dimension: login.spawn.dimension.to_owned(),
+                    layout,
+                    position: None,
+                });
+                self.phase = Phase::Play;
+                Ok(Vec::new())
+            }
+            PlayPacket::Respawn(respawn) if self.phase == Phase::Play => {
+                let layout = self
+                    .dimension_layout(respawn.spawn.dimension_type)
+                    .ok_or(SessionError::UnknownDimension(respawn.spawn.dimension_type))?;
+                let entry = self.play_entry.as_mut().ok_or(SessionError::WrongPhase)?;
+                entry.dimension = respawn.spawn.dimension.to_owned();
+                entry.layout = layout;
+                entry.position = None;
+                Ok(Vec::new())
+            }
+            PlayPacket::Position(position) if self.phase == Phase::Play => {
+                // A first synthetic spawn is absolute. Do not acknowledge unsupported
+                // relative transforms; these need real client velocity and rotation.
+                if position.relative_flags != 0 {
+                    return Err(SessionError::RelativePositionUnsupported(
+                        position.relative_flags,
+                    ));
+                }
+                let (id, body) =
+                    play::encode_teleport_ack(position.teleport_id).map_err(SessionError::Play)?;
+                let reply = self
+                    .framing
+                    .encode(id, &body)
+                    .map_err(SessionError::Framing)?;
+                self.play_entry
+                    .as_mut()
+                    .ok_or(SessionError::WrongPhase)?
+                    .position = Some(position);
+                Ok(reply)
+            }
+            _ => Err(SessionError::WrongPhase),
+        }
+    }
+
     fn encode_reply(&self, reply: &[u8]) -> Result<Vec<u8>, SessionError> {
         // State-specific encoders still return plain frames; reframe their
         // packet IDs and payloads under the negotiated transport mode.
@@ -322,6 +417,56 @@ mod tests {
             b"\x01\x0dminecraft:key\x00"
         );
         assert!(state.step(&frame(0x0d, b"\x00")).unwrap().send.is_empty());
+    }
+
+    #[test]
+    fn play_entry_requires_dimension_then_acknowledges_only_absolute_spawn() {
+        let mut state = begin();
+        let wire = FrameCodec::new();
+        state.step(&login_finished()).unwrap();
+        assert_eq!(state.enter_play(), Err(SessionError::WrongPhase));
+        let dimension = b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        state.step(&wire.encode(7, dimension).unwrap()).unwrap();
+        state.step(&[1, 3]).unwrap();
+        state.enter_play().unwrap();
+        let login = b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00";
+        state
+            .step(&wire.encode(play::CLIENTBOUND_LOGIN, login).unwrap())
+            .unwrap();
+        let entry = state.play_entry().unwrap();
+        assert_eq!(entry.player_id, 23);
+        assert_eq!(entry.layout.min_y(), -64);
+        assert!(entry.position.is_none());
+
+        let mut position = vec![0xac, 2];
+        for value in [2.0f64, 72.0, -3.0, 0.0, 0.0, 0.0] {
+            position.extend(value.to_be_bytes());
+        }
+        position.extend([0; 12]);
+        let ack = state
+            .step(&wire.encode(play::CLIENTBOUND_POSITION, &position).unwrap())
+            .unwrap();
+        assert_eq!(ack.send, [3, 0, 0xac, 2]);
+        assert_eq!(
+            state.play_entry().unwrap().position.unwrap().position,
+            [2.0, 72.0, -3.0]
+        );
+        let movement = Movement {
+            change: play::MovementChange::StatusOnly,
+            on_ground: true,
+            horizontal_collision: false,
+        };
+        assert_eq!(state.encode_play_movement(movement).unwrap(), [2, 0x21, 1]);
+        *position.last_mut().unwrap() = 1;
+        assert_eq!(
+            state.step(&wire.encode(play::CLIENTBOUND_POSITION, &position).unwrap()),
+            Err(SessionError::RelativePositionUnsupported(1))
+        );
+        assert_eq!(state.phase, Phase::Stopped);
+        assert_eq!(
+            state.encode_play_movement(movement),
+            Err(SessionError::WrongPhase)
+        );
     }
 
     #[test]
