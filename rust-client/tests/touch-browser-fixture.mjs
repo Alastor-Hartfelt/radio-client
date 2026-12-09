@@ -106,9 +106,10 @@ try {
   await press(forwardButton);
   try {
     await eventually(() => forward.peer.forwardSamples.some(sample => sample.z < 11.25 && sample.z > 9.0));
-    // Arm the peer before dispatch: the browser can flush its final coherent
-    // pose before the CDP touchEnd command resolves on slower runners.
-    forward.peer.releaseForward();
+    // Arm the peer before dispatch. One held pose can already be queued
+    // ahead of the single terminal pose while Chromium handles touchEnd.
+    // The peer still caps displacement and rejects motion after the quiet fence.
+    forward.peer.releaseForward({ allowOneHeldPoseBeforeRelease: true });
   } finally {
     await end();
   }
