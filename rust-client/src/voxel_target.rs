@@ -1,5 +1,6 @@
-//! Ray traversal for the bounded opaque-voxel preview, not partial block models.
-use crate::world::{World, AIR};
+//! Bounded voxel traversal with exact intersection of preview solid bounds.
+//! Waterlogged fluid and non-solid block outlines are not targeted.
+use crate::{block_shapes::Aabb, voxel_collision::solid_bounds, world::World};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Face {
@@ -36,7 +37,9 @@ pub fn target(world: &World, origin: [f32; 3], direction: [f32; 3], reach: f32) 
     {
         return None;
     }
-    let length = direction.into_iter().map(|v| v * v).sum::<f32>().sqrt();
+    let origin = origin.map(f64::from);
+    let direction = direction.map(f64::from);
+    let length = direction.into_iter().map(|v| v * v).sum::<f64>().sqrt();
     if length < 1e-6 {
         return None;
     }
@@ -44,75 +47,101 @@ pub fn target(world: &World, origin: [f32; 3], direction: [f32; 3], reach: f32) 
     let mut block = origin.map(|v| v.floor() as i32);
     // An origin exactly on a plane belongs to the cell entered by the ray.
     for (axis, value) in block.iter_mut().enumerate() {
-        if dir[axis] < 0.0 && origin[axis] == *value as f32 {
+        if dir[axis] < 0.0 && origin[axis] == f64::from(*value) {
             *value -= 1;
         }
     }
-    // Don't manufacture an entering face for a player already inside a solid.
-    if world.block(block[0], block[1], block[2]) != AIR {
-        return None;
-    }
     let sign = dir.map(|value| {
-        if value > 0.0 {
-            1
-        } else if value < 0.0 {
-            -1
-        } else {
-            0
-        }
+        if value > 0.0 { 1 } else if value < 0.0 { -1 } else { 0 }
     });
     let step = dir.map(|value| {
-        if value == 0.0 {
-            f32::INFINITY
-        } else {
-            1.0 / value.abs()
-        }
+        if value == 0.0 { f64::INFINITY } else { 1.0 / value.abs() }
     });
-    let mut until = [0.0; 3];
-    for axis in 0..3 {
-        until[axis] = if sign[axis] == 0 {
-            f32::INFINITY
+    let mut until = std::array::from_fn::<_, 3, _>(|axis| {
+        if sign[axis] == 0 {
+            f64::INFINITY
         } else {
             let boundary = block[axis] + i32::from(sign[axis] > 0);
-            (boundary as f32 - origin[axis]) / dir[axis]
-        };
-    }
-    for _ in 0..MAX_STEPS {
-        let distance = until[0].min(until[1]).min(until[2]);
-        if !distance.is_finite() || distance > reach {
-            return None;
+            (f64::from(boundary) - origin[axis]) / dir[axis]
         }
-        // Crossing a corner touches intermediate voxels for zero distance only.
-        let mut entered = None;
-        for axis in 0..3 {
-            if until[axis] == distance {
-                block[axis] += sign[axis];
-                until[axis] += step[axis];
-                if entered.is_none() {
-                    entered = Some(match (axis, sign[axis] > 0) {
-                        (0, true) => Face::West,
-                        (0, false) => Face::East,
-                        (1, true) => Face::Down,
-                        (1, false) => Face::Up,
-                        (2, true) => Face::North,
-                        _ => Face::South,
+    });
+    for cell in 0..MAX_STEPS {
+        if let Some(bounds) = solid_bounds(world.block(block[0], block[1], block[2]), block) {
+            if let Some((distance, face)) = enter_solid(bounds, block, origin, dir) {
+                // Keep the old no-hit behavior when the ray starts within a
+                // solid. An origin in the empty part of a slab may hit later.
+                if cell == 0 && distance <= 0.0 {
+                    return None;
+                }
+                if distance >= 0.0 && distance <= f64::from(reach) {
+                    let cursor = std::array::from_fn(|i| {
+                        (origin[i] + dir[i] * distance - f64::from(block[i])).clamp(0.0, 1.0) as f32
                     });
+                    return Some(Hit { block, face, cursor, distance: distance as f32 });
                 }
             }
         }
-        if world.block(block[0], block[1], block[2]) != AIR {
-            let cursor = std::array::from_fn(|i| {
-                (origin[i] + dir[i] * distance - block[i] as f32).clamp(0.0, 1.0)
-            });
-            return Some(Hit {
-                block,
-                face: entered?,
-                cursor,
-                distance,
-            });
+        let next = until[0].min(until[1]).min(until[2]);
+        if !next.is_finite() || next > f64::from(reach) {
+            return None;
+        }
+        // Ties cross multiple planes, skipping cells touched for zero distance.
+        for axis in 0..3 {
+            if until[axis] == next {
+                block[axis] += sign[axis];
+                until[axis] += step[axis];
+            }
         }
     }
     None
+}
+
+fn enter_solid(
+    bounds: Aabb,
+    block: [i32; 3],
+    origin: [f64; 3],
+    dir: [f64; 3],
+) -> Option<(f64, Face)> {
+    let min = bounds.min();
+    let max = bounds.max();
+    let mut enter = f64::NEG_INFINITY;
+    let mut exit = f64::INFINITY;
+    let mut face = None;
+    for axis in 0..3 {
+        if dir[axis] == 0.0 {
+            // Retain the old cube grid convention: the low cell boundary is
+            // inclusive. Internal slab faces grazed tangentially aren't hits.
+            let low_cell_boundary = min[axis] == f64::from(block[axis]);
+            if origin[axis] < min[axis]
+                || origin[axis] >= max[axis]
+                || (!low_cell_boundary && origin[axis] == min[axis])
+            {
+                return None;
+            }
+            continue;
+        }
+        let forward = dir[axis] > 0.0;
+        let (near, far) = if forward { (min[axis], max[axis]) } else { (max[axis], min[axis]) };
+        let near_distance = (near - origin[axis]) / dir[axis];
+        let far_distance = (far - origin[axis]) / dir[axis];
+        if near_distance > enter {
+            enter = near_distance;
+            face = Some(match (axis, forward) {
+                (0, true) => Face::West,
+                (0, false) => Face::East,
+                (1, true) => Face::Down,
+                (1, false) => Face::Up,
+                (2, true) => Face::North,
+                _ => Face::South,
+            });
+        }
+        exit = exit.min(far_distance);
+    }
+    // Reject corner-only intersections and solids entirely behind the origin.
+    if exit <= enter.max(0.0) {
+        return None;
+    }
+    Some((enter, face?))
 }
 
 #[cfg(test)]
@@ -141,5 +170,50 @@ mod tests {
         assert_eq!(hit.face, Face::West);
         assert!(target(&world, [f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], 5.0).is_none());
         assert!(target(&world, [0.0; 3], [0.0; 3], 5.0).is_none());
+    }
+
+    #[test]
+    fn hits_the_actual_slab_faces_and_local_cursor_at_negative_positions() {
+        let mut world = World::default();
+        for lower_state in [13_332, 13_333, 13_398, 13_399] {
+            world.set_block(-2, -2, -3, lower_state);
+            // The origin is within the slab's cell but above its solid.
+            let hit = target(&world, [-1.75, -1.1, -2.75], [0.0, -1.0, 0.0], 1.0).unwrap();
+            assert_eq!(hit.block, [-2, -2, -3]);
+            assert_eq!(hit.face, Face::Up);
+            assert_eq!(hit.cursor, [0.25, 0.5, 0.25]);
+            assert!((hit.distance - 0.4).abs() < 1e-6);
+            assert!(target(&world, [-1.75, -1.75, -2.75], [0.0, -1.0, 0.0], 1.0).is_none());
+        }
+        world.set_block(-2, -2, -3, 13_396); // wet top
+        let hit = target(&world, [-1.75, -1.75, -2.75], [0.0, 1.0, 0.0], 1.0).unwrap();
+        assert_eq!(hit.face, Face::Down);
+        assert_eq!(hit.cursor, [0.25, 0.5, 0.25]);
+        assert_eq!(hit.distance, 0.25);
+    }
+
+    #[test]
+    fn rays_skip_empty_or_tangent_slab_halves_but_not_full_fallback() {
+        let mut world = World::default();
+        world.set_block(2, 0, 0, 1);
+        for (state, y, expected_x) in [
+            (13_333, 0.75, 2),
+            (13_332, 0.25, 1),
+            (13_330, 0.25, 2),
+            (13_331, 0.75, 1),
+            (13_333, 0.5, 2),
+            (13_331, 0.5, 2),
+            (13_335, 0.75, 1),
+            (200, 0.75, 1),
+            (u32::MAX, 0.75, 1),
+        ] {
+            world.set_block(1, 0, 0, state);
+            let hit = target(&world, [0.5, y, 0.5], [1.0, 0.0, 0.0], 3.0).unwrap();
+            assert_eq!(hit.block, [expected_x, 0, 0], "state {state} at y {y}");
+            assert_eq!(hit.face, Face::West);
+            assert_eq!(hit.cursor, [0.0, y, 0.5]);
+        }
+        world.set_block(1, 0, 0, 13_333);
+        assert!(target(&world, [0.5, 0.75, 0.5], [1.0, 0.0, 0.0], 1.0).is_none());
     }
 }
