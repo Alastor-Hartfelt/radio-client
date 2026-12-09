@@ -3032,6 +3032,16 @@ fn start(
         if !frame_is_current(&frame_owner) {
             return;
         }
+        if let (Some(panel), Some(TerrainPreview::Live { state, .. })) = (&dimension_panel, &terrain) {
+            let world = state.borrow();
+            let label = world.preview_dimension_loaded.filter(|(epoch, _)| {
+                width > 0 && height > 0 && !document.hidden() && renderer.count() > 0
+                    && world.connected && world.motion_anchor_ready && !world.bundle_open
+                    && world.correction.is_none() && *epoch == world.motion_epoch
+                    && world.readonly_observer_drawn_at.is_some_and(|(drawn, _)| drawn == *epoch)
+            }).map(|(_, label)| label);
+            panel.borrow_mut().set(label);
+        }
         if let (Some(panel), Some(TerrainPreview::Live { state, .. })) = (&presence, &terrain) {
             let world = state.borrow();
             let ids = drawn_presence.as_ref().filter(|(epoch, stamp, _)| {

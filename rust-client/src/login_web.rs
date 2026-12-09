@@ -1434,7 +1434,16 @@ impl Probe {
                 .map_err(|e| JsValue::from_str(&format!("Wisp outbox exceeded its limits: {e:?}")))?;
             flush_wisp(&self.socket, stream, outbox)
         } else {
-            self.send_session_frames(&bytes)
+            self.send_session_frames(&bytes)?;
+            if self.direct_preview_leaving == Some(false) {
+                if let Some(live) = self.live.as_ref() {
+                    let mut world = live.terrain.borrow_mut();
+                    world.preview_dimension_loaded = self.engine.session().play_entry()
+                        .and_then(|entry| crate::preview_dimension::PreviewDimension::from_world_key(&entry.dimension))
+                        .map(|label| (world.motion_epoch, label));
+                }
+            }
+            Ok(())
         }
     }
 
