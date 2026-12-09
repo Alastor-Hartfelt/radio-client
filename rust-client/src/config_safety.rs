@@ -149,6 +149,21 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The terminal Play packet uses the same anonymous TEXT codec as the
+/// Configuration disconnect. No message, links or context leave this helper.
+pub(crate) fn discard_disconnect_reason(payload: &[u8]) -> Result<(), ConfigSafetyError> {
+    const MAX_DISCONNECT_REASON_BYTES: usize = 64 * 1024;
+    if payload.len() > MAX_DISCONNECT_REASON_BYTES {
+        return Err(ConfigSafetyError::PacketTooLarge);
+    }
+    let mut reader = Reader(payload);
+    reader.text()?;
+    if !reader.0.is_empty() {
+        return Err(ConfigSafetyError::TrailingBytes);
+    }
+    Ok(())
+}
+
 /// Parse a selected configuration packet payload. No returned text, address,
 /// or URL grants permission to act. Unknown packets fail explicitly.
 pub fn decode_clientbound(

@@ -74,6 +74,7 @@ pub enum SessionError {
     FixtureCraft(FixtureCraftError),
     ConfigSafety(ConfigSafetyError),
     ConfigurationDisconnected,
+    PlayDisconnected,
     RequiredResourcePackUnsupported,
     ConfigurationTransferBlocked,
     ConfigurationTermsPending,
@@ -1505,6 +1506,7 @@ impl OfflineSession {
         let event = play::decode_clientbound_packet(packet.id, &packet.payload)
             .map_err(SessionError::Play)?;
         match event {
+            PlayPacket::Disconnected => Err(SessionError::PlayDisconnected),
             PlayPacket::IgnoredServerLinks | PlayPacket::IgnoredMetadata
                 if self.phase == Phase::Play =>
             {
@@ -1710,6 +1712,23 @@ mod tests {
     fn feed_swap_fixture(state: &mut OfflineSession, id: i32, fields: &[u8]) -> Step {
         let frame = FrameCodec::new().encode(id, fields).unwrap();
         state.step(&frame).unwrap()
+    }
+
+    #[test]
+    fn framed_play_disconnect_stops_incoming_processing_without_exposing_reason() {
+        for in_play in [false, true] {
+            let phase = || if in_play { Phase::Play } else { Phase::AwaitingPlayLogin };
+            let mut session = OfflineSession { phase: phase(), ..OfflineSession::default() };
+            let frame = session.framing.encode(0x20, b"\x08\x00\x05abcde").unwrap();
+            assert_eq!(session.step(&frame), Err(SessionError::PlayDisconnected));
+            assert_eq!(session.phase, Phase::Stopped);
+            let mut direct = OfflineSession { phase: phase(), ..OfflineSession::default() };
+            assert_eq!(direct.step_direct_packet(Packet {
+                id: play::CLIENTBOUND_DISCONNECT,
+                payload: vec![8, 0, 2, b'O', b'K'],
+            }), Err(SessionError::PlayDisconnected));
+            assert_eq!(direct.phase, Phase::Stopped);
+        }
     }
 
     #[test]

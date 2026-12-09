@@ -6,6 +6,7 @@ use crate::{
     boss_bar_wire::{self, BossBarError},
     block_entity_data_wire::{self, BlockEntityDataError},
     command_tree_wire::{self, CommandTreeError},
+    config_safety::{self, ConfigSafetyError},
     entity_link_wire::{self, EntityLinkWireError},
     entity_metadata_wire::{self, EntityMetadataError},
     entity_wire::{self, EntityWireError},
@@ -25,6 +26,7 @@ use crate::{
     protocol::{decode_varint, encode_varint, DecodeError},
 };
 
+pub const CLIENTBOUND_DISCONNECT: i32 = 0x20;
 pub const CLIENTBOUND_LOGIN: i32 = 0x31;
 pub const CLIENTBOUND_POSITION: i32 = 0x48;
 pub const CLIENTBOUND_RESPAWN: i32 = 0x52;
@@ -52,6 +54,7 @@ pub enum PlayError {
     TrailingBytes,
     ServerLinks(ServerLinksError),
     CommandTree(CommandTreeError),
+    DisconnectReason(ConfigSafetyError),
     BossBar(BossBarError),
     Scoreboard(ScoreboardWireError),
     Team(TeamError),
@@ -76,6 +79,7 @@ pub enum PlayPacket<'a> {
     Login(PlayLogin<'a>),
     Position(PlayerPosition),
     Respawn(Respawn<'a>),
+    Disconnected,
     IgnoredServerLinks,
     IgnoredMetadata,
 }
@@ -159,6 +163,10 @@ pub enum MovementChange {
 pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'_>, PlayError> {
     if payload.len() >= MAX_PACKET_BYTES {
         return Err(PlayError::PacketTooLarge);
+    }
+    if id == CLIENTBOUND_DISCONNECT {
+        config_safety::discard_disconnect_reason(payload).map_err(PlayError::DisconnectReason)?;
+        return Ok(PlayPacket::Disconnected);
     }
     if id == server_links::CLIENTBOUND_PLAY {
         server_links::discard_links(payload).map_err(PlayError::ServerLinks)?;
@@ -451,6 +459,24 @@ mod tests {
         b"\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f";
     const LOGIN_PREFIX: &[u8] =
         b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00";
+
+    #[test]
+    fn play_disconnect_is_terminal_and_never_exposes_reason_text() {
+        let expected = Ok(PlayPacket::Disconnected);
+        for bytes in [
+            &[8, 0, 5, 97, 98, 99, 100, 101][..],
+            &[10, 8, 0, 4, 116, 101, 120, 116, 0, 2, 72, 105, 0][..],
+            &[9, 8, 0, 0, 0, 1, 0, 2, 72, 105][..],
+        ] {
+            assert_eq!(decode_clientbound_packet(0x20, bytes), expected);
+        }
+        assert_eq!(decode_clientbound_packet(0x20, &[8, 0, 1, 97, 0]),
+            Err(PlayError::DisconnectReason(ConfigSafetyError::TrailingBytes)));
+        assert_eq!(decode_clientbound_packet(0x20, &[3, 0, 0, 0, 0]),
+            Err(PlayError::DisconnectReason(ConfigSafetyError::InvalidTextRoot(3))));
+        assert_eq!(decode_clientbound_packet(0x20, &[0; 65537]),
+            Err(PlayError::DisconnectReason(ConfigSafetyError::PacketTooLarge)));
+    }
 
     #[test]
     fn login_and_respawn_keep_their_distinct_trailing_fields() {
