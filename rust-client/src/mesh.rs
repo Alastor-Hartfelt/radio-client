@@ -1,5 +1,5 @@
 use crate::{
-    block_registry::{full_terrain_material, glass_kind, leaf_state, plant_kind},
+    block_registry::{full_terrain_material, glass_kind, leaf_state, plant_kind, water_state},
     block_shapes::{lookup_block_shape, ShapeLookup},
     terrain_view::unverified_raw_state,
     world::{BlockState, World},
@@ -27,7 +27,7 @@ impl MeshFace {
     pub fn light_position(self) -> [i32; 3] {
         let direction = self.face.direction;
         let position = self.face.position;
-        if self.surface == FaceSurface::CrossedPlant ||
+        if matches!(self.surface, FaceSurface::CrossedPlant | FaceSurface::WaterSurface(_)) ||
             (direction == 2 && self.y[1] != CELL_Y) || (direction == 3 && self.y[0] != 0)
         {
             position
@@ -47,6 +47,7 @@ pub enum FaceSurface {
     GlassFrame,
     LeafCutout,
     CrossedPlant,
+    WaterSurface(u8),
 }
 
 impl FaceSurface {
@@ -77,6 +78,9 @@ impl Quad for MeshFace {
         self.face
     }
     fn y_span(&self) -> [f32; 2] {
+        if let FaceSurface::WaterSurface(amount) = self.surface {
+            return [f32::from(amount) / 9.0; 2];
+        }
         self.y.map(|units| f32::from(units) / f32::from(CELL_Y))
     }
     fn surface(&self) -> FaceSurface { self.surface }
@@ -185,6 +189,20 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
             for x in 0..16 {
                 let position = [ox + x, oy + y, oz + z];
                 let state = own_section[(y * 256 + z * 16 + x) as usize];
+                if let Some(water) = water_state(state) {
+                    // Only the exposed top of a pure-water column is drawn
+                    // in this preview. No neighbor slopes, fluid sides, or alpha.
+                    let covered = adjacent(position, [0, 1, 0])
+                        .is_some_and(|[x, y, z]| water_state(world.block(x, y, z)).is_some());
+                    if !covered {
+                        faces.push(MeshFace {
+                            face: Face { position, direction: 2, state },
+                            y: [0, CELL_Y],
+                            surface: FaceSurface::WaterSurface(water.amount()),
+                        });
+                    }
+                    continue;
+                }
                 let Some(own) = solid_span(state) else {
                     continue;
                 };
@@ -230,6 +248,31 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
 mod tests {
     use super::*;
     use crate::geometry::triangles;
+
+    #[test]
+    fn water_surfaces_keep_local_heights_and_skip_covered_tops_across_sections() {
+        let mut w = World::default();
+        w.set_block(2, -1, 2, 86);
+        w.set_block(2, 0, 2, 94);
+        w.set_block(4, 0, 2, 87);
+        w.set_block(6, 0, 2, 93);
+        w.set_block(8, 0, 2, 101);
+        assert!(mesh_section(&w, [0, -1, 0]).is_empty());
+        let top = mesh_section(&w, [0, 0, 0]);
+        assert_eq!(top.len(), 4);
+        for (face, (raw, amount)) in top.iter().zip([(94, 8), (87, 7), (93, 1), (101, 8)]) {
+            assert_eq!(face.face.state, raw);
+            assert_eq!(face.face.direction, 2);
+            assert_eq!(face.surface(), FaceSurface::WaterSurface(amount));
+            assert_eq!(face.y_span(), [f32::from(amount) / 9.0; 2]);
+            assert_eq!(face.light_position(), face.face.position);
+        }
+        w.set_block(2, 0, 2, 0);
+        let uncovered = mesh_section(&w, [0, -1, 0]);
+        assert_eq!(uncovered.len(), 1);
+        assert_eq!(uncovered[0].face.state, 86);
+        assert_eq!(uncovered[0].y_span(), [8.0 / 9.0; 2]);
+    }
 
     #[test]
     fn foliage_keeps_a_cross_chunk_opaque_background_and_merges_cutout_seams() {

@@ -402,6 +402,7 @@ fn network_color(state: u32) -> [f32; 3] {
         2 => [0.44, 0.31, 0.22], // dirt
         _ if crate::terrain_view::unverified_raw_state(state).is_some() => UNVERIFIED_PREVIEW_COLOR,
         _ => match lookup_block_shape(state) {
+            ShapeLookup::Water(_) => [0.16, 0.49, 0.79],
             ShapeLookup::Solid(shape) if shape.material == ShapeMaterial::OakSlab => {
                 [0.69, 0.48, 0.23]
             }

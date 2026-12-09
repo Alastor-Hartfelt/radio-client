@@ -29,6 +29,7 @@ const LEAF_WIDTH: f32 = 1.0 / 4.0;
 pub(crate) fn quad_count(face: &impl Quad) -> usize {
     match face.surface() {
         FaceSurface::Opaque => 1,
+        FaceSurface::WaterSurface(_) => 2,
         FaceSurface::GlassFrame | FaceSurface::LeafCutout | FaceSurface::CrossedPlant => 4,
     }
 }
@@ -81,16 +82,23 @@ pub(crate) fn visit_quad_vertices(quad: &impl Quad, mut visit: impl FnMut(Vertex
         FaceSurface::GlassFrame => FRAME_WIDTH,
         FaceSurface::LeafCutout => LEAF_WIDTH,
         FaceSurface::CrossedPlant => unreachable!("crossed geometry handled separately"),
+        FaceSurface::WaterSurface(_) => 0.0,
     };
     let inner = 1.0 - width;
     // Four disjoint strips; opposed strips own the corners once. Their
     // internal opening and front winding are consistent for all six normals.
-    for [u0, u1, v0, v1] in [
+    let frame = [
         [0.0, width, 0.0, 1.0],
         [inner, 1.0, 0.0, 1.0],
         [width, inner, 0.0, width],
         [width, inner, inner, 1.0],
-    ] {
+    ];
+    // Simple blue bands rather than claiming alpha blending or a water texture.
+    let water_bands = [[0.0, 7.0 / 16.0, 0.0, 1.0], [9.0 / 16.0, 1.0, 0.0, 1.0]];
+    let rectangles: &[[f32; 4]] = if matches!(quad.surface(), FaceSurface::WaterSurface(_)) {
+        &water_bands
+    } else { &frame };
+    for &[u0, u1, v0, v1] in rectangles {
         for [u, v] in [[u0,v0], [u1,v0], [u1,v1], [u0,v0], [u1,v1], [u0,v1]] {
             emit(std::array::from_fn(|axis| {
                 corners[0][axis]
@@ -113,6 +121,21 @@ pub fn triangles(faces: &[impl Quad]) -> Vec<Vertex> {
 mod tests {
     use super::*;
     use crate::mesh::Face;
+    #[test]
+    fn water_bands_use_two_upward_quads_with_an_open_strip() {
+        use crate::{mesh::mesh_section, world::World};
+        let mut w = World::default();
+        w.set_block(0, 0, 0, 87);
+        let faces = mesh_section(&w, [0, 0, 0]);
+        let vertices = triangles(&faces);
+        assert_eq!(vertices.len(), 12);
+        for tri in vertices.chunks_exact(3) {
+            assert!(tri.iter().all(|v| v.position[1] == 7.0 / 9.0 && v.normal == [0.0, 1.0, 0.0]));
+            assert!(tri.iter().all(|v| v.position[0] <= 7.0 / 16.0)
+                || tri.iter().all(|v| v.position[0] >= 9.0 / 16.0));
+        }
+    }
+
     #[test]
     fn crossed_proxy_emits_four_well_wound_quads_with_signed_offset_and_height() {
         struct Plant;
