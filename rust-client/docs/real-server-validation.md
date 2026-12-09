@@ -492,3 +492,32 @@ close.
 ```sh
 node tests/local-direct-observe-smoke.mjs --proxy-port 25565 --authorize-disposable-direct-backend
 ```
+
+## Direct EaglerX one-shot Creative passage
+
+A separate fresh disposable Creative run on the pinned Direct stack
+confirmed one narrowly authorized stone break. Trusted movement first hit the
+wall. After bounded backing and a trusted primary press, the same browser
+socket sent one exact start and swing and saw the matching sequence
+acknowledgement and authoritative air update. The opening changed 14,756
+pixels, and a fresh trusted press crossed it on that socket. Server-side
+next-tick readback independently verified that only the intended cell
+changed. The proxy still did not report a normal browser close.
+
+Use the distinct
+[Direct one-shot backend mode](../tests/minestom-interop/README.md#direct-eaglerx-one-shot-creative)
+in the isolated loopback-only topology. This is not a general mutation tool.
+
+```sh
+node tests/local-direct-creative-break-smoke.mjs --proxy-port 25565 --authorize-one-creative-stone-break
+```
+
+In a **separate read-only run of the same packaged browser build**, the
+browser stayed in rendered Direct Play for 300.510 seconds and acknowledged
+30 distinct keepalives. The first session still ended with code 1006 and
+`wasClean=false`. After a five-second pause, a new browser connection
+reached Play and rendered its first column; the proxy independently
+recorded both backend connections and their departure. This verifies a
+fresh join after the observed failure. It does not make the first close
+normal or count as two passing sustained observations. An immediate
+rejoin in a separate short trial was rejected before login was allowed.
