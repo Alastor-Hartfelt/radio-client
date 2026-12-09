@@ -424,6 +424,15 @@ fn clear_fixture_controls(control: &RefCell<Controls>) -> Option<u8> {
     control.fixture_intent.clear()
 }
 
+fn creative_break_canvas_active(document: &web_sys::Document, canvas: &HtmlCanvasElement) -> bool {
+    !document.hidden()
+        && document.has_focus().unwrap_or(false)
+        && document.get_element_by_id("game").is_some_and(|current|
+            current.is_same_node(Some(canvas.as_ref())))
+        && document.active_element().is_some_and(|active|
+            active.is_same_node(Some(canvas.as_ref())))
+}
+
 fn attach_controls(
     window: &web_sys::Window,
     canvas: &HtmlCanvasElement,
@@ -433,16 +442,18 @@ fn attach_controls(
     mining_enabled: bool,
     aimed_use_only: bool,
     door_touch_enabled: bool,
+    creative_break_fixture: bool,
     input_intent: Option<SharedInputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
-    let trusted_pointer_only = mining_enabled || aimed_use_only;
+    let trusted_pointer_only = mining_enabled || aimed_use_only || creative_break_fixture;
+    let break_document = window.document();
     for (name, pressed) in [("keydown", true), ("keyup", false)] {
         let control = controls.clone();
         let target = canvas.clone();
         let input_intent = input_intent.clone();
         listen(listeners, canvas, name, move |event: KeyboardEvent| {
-            if aimed_use_only && !event.is_trusted() {
+            if (aimed_use_only || creative_break_fixture) && !event.is_trusted() {
                 return;
             }
             let code = event.code();
@@ -477,7 +488,7 @@ fn attach_controls(
             } else if jump_enabled && code == "Space" {
                 control.borrow_mut().jump_held = pressed;
                 event.prevent_default();
-            } else if interactive && !aimed_use_only && pressed && !event.repeat() {
+            } else if interactive && !aimed_use_only && !creative_break_fixture && pressed && !event.repeat() {
                 if let [b'D', b'i', b'g', b'i', b't', digit @ b'1'..=b'9'] = code.as_bytes() {
                     control.borrow_mut().selection = Some(*digit - b'1');
                     event.prevent_default();
@@ -518,6 +529,7 @@ fn attach_controls(
 
     let control = controls.clone();
     let target = canvas.clone();
+    let doc = break_document.clone();
     listen(
         listeners,
         canvas,
@@ -540,7 +552,7 @@ fn attach_controls(
                 event.prevent_default();
                 return;
             }
-            if mining_enabled && (!event.is_trusted()
+            if (mining_enabled || creative_break_fixture) && (!event.is_trusted()
                 || event.pointer_type() != "mouse" || !event.is_primary()
                 || event.button() != 0 || event.buttons() != 1)
             {
@@ -559,6 +571,11 @@ fn attach_controls(
                 return;
             }
             let _ = target.focus();
+            if creative_break_fixture && !doc.as_ref().is_some_and(|doc|
+                creative_break_canvas_active(doc, &target))
+            {
+                return;
+            }
             let capture = target.set_pointer_capture(event.pointer_id());
             if trusted_pointer_only && capture.is_err() {
                 return;
@@ -624,8 +641,9 @@ fn attach_controls(
                         return;
                     }
                     let (new_x, new_y) = (event.client_x(), event.client_y());
-                    if aimed_use_only {
-                        if !matches!(event.buttons(), 1 | 2) {
+                    if aimed_use_only || creative_break_fixture {
+                        if (creative_break_fixture && (event.buttons() != 1 || !target.has_pointer_capture(id)))
+                            || (!creative_break_fixture && !matches!(event.buttons(), 1 | 2)) {
                             state.pointer = None;
                             state.click_origin = None;
                             return;
@@ -633,7 +651,9 @@ fn attach_controls(
                         // An actual drag consumes aimed use even if the cursor
                         // returns to its original coordinates before release.
                         if state.click_origin.is_some_and(|(_, start_x, start_y, _)| {
-                            event.buttons() != 2 || start_x.abs_diff(new_x) >= 5
+                            let click_button = if creative_break_fixture { 1 } else { 2 };
+                            event.buttons() != click_button
+                                || start_x.abs_diff(new_x) >= 5
                                 || start_y.abs_diff(new_y) >= 5
                         }) {
                             state.click_origin = None;
@@ -657,6 +677,8 @@ fn attach_controls(
 
     for name in ["pointerup", "pointercancel", "lostpointercapture"] {
         let control = controls.clone();
+        let target = canvas.clone();
+        let doc = break_document.clone();
         listen(listeners, canvas, name, move |event: PointerEvent| {
             let door_aim = door_touch_enabled && event.pointer_type() == "touch";
             if trusted_pointer_only && (!event.is_trusted() || (!door_aim && event.pointer_type() != "mouse")) {
@@ -678,6 +700,11 @@ fn attach_controls(
                 if let Some((_, x, y, action)) = state.click_origin.take() {
                     if name == "pointerup"
                         && (!aimed_use_only || (event.button() == 2 && event.buttons() == 0))
+                        && (!creative_break_fixture || (event.is_primary()
+                            && event.button() == 0 && event.buttons() == 0
+                            && target.has_pointer_capture(event.pointer_id())
+                            && doc.as_ref().is_some_and(|doc|
+                                creative_break_canvas_active(doc, &target))))
                         && x.abs_diff(event.client_x()) < 5
                         && y.abs_diff(event.client_y()) < 5
                     {
@@ -937,6 +964,8 @@ pub(crate) struct LiveTerrain {
     pub mining_attempt_interrupted: bool,
     pub door_open_proof: Option<BlockPosition>,
     pub door_rendered_open: Option<BlockPosition>,
+    pub creative_break_open_ready: bool,
+    pub creative_break_open_drawn: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -972,6 +1001,7 @@ enum TerrainPreview {
         oak_door_use: bool,
         half_step_enabled: bool,
         stair_ascent_enabled: bool,
+        creative_break_fixture: bool,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -1313,6 +1343,7 @@ pub(crate) fn start_live_fixture(
     oak_door_use: bool,
     half_step_enabled: bool,
     stair_ascent_enabled: bool,
+    creative_break_fixture: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1363,6 +1394,7 @@ pub(crate) fn start_live_fixture(
                 oak_door_use,
                 half_step_enabled,
                 stair_ascent_enabled,
+                creative_break_fixture,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1472,9 +1504,11 @@ fn start(
     let touch_enabled = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { touch_enabled: true, .. }));
     let door_touch_enabled = door_use_enabled && touch_enabled;
+    let creative_break_fixture = preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { creative_break_fixture: true, .. }));
     attach_controls(
         &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
-        door_touch_enabled, input_intent.clone(), &mut listeners,
+        door_touch_enabled, creative_break_fixture, input_intent.clone(), &mut listeners,
     )?;
 
     let touch_controls = if door_touch_enabled {
@@ -1712,6 +1746,24 @@ fn start(
                 }
                 camera = corrected;
                 refreshed = true;
+            }
+        }
+        let mut creative_open_frame = None;
+        if let Some(TerrainPreview::Live { state, creative_break_fixture: true, .. }) = &terrain {
+            let mut live = state.borrow_mut();
+            if !live.creative_break_open_ready || !live.connected || !live.motion_anchor_ready {
+                live.creative_break_open_drawn = false;
+            } else if !live.creative_break_open_drawn {
+                if !live.bundle_open {
+                    creative_open_frame = Some((live.motion_epoch, live.scene_stamp));
+                }
+                drop(live);
+                // Old held controls do not carry through to the first open draw.
+                let pointer = controls.borrow().pointer.map(|(id, _, _)| id);
+                clear_fixture_controls(&controls);
+                if let Some(pointer) = pointer {
+                    let _ = canvas.release_pointer_capture(pointer);
+                }
             }
         }
         let dt = (elapsed_ms * 0.001).clamp(0.0, 0.05) as f32;
@@ -2073,10 +2125,23 @@ fn start(
             placement_enabled,
             craft_table_use,
             oak_door_use,
+            creative_break_fixture,
             ..
         }) = &mut terrain
         {
-            if *craft_table_use || *oak_door_use {
+            if *creative_break_fixture {
+                if matches!(requested_action, Some(FixtureAction::Break))
+                    && creative_break_canvas_active(&document, &canvas)
+                {
+                    let target = {
+                        let scene = state.borrow();
+                        if scene.bundle_open { None } else { aim_target(&scene, view) }
+                    };
+                    if let Some(ActionTarget::Block(hit)) = target {
+                        action(ActionTarget::Block(hit), FixtureAction::Break);
+                    }
+                }
+            } else if *craft_table_use || *oak_door_use {
                 let touch_use = *oak_door_use && door_touch_enabled
                     && touch_input.as_ref().is_some_and(TouchInput::take_door_use);
                 let mouse_use = matches!(requested_action, Some(FixtureAction::Use))
@@ -2255,14 +2320,14 @@ fn start(
         let height = (f64::from(canvas.client_height()) * ratio).min(1536.0) as u32;
         let resized = width != canvas.width() || height != canvas.height();
         if width > 0 && height > 0
-            && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some())
+            && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some() || creative_open_frame.is_some())
         {
             if resized {
                 canvas.set_width(width);
                 canvas.set_height(height);
             }
             let drawn = renderer.draw(
-                &view, width, height, frame_index == 0 || needed_door_draw.is_some(),
+                &view, width, height, frame_index == 0 || needed_door_draw.is_some() || creative_open_frame.is_some(),
             );
             if !frame_is_current(&frame_owner) {
                 return;
@@ -2271,6 +2336,9 @@ fn start(
                 if let Some(TerrainPreview::Live { state, .. }) = &terrain {
                     if door_use_enabled {
                         state.borrow_mut().door_rendered_open = None;
+                    }
+                    if creative_break_fixture {
+                        state.borrow_mut().creative_break_open_drawn = false;
                     }
                 }
                 set_failed(
@@ -2294,6 +2362,17 @@ fn start(
                     live.door_rendered_open = Some(proof.lower);
                     drawn_door = Some(proof);
                     door_controls_released = Some((proof.epoch, proof.lower));
+                }
+            }
+            if let (Some((epoch, stamp)), Some(TerrainPreview::Live { state, .. })) =
+                (creative_open_frame, &terrain)
+            {
+                let mut live = state.borrow_mut();
+                if live.creative_break_open_ready && live.connected && live.motion_anchor_ready
+                    && !live.bundle_open && live.motion_epoch == epoch && live.scene_stamp == stamp
+                    && applied_motion_epoch == epoch && applied_scene == Some(stamp)
+                {
+                    live.creative_break_open_drawn = true;
                 }
             }
             if frame_index == 0 {
