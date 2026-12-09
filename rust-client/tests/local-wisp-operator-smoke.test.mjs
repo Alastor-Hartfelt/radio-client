@@ -107,7 +107,7 @@ test('synthetic backend closing before login makes CLI exit 1 with a bounded fai
     assert.equal(accepted, 1);
   });
 
-async function liveSyntheticTcp(t, { closeEarly = false } = {}) {
+async function liveSyntheticTcp(t, { closeEarly = false, soak = false } = {}) {
   const connections = [];
   const errors = [];
   // This peer actively sends heartbeats during stationary Play, independently
@@ -125,10 +125,18 @@ async function liveSyntheticTcp(t, { closeEarly = false } = {}) {
     const write = bytes => { if (!socket.destroyed && !socket.writableEnded) socket.write(bytes); };
     const peer = createLoginPeer('/compression-mixed', 25565, write, 'radio-fixture.invalid', true, true, true);
     const closed = once(socket, 'close');
+    const soakConnection = soak && connections.length === 0;
     connections.push({ socket, peer, closed, get heartbeats() { return heartbeats; } });
     const interval = setInterval(() => {
-      if (peer.trace.at(-1) === 'play-spawn-position') { ++heartbeats; write(heartbeat); }
-    }, 220);
+      if (peer.trace.at(-1) !== 'play-spawn-position') return;
+      ++heartbeats;
+      write(heartbeat);
+      if (soakConnection && (heartbeats === 1 || heartbeats % 12 === 0)) {
+        console.log('Synthetic Wisp soak heartbeat checkpoint:', {
+          utc: new Date().toISOString(), sent: heartbeats, replies: peer.playPongs,
+        });
+      }
+    }, soakConnection ? 5000 : 220);
     socket.setTimeout(11_000, () => socket.destroy());
     socket.once('close', () => clearInterval(interval));
     socket.on('error', error => errors.push(error.message));
@@ -198,4 +206,46 @@ test('upstream EOF after actual movement and heartbeats cannot complete a reques
     await closed;
     assert.ok(peer.movement.length >= 1 && peer.playPongs >= 2, 'drop must occur during real synthetic Play');
     assert.deepEqual(errors, []);
+  });
+
+
+// Never part of the normal browser CI run. This deliberately waits the actual
+// operator minimum using a known ephemeral synthetic TCP peer and no real server.
+const fiveMinuteSoak = process.env.RADIO_TEST_OPERATOR_SOAK === '1';
+test('five-minute synthetic soak keeps real Chromium Wisp Play and a fresh reconnect',
+  { skip: !fiveMinuteSoak, timeout: 350_000 }, async t => {
+    const { port, connections, errors } = await liveSyntheticTcp(t, { soak: true });
+    const startedUtc = new Date().toISOString();
+    console.log('Synthetic Wisp soak starting (not a real Java server):', startedUtc);
+    const report = await runOperatorSmoke({
+      backendPort: port, authorized: true, mode: 'observe', observationMs: 300_000,
+    });
+    const completedUtc = new Date().toISOString();
+    assert.equal(report.ok, true, JSON.stringify({ report, errors }));
+    assert.equal(report.requestedObservationMs, 300_000);
+    assert.equal(report.stage, 'observe-reconnect');
+    assert.equal(report.observations.length, 2);
+    assert.equal(connections.length, 2);
+    for (const [i, { peer, closed, heartbeats }] of connections.entries()) {
+      await closed;
+      const evidence = report.observations[i];
+      assert.equal(evidence.stage, i ? 'fresh-reconnect' : 'sustained-play');
+      assert.ok(evidence.observedMs >= (i ? 1500 : 300_000));
+      assert.ok(evidence.movementReports >= 2 && peer.movement.length >= 2,
+        'two actual W movements on each independent TCP session');
+      assert.ok(peer.movement.at(-1).z < peer.movement[0].z);
+      assert.ok(evidence.heartbeatReplies >= (i ? 1 : 50) && heartbeats >= (i ? 2 : 50) &&
+        peer.playPongs >= (i ? 2 : 50), 'independently timed Java heartbeat replies are required');
+      assert.ok(evidence.voluntaryClose);
+      assert.deepEqual(peer.trace, expectedTrace('/compression-mixed', true));
+      assert.deepEqual(peer.actions, []);
+      assert.deepEqual(peer.selections, []);
+      assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0);
+    }
+    assert.deepEqual(errors, []);
+    console.log('Synthetic Wisp soak completed (not a real Java server):', JSON.stringify({
+      startedUtc, completedUtc, artifacts: report.artifacts, observations: report.observations,
+      peerHeartbeatReplies: connections.map(({ peer }) => peer.playPongs),
+      peerMovementReports: connections.map(({ peer }) => peer.movement.length),
+    }));
   });
