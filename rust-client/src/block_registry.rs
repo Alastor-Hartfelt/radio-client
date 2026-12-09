@@ -64,6 +64,74 @@ pub const fn oak_door_state(raw_id: u32) -> Option<OakDoorState> {
     Some(OakDoorState { half, open })
 }
 
+/// Exact pair of resident closed halves as observed before acting. The
+/// clicked half is preserved separately from its normalized lower anchor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ClosedOakDoorPair {
+    lower: [i32; 3],
+    upper: [i32; 3],
+    clicked_half: OakDoorHalf,
+}
+
+impl ClosedOakDoorPair {
+    pub(crate) fn lower(self) -> [i32; 3] {
+        self.lower
+    }
+
+    pub(crate) fn upper(self) -> [i32; 3] {
+        self.upper
+    }
+
+    pub(crate) fn clicked(self) -> [i32; 3] {
+        match self.clicked_half {
+            OakDoorHalf::Lower => self.lower,
+            OakDoorHalf::Upper => self.upper,
+        }
+    }
+
+    pub(crate) fn clicked_raw_id(self) -> u32 {
+        match self.clicked_half {
+            OakDoorHalf::Lower => OAK_DOOR_LOWER_CLOSED,
+            OakDoorHalf::Upper => OAK_DOOR_UPPER_CLOSED,
+        }
+    }
+
+    /// Only matching currently resident authority for BOTH open halves.
+    /// This predicate does not tie a block update to an action or generation;
+    /// the caller must discard this proof when the world is replaced.
+    pub(crate) fn is_authoritatively_open(
+        self,
+        mut resident_raw: impl FnMut([i32; 3]) -> Option<u32>,
+    ) -> bool {
+        resident_raw(self.lower) == Some(OAK_DOOR_LOWER_OPEN)
+            && resident_raw(self.upper) == Some(OAK_DOOR_UPPER_OPEN)
+    }
+}
+
+/// Accept only a fitted pair of the four verified raw states. The reader
+/// must return None for unloaded cells or outside the current world layout,
+/// and must not translate placeholders or otherwise infer states.
+pub(crate) fn closed_oak_door_pair(
+    clicked: [i32; 3],
+    mut resident_raw: impl FnMut([i32; 3]) -> Option<u32>,
+) -> Option<ClosedOakDoorPair> {
+    let [x, y, z] = clicked;
+    let (lower, upper, clicked_half) = match resident_raw(clicked)? {
+        OAK_DOOR_LOWER_CLOSED => {
+            let upper = [x, y.checked_add(1)?, z];
+            (resident_raw(upper)? == OAK_DOOR_UPPER_CLOSED)
+                .then_some((clicked, upper, OakDoorHalf::Lower))?
+        }
+        OAK_DOOR_UPPER_CLOSED => {
+            let lower = [x, y.checked_sub(1)?, z];
+            (resident_raw(lower)? == OAK_DOOR_LOWER_CLOSED)
+                .then_some((lower, clicked, OakDoorHalf::Upper))?
+        }
+        _ => return None,
+    };
+    Some(ClosedOakDoorPair { lower, upper, clicked_half })
+}
+
 /// Ordinary wool-carpet singleton states, not moss or multipart carpets.
 /// Pin: official-JAR-derived v0.262.2 block_behaviour.json, entries at
 /// lines 1450–1465 and shape 79. No glass, fluid, or fabric texture assets.
@@ -568,6 +636,59 @@ mod tests {
             assert_eq!(state.paired_raw_id(), pair);
             assert_eq!(oak_door_state(pair).unwrap().paired_raw_id(), raw);
             assert_eq!(oak_door_state(raw | 0x8000), None);
+        }
+    }
+
+    #[test]
+    fn fitted_door_pair_requires_both_authoritative_halves_and_retains_the_clicked_half() {
+        let lower = [-3, 15, 8];
+        let upper = [-3, 16, 8]; // valid across a vertical section boundary
+        let read = |lower_state, upper_state| move |at| {
+            if at == lower { lower_state }
+            else if at == upper { upper_state }
+            else { None }
+        };
+        for (clicked, raw) in [(lower, 5666), (upper, 5658)] {
+            let pair = closed_oak_door_pair(clicked, read(Some(5666), Some(5658))).unwrap();
+            assert_eq!(pair.lower(), lower);
+            assert_eq!(pair.upper(), upper);
+            assert_eq!(pair.clicked(), clicked);
+            assert_eq!(pair.clicked_raw_id(), raw);
+            assert!(pair.is_authoritatively_open(read(Some(5664), Some(5656))));
+            for updates in [
+                (Some(5666), Some(5658)), (Some(5664), Some(5658)),
+                (Some(5666), Some(5656)), (Some(5656), Some(5664)),
+                (None, Some(5656)), (Some(5664), None),
+                (Some(0x8000 | 5664), Some(5656)), (Some(5664), Some(5657)),
+            ] {
+                assert!(!pair.is_authoritatively_open(read(updates.0, updates.1)));
+            }
+        }
+
+        for bad in [
+            (Some(5658), Some(5666)), (Some(5666), Some(5666)),
+            (Some(5658), Some(5658)), (Some(5666), Some(5656)),
+            (Some(5664), Some(5658)), (Some(5664), Some(5656)),
+            (None, Some(5658)), (Some(5666), None),
+            (Some(5666 | 0x8000), Some(5658)), (Some(5667), Some(5658)),
+        ] {
+            assert_eq!(closed_oak_door_pair(lower, read(bad.0, bad.1)), None);
+            assert_eq!(closed_oak_door_pair(upper, read(bad.0, bad.1)), None);
+        }
+
+        // Neither an adjacent column nor a height gap supplies the counterpart.
+        for misplaced_upper in [[-2, 16, 8], [-3, 17, 8], [-3, 16, 9]] {
+            assert_eq!(closed_oak_door_pair(lower, |at| {
+                if at == lower { Some(5666) }
+                else if at == misplaced_upper { Some(5658) }
+                else { None }
+            }), None);
+        }
+        for (at, raw) in [([0, i32::MAX, 0], 5666), ([0, i32::MIN, 0], 5658)] {
+            assert_eq!(closed_oak_door_pair(at, |queried| {
+                assert_eq!(queried, at, "must reject overflow before reading another cell");
+                Some(raw)
+            }), None);
         }
     }
 
