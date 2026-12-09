@@ -131,7 +131,7 @@ export function expectedTrace(mode, spawn = false) {
   return config;
 }
 
-export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false, terrain = false, live = false, beforeTerrain) {
+export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false, terrain = false, live = false, beforeTerrain, dimension) {
   assert.ok(Object.hasOwn(modes, mode));
   const options = modes[mode];
   const trace = [];
@@ -226,7 +226,7 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
 
 
   function sendChunk() {
-    const chunk = packet(fixtureChunk(), threshold);
+    const chunk = packet(fixtureChunk(dimension), threshold);
     if (live) send(packet(Buffer.from([0x0c]), threshold));
     send(chunk.subarray(0, 13));
     send(chunk.subarray(13));
@@ -373,7 +373,7 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
           const invalid = Buffer.concat([registryPrefix, Buffer.from([2])]);
           send(Buffer.concat([packet(invalid, threshold), packet(Buffer.from([3]), threshold)]));
         } else {
-          const registries = terrain ? fixtureRegistries() : [registry];
+          const registries = terrain ? fixtureRegistries(dimension) : [registry];
           send(Buffer.concat([...registries, enabled, configLinks, Buffer.from([3])].map(body => packet(body, threshold))));
         }
         break;

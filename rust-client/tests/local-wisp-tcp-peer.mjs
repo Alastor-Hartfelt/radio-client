@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { createLoginPeer, expectedTrace } from './login-relay-peer.mjs';
 
 import { wispMetadataBodies } from './wisp-play-metadata.mjs';
+import { fixtureOverworldDimension } from './network-terrain-peer.mjs';
 
 const HOST = '127.0.0.1';
 const VIRTUAL_HOST = 'radio-fixture.invalid';
@@ -24,7 +25,7 @@ const LIFETIME_MS = 20_000;
  * Exposes only verified packet labels and fixed error descriptions, never bytes.
  */
 export async function startLocalWispTcpPeer({ mode = 'terrain' } = {}) {
-  if (!['terrain', 'configuration', 'metadata', 'malformed-metadata'].includes(mode)) {
+  if (!['terrain', 'configuration', 'metadata', 'malformed-metadata', 'overworld-terrain'].includes(mode)) {
     throw new RangeError('TCP fixture mode must be a supported synthetic scenario');
   }
   const terrain = mode !== 'configuration';
@@ -86,7 +87,8 @@ export async function startLocalWispTcpPeer({ mode = 'terrain' } = {}) {
       for (const body of wispMetadataBodies(mode === 'malformed-metadata')) sendBody(body);
       if (mode === 'metadata') releaseTerrain = sendTerrain;
     } : undefined;
-    peer = createLoginPeer(COMPRESSION_MODE, VIRTUAL_PORT, send, VIRTUAL_HOST, terrain, terrain, false, stageMetadata);
+    peer = createLoginPeer(COMPRESSION_MODE, VIRTUAL_PORT, send, VIRTUAL_HOST, terrain,
+      terrain, false, stageMetadata, mode === 'overworld-terrain' ? fixtureOverworldDimension : undefined);
     connections.push(Object.freeze({
       get trace() { return [...peer.trace]; },
       get error() { return error; },
