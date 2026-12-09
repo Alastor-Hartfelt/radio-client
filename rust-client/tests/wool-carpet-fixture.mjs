@@ -13,10 +13,11 @@ import {
 } from './direct-interactive-peer.mjs';
 
 const host = '127.0.0.1';
-const routes = ['/carpet-ray', '/carpet-floor'];
-const red = 12910, blue = 12907;
-const top = 1 / 16, eye = 1.62;
-const height = Object.freeze({ below: 0.5 / 16, above: 1.5 / 16 });
+const soul = process.argv.includes('--soul-sand');
+const routes = soul ? ['/soul-ray', '/soul-floor'] : ['/carpet-ray', '/carpet-floor'];
+const red = soul ? 6998 : 12910, blue = soul ? 6999 : 12907;
+const top = soul ? 14 / 16 : 1 / 16, eye = 1.62;
+const height = Object.freeze(soul ? { below: 15 / 16, above: 17 / 16 } : { below: 0.5 / 16, above: 1.5 / 16 });
 const lanes = Object.freeze({ red: 8, blue: 10 });
 const wallY = 3, wallZ = 7;
 const floorCell = [10, 1, 11];
@@ -49,7 +50,7 @@ function carpetColumn() {
           if (x === 12 || x === 13) p = 4;
         }
         if (x === lanes.red || x === lanes.blue) {
-          if (z === wallZ - 1 && y > 0 && y <= wallY || z === wallZ && y > 0 && y < wallY) p = 2;
+          if (z === wallZ - 1 && y > 0 && y <= wallY + Number(soul) || z === wallZ && y > 0 && y < wallY) p = 2;
           if (z === wallZ && y === wallY) p = x === lanes.red ? 3 : 4;
         }
         if (p) ++nonempty;
@@ -73,10 +74,10 @@ function createCarpetPeer({ send, floor }) {
     validateMovement({ x, y, z }) {
       if (floor) {
         const bootstrap = Math.abs(x - 8) < 0.01 && Math.abs(z - 12) < 0.01 && Math.abs(y - 1) < 0.01;
-        const dropLane = Math.abs(x - 10.5) < 0.01 && Math.abs(z - 11.5) < 0.01 && y >= 0.999 && y <= 1.55;
+        const dropLane = Math.abs(x - 10.5) < 0.01 && Math.abs(z - 11.5) < 0.01 && y >= 0.999 && y <= (soul ? 2.5 : 1.55);
         return bootstrap || dropLane;
       }
-      return x > 8.4 && x < 10.6 && z > 9.5 && z <= 11.6 && y > 1.3 && y < 1.55;
+      return x > 8.4 && x < 10.6 && z > 9.5 && z <= 11.6 && (soul ? y > 2.25 && y < 2.55 : y > 1.3 && y < 1.55);
     },
     onPlayMessage(packet) {
       if (packet[0] === 0x42) {
@@ -86,8 +87,8 @@ function createCarpetPeer({ send, floor }) {
         assert.deepEqual(packet.subarray(2, 10), packPos(pending.hit), 'raw exact horizontal hit cell');
         assert.equal(packet[10], 3, 'southern face');
         const cursor = [11, 15, 19].map(i => packet.readFloatBE(i));
-        assert.ok(cursor.every((value, i) => Math.abs(value - [0.5, height[pending.level], 1][i]) < 0.003),
-          'wire cursor proves traversal just below or above the 1/16 plane');
+        assert.ok(cursor.every((value, i) => Math.abs(value - [0.5, height[pending.level] % 1, 1][i]) < 0.003),
+          'wire cursor proves traversal just below or above the verified outline');
         assert.deepEqual(packet.subarray(23), Buffer.from([0, 0, rays.length + 1]));
         pending.ack = true;
         return true;
@@ -109,7 +110,7 @@ function createCarpetPeer({ send, floor }) {
       assert.ok(!floor && !pending && rays.length < 8 && peer.chunkAcks === 1);
       const x = lanes[lane];
       const liveCarpet = !(removed && lane === 'red');
-      pending = { level, hit: [x, wallY, liveCarpet && level === 'below' ? wallZ : wallZ - 1], ack: false };
+      pending = { level, hit: [x, wallY + Math.floor(height[level]), liveCarpet && level === 'below' ? wallZ : wallZ - 1], ack: false };
       return { position: [x + 0.5, wallY + height[level] - eye, 11.5], yaw: 180, pitch: 0 };
     },
     removeCarpet() {
@@ -171,8 +172,13 @@ function carpetPixels(image) {
   let red = 0, blue = 0, placeholder = 0;
   for (let i = 0; i < image.data.length; i += 4) {
     const r = image.data[i], g = image.data[i + 1], b = image.data[i + 2];
-    if (r > 65 && r > 2 * g && r > 1.75 * b) ++red;
-    if (b > 65 && b > 1.6 * g && b > 2 * r) ++blue;
+    if (soul) {
+      if (Math.abs(r - 88) <= 5 && Math.abs(g - 65) <= 5 && Math.abs(b - 56) <= 5) ++red;
+      if (Math.abs(r - 79) <= 5 && Math.abs(g - 56) <= 5 && Math.abs(b - 41) <= 5) ++blue;
+    } else {
+      if (r > 65 && r > 2 * g && r > 1.75 * b) ++red;
+      if (b > 65 && b > 1.6 * g && b > 2 * r) ++blue;
+    }
     if (r > b + 15 && r > 2 * g && b > 2 * g) ++placeholder;
   }
   return { red, blue, placeholder };
@@ -251,8 +257,8 @@ try {
   await until(async () => {
     counts = carpetPixels(PNG.sync.read(await ray.canvas.screenshot()));
     return counts.red > 70 && counts.blue > 70;
-  }, 'red and blue wool carpet must actually render');
-  assert.equal(counts.placeholder, 0, 'strict carpet is not a magenta placeholder');
+  }, 'both original material swatches must actually render');
+  assert.equal(counts.placeholder, 0, 'strict terrain is not a magenta placeholder');
   async function hit(lane, level) {
     const count = ray.peer.rays.length;
     await aim(ray, ray.peer.aim(lane, level), true);
@@ -265,7 +271,7 @@ try {
   await hit('blue', 'above');
   await remesh(ray, () => ray.peer.removeCarpet());
   await hit('red', 'below'); // same lower ray now reaches exact backing stone after server removal
-  assert.deepEqual(ray.peer.rays, [[8, 3, 7], [8, 3, 6], [10, 3, 7], [10, 3, 6], [8, 3, 6]]);
+  assert.deepEqual(ray.peer.rays, [[8, 3, 7], [8, 3 + Number(soul), 6], [10, 3, 7], [10, 3 + Number(soul), 6], [8, 3, 6]]);
   await ray.canvas.focus();
   await ray.page.keyboard.down('w');
   try { await until(() => ray.peer.movement.length > 0, 'normal canvas movement did not report'); }
@@ -275,19 +281,21 @@ try {
   const floor = await open(routes[1]);
   await floor.canvas.focus();
   const index = floor.peer.movement.length;
-  await aim(floor, { position: [10.5, 1.4, 11.5], yaw: 180, pitch: 0 }, false);
+  await aim(floor, { position: [10.5, soul ? 2.3 : 1.4, 11.5], yaw: 180, pitch: 0 }, false);
   const landed = (start, y) => floor.peer.movement.slice(start).find(pose =>
     pose.onGround && Math.abs(pose.x - 10.5) < 0.001 && Math.abs(pose.z - 11.5) < 0.001 &&
     Math.abs(pose.y - y) < 0.0003);
-  const onCarpet = await until(() => landed(index, 1 + top), 'feet never rested on the 1/16 carpet');
+  const onCarpet = await until(() => landed(index, 1 + top), 'feet never rested on the exact fixture floor');
   const removalMarker = floor.peer.movement.length;
   await remesh(floor, () => floor.peer.removeCarpet());
-  const onGrass = await until(() => landed(removalMarker, 1), 'authoritative carpet removal did not drop the feet to grass');
+  const onGrass = await until(() => landed(removalMarker, 1), 'authoritative floor removal did not drop the feet to grass');
   assert.equal(floor.peer.teleportAcks, 1, 'removal and gravity, not a second teleport, changed feet height');
   assert.ok(Math.abs(onCarpet.y - onGrass.y - top) < 0.0005);
   await close(floor);
   assert.deepEqual(errors, []);
-  console.log('Chromium/WebGL2 strict wool carpet: visible red/blue, exact thin side hits versus backing stone, server removal and one-column remesh, 1/16 support to grass without teleport.', {
+  console.log(soul
+    ? 'Chromium/WebGL2 strict soul sand: full visual/selection height with 14/16 physical support, exact authority removal.'
+    : 'Chromium/WebGL2 strict wool carpet: visible red/blue, exact thin side hits versus backing stone, server removal and one-column remesh, 1/16 support to grass without teleport.', {
     colors: counts, feet: [onCarpet.y, onGrass.y],
   });
 } finally {
