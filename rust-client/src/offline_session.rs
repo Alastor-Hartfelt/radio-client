@@ -36,6 +36,7 @@ use crate::{
     },
     protocol::{decode_uncompressed_frame, decode_varint, encode_login_handshake, StatusError},
     registry_catalog::{CatalogError, RegistryCatalog},
+    scoreboard_wire::{self, SidebarScoreboard},
     sound_preview::{self, PreviewCue},
     sound_registry::{sound_event, sound_event_by_identifier},
     terrain_view::ProjectionPolicy,
@@ -190,6 +191,12 @@ pub enum SceneUpdate {
 }
 
 #[derive(Default)]
+struct FixtureSidebar {
+    model: SidebarScoreboard,
+    revision: u64,
+}
+
+#[derive(Default)]
 pub struct OfflineSession {
     pub phase: Phase,
     framing: FrameCodec,
@@ -206,6 +213,7 @@ pub struct OfflineSession {
     inventory: ClientInventory,
     inventory_swap: InventorySwap,
     fixture_craft: FixtureCraft,
+    fixture_sidebar: Option<FixtureSidebar>,
     fixture_menu_unsafe: bool,
     player_status: StatusSnapshot,
     sounds: Vec<SoundCue>,
@@ -217,6 +225,38 @@ pub struct OfflineSession {
 }
 
 impl OfflineSession {
+    /// Only the explicitly opted-in synthetic Direct probe calls this while
+    /// fresh. Other transports continue to validate and discard receipts.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_sidebar(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh || self.fixture_sidebar.is_some() {
+            return Err(SessionError::WrongPhase);
+        }
+        self.fixture_sidebar = Some(FixtureSidebar::default());
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn fixture_sidebar_revision(&self) -> Option<u64> {
+        self.fixture_sidebar.as_ref().map(|sidebar| sidebar.revision)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn fixture_sidebar_view(&self) -> Option<scoreboard_wire::SidebarView<'_>> {
+        self.fixture_sidebar.as_ref()?.model.view()
+    }
+
+    pub(crate) fn disconnect_fixture_sidebar(&mut self) {
+        self.fixture_sidebar = None;
+    }
+
+    fn reset_fixture_sidebar(&mut self) {
+        if let Some(sidebar) = self.fixture_sidebar.as_mut() {
+            sidebar.model.clear();
+            sidebar.revision = sidebar.revision.wrapping_add(1);
+        }
+    }
+
     /// Controlled synthetic preview only; choose the block projection before
     /// beginning the protocol so initial chunks and corrections agree.
     pub fn set_fixture_projection(&mut self, policy: ProjectionPolicy) -> Result<(), SessionError> {
@@ -696,6 +736,7 @@ impl OfflineSession {
         }
         let mut bytes = encode_login_handshake(host, port).map_err(SessionError::Handshake)?;
         bytes.extend(login::encode_login_start(name, uuid).map_err(SessionError::Login)?);
+        self.disconnect_fixture_sidebar();
         self.phase = Phase::Login;
         Ok(bytes)
     }
@@ -714,6 +755,7 @@ impl OfflineSession {
         if result.is_err() {
             self.phase = Phase::Stopped;
             self.discard_combat_observations();
+            self.disconnect_fixture_sidebar();
         }
         result
     }
@@ -759,6 +801,7 @@ impl OfflineSession {
         if result.is_err() {
             self.phase = Phase::Stopped;
             self.discard_combat_observations();
+            self.disconnect_fixture_sidebar();
         }
         result
     }
@@ -794,6 +837,7 @@ impl OfflineSession {
 
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
         self.discard_combat_observations();
+        self.disconnect_fixture_sidebar();
         self.play_bundle
             .finish_stream()
             .map_err(SessionError::PlayBundle)
@@ -1042,6 +1086,21 @@ impl OfflineSession {
 
     fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
         match packet.id {
+            scoreboard_wire::SET_OBJECTIVE_ID
+            | scoreboard_wire::SET_DISPLAY_OBJECTIVE_ID
+            | scoreboard_wire::SET_SCORE_ID
+            | scoreboard_wire::RESET_SCORE_ID
+                if self.phase == Phase::Play && self.fixture_sidebar.is_some() =>
+            {
+                if let Some(sidebar) = self.fixture_sidebar.as_mut() {
+                    if sidebar.model.observe(packet.id, &packet.payload)
+                        .map_err(|error| SessionError::Play(PlayError::Scoreboard(error)))?
+                    {
+                        sidebar.revision = sidebar.revision.wrapping_add(1);
+                    }
+                }
+                return Ok(Vec::new());
+            }
             CLIENTBOUND_CONTAINER_CLOSE
             | CLIENTBOUND_MOUNT_SCREEN_OPEN
             | CLIENTBOUND_OPEN_BOOK
@@ -1277,6 +1336,7 @@ impl OfflineSession {
                 Ok(Vec::new())
             }
             PlayPacket::Login(login) if self.phase == Phase::AwaitingPlayLogin => {
+                self.reset_fixture_sidebar();
                 let layout = self
                     .dimension_layout(login.spawn.dimension_type)
                     .ok_or(SessionError::UnknownDimension(login.spawn.dimension_type))?;
@@ -1291,6 +1351,7 @@ impl OfflineSession {
                 Ok(Vec::new())
             }
             PlayPacket::Respawn(respawn) if self.phase == Phase::Play => {
+                self.reset_fixture_sidebar();
                 self.disable_fixture_inventory_swaps();
                 let layout = self
                     .dimension_layout(respawn.spawn.dimension_type)
@@ -2196,6 +2257,63 @@ mod tests {
             assert!(state.take_scene_updates().is_empty());
             assert!(state.take_combat_observations().is_empty());
         }
+    }
+
+    #[test]
+    fn direct_fixture_sidebar_is_opt_in_and_clears_on_respawn_or_bad_packet() {
+        fn direct_packet(s: &mut OfflineSession, id: i32, payload: &[u8]) -> Result<Vec<u8>, SessionError> {
+            s.step_direct_packet(Packet { id, payload: payload.to_vec() })
+        }
+        let mut session = OfflineSession::default();
+        assert_eq!(session.fixture_sidebar_revision(), None);
+        session.arm_fixture_sidebar().unwrap();
+        assert_eq!(session.arm_fixture_sidebar(), Err(SessionError::WrongPhase));
+        session.begin_direct_configuration().unwrap();
+        let dimension = b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        direct_packet(&mut session, 7, dimension).unwrap();
+        direct_packet(&mut session, 3, &[]).unwrap();
+        session.enter_play().unwrap();
+        let login = b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00";
+        direct_packet(&mut session, play::CLIENTBOUND_LOGIN, login).unwrap();
+        let joined = session.fixture_sidebar_revision().unwrap();
+        assert!(session.fixture_sidebar_view().is_none());
+        let receipts: &[(i32, &[u8])] = &[
+            (0x6a, b"\x01v\0\x08\0\x04Test\0\0"),
+            (0x62, b"\x01\x01v"),
+            (0x6e, b"\x01k\x01v\x07\0\0"),
+        ];
+        for (id, payload) in receipts {
+            assert!(direct_packet(&mut session, *id, payload).unwrap().is_empty());
+        }
+        let view = session.fixture_sidebar_view().unwrap();
+        assert_eq!(view.title, "Test");
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].score, 7);
+        assert_ne!(session.fixture_sidebar_revision(), Some(joined));
+
+        let respawn = b"\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00";
+        direct_packet(&mut session, play::CLIENTBOUND_RESPAWN, respawn).unwrap();
+        assert!(session.fixture_sidebar_view().is_none());
+        for (id, payload) in receipts {
+            direct_packet(&mut session, *id, payload).unwrap();
+        }
+        assert!(session.fixture_sidebar_view().is_some());
+        assert!(direct_packet(&mut session, 0x62, b"\x01\x01").is_err());
+        assert_eq!(session.phase, Phase::Stopped);
+        assert_eq!(session.fixture_sidebar_revision(), None);
+    }
+
+    #[test]
+    fn raw_begin_and_finished_stream_cannot_leave_a_sidebar_observer_armed() {
+        let mut state = OfflineSession::default();
+        state.arm_fixture_sidebar().unwrap();
+        state.begin("127.0.0.1", 25565, "Radio", [0x5a; 16]).unwrap();
+        assert_eq!(state.fixture_sidebar_revision(), None);
+        let mut state = OfflineSession::default();
+        state.arm_fixture_sidebar().unwrap();
+        state.begin_direct_configuration().unwrap();
+        state.finish_play_input().unwrap();
+        assert_eq!(state.fixture_sidebar_revision(), None);
     }
 
     #[test]
