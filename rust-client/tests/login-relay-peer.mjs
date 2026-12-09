@@ -1,6 +1,7 @@
 // Independent wire peer for a synthetic protocol-776 exchange; not Eaglercraft or a server.
 import assert from 'node:assert/strict';
 import { deflateSync, inflateSync } from 'node:zlib';
+import { fixtureChunk, fixtureRegistries, terrainSpawn, terrainYaw } from './network-terrain-peer.mjs';
 
 export const loginUsername = 'RadioFixture';
 const protocol776 = Buffer.from([0x88, 0x06]);
@@ -125,7 +126,7 @@ export function expectedTrace(mode, spawn = false) {
   return config;
 }
 
-export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false) {
+export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false, terrain = false) {
   assert.ok(Object.hasOwn(modes, mode));
   const options = modes[mode];
   const trace = [];
@@ -202,7 +203,8 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
           const invalid = Buffer.concat([registryPrefix, Buffer.from([2])]);
           send(Buffer.concat([packet(invalid, threshold), packet(Buffer.from([3]), threshold)]));
         } else {
-          send(Buffer.concat([packet(registry, threshold), packet(enabled, threshold), packet(Buffer.from([3]), threshold)]));
+          const registries = terrain ? fixtureRegistries() : [registry];
+          send(Buffer.concat([...registries, enabled, Buffer.from([3])].map(body => packet(body, threshold))));
         }
         break;
       case 7:
@@ -218,10 +220,9 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
           ]);
           const position = Buffer.alloc(63);
           position.set([0x48, 0xac, 2]);
-          position.writeDoubleBE(2, 3);
-          position.writeDoubleBE(72, 11);
-          position.writeDoubleBE(-3, 19);
-          position.writeFloatBE(90, 51);
+          const spawnPos = terrain ? terrainSpawn : [2, 72, -3];
+          spawnPos.forEach((v, i) => position.writeDoubleBE(v, 3 + 8 * i));
+          position.writeFloatBE(terrain ? terrainYaw : 90, 51);
           const batch = Buffer.concat([packet(login, threshold), packet(position, threshold)]);
           send(batch.subarray(0, 11));
           send(batch.subarray(11));
@@ -231,6 +232,11 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
         assert.ok(spawn, 'unexpected packet after leaving configuration');
         assert.deepEqual(body, Buffer.from([0, 0xac, 2]), 'server teleport 300 acknowledged');
         trace.push('play-teleport-ack');
+        if (terrain) {
+          const chunk = packet(fixtureChunk(), threshold);
+          send(chunk.subarray(0, 13));
+          send(chunk.subarray(13));
+        }
         break;
       default:
         assert.fail('unexpected packet after leaving configuration');

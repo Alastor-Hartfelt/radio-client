@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { chromium } from 'playwright';
+import { PNG } from 'pngjs';
 import { WebSocketServer } from 'ws';
 import { createLoginPeer, expectedTrace, loginModes, loginUsername } from './login-relay-peer.mjs';
 
@@ -30,10 +31,11 @@ const server = http.createServer(async (req, res) => {
 });
 const wispPath = '/synthetic-wisp-v1/';
 const spawnPath = '/synthetic-wisp-v1-spawn/';
+const terrainPath = '/synthetic-wisp-v1-terrain/';
 const relay = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 server.on('upgrade', (req, socket, head) => {
   const { port } = server.address();
-  if ((!loginModes.includes(req.url) && req.url !== wispPath && req.url !== spawnPath) || req.headers.origin !== `http://127.0.0.1:${port}`) {
+  if ((!loginModes.includes(req.url) && req.url !== wispPath && req.url !== spawnPath && req.url !== terrainPath) || req.headers.origin !== `http://127.0.0.1:${port}`) {
     socket.destroy();
     return;
   }
@@ -43,13 +45,14 @@ server.on('upgrade', (req, socket, head) => {
 const seen = new Map();
 const peerErrors = [];
 relay.on('connection', (ws, req) => {
-  const spawn = req.url === spawnPath;
+  const terrain = req.url === terrainPath;
+  const spawn = terrain || req.url === spawnPath;
   const wisp = spawn || req.url === wispPath;
   const dataHeader = Buffer.from([2, 1, 0, 0, 0]);
   const peer = createLoginPeer(wisp ? '/compression-mixed' : req.url,
     wisp ? 25565 : server.address().port,
     packet => ws.send(wisp ? Buffer.concat([dataHeader, packet]) : packet),
-    wisp ? 'radio-fixture.invalid' : undefined, spawn);
+    wisp ? 'radio-fixture.invalid' : undefined, spawn, terrain);
   let connected = false;
   let ended = false;
   if (wisp) ws.send(Buffer.from([3, 0, 0, 0, 0, 0, 0, 0, 0]));
@@ -114,6 +117,7 @@ try {
     globalThis.probeLocalLogin = bindings.probe_local_login;
     globalThis.probeWispLogin = bindings.probe_wisp_local_login;
     globalThis.probeWispSpawn = bindings.probe_wisp_local_spawn;
+    globalThis.probeWispTerrain = bindings.probe_wisp_local_terrain;
   });
 
   for (const mode of loginModes) {
@@ -158,6 +162,39 @@ try {
   assert.equal(spawnPeer.ended(), true);
   assert.deepEqual(spawnPeer.trace, expectedTrace('/compression-mixed', true));
   console.log('Chromium/WASM acknowledged an absolute synthetic Play spawn over Wisp v1 (no chunks or gameplay).');
+  const terrainUrl = origin.replace(/^http:/, 'ws:') + terrainPath;
+  assert.equal(await timeout(page.evaluate(url => globalThis.probeWispTerrain(url, 'RadioFixture'), terrainUrl),
+    8000, 'browser terrain fixture timed out'), 'Synthetic network terrain loaded');
+  const terrainPeer = seen.get(terrainPath);
+  await timeout(terrainPeer.completion, 3500, 'terrain fixture did not close');
+  assert.deepEqual(peerErrors, []);
+  assert.equal(terrainPeer.ended(), true);
+  assert.deepEqual(terrainPeer.trace, expectedTrace('/compression-mixed', true));
+  await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network');
+  const canvas = page.locator('#game');
+  const before = PNG.sync.read(await canvas.screenshot());
+  let grass = 0;
+  let stone = 0;
+  for (let i = 0; i < before.data.length; i += 4) {
+    const [r, g, b] = before.data.subarray(i, i + 3);
+    if (g > r + 15 && g > b + 10) grass++;
+    if (r >= 74 && r <= 150 && Math.abs(g - r) < 10 && Math.abs(b - g) < 15) stone++;
+  }
+  assert.ok(grass > 100 && stone > 100, `expected visible grass floor and stone wall: ${grass}/${stone}`);
+  await canvas.focus();
+  await page.keyboard.down('w');
+  try {
+    await page.waitForFunction(() => document.querySelector('#game').dataset.collision === 'blocked',
+      null, { timeout: 4000 });
+  } finally {
+    await page.keyboard.up('w');
+  }
+  const [x, y, z] = (await canvas.getAttribute('data-camera')).split(';')[0].split(',').map(Number);
+  assert.ok(Math.abs(x - 8) < 0.01 && Math.abs(y - 2.62) < 0.01 && z >= 8.29 && z < 8.7,
+    `camera must stop short of the server-provided wall, got ${x},${y},${z}`);
+  const after = PNG.sync.read(await canvas.screenshot());
+  assert.ok(!after.data.equals(before.data), 'W should move toward the wall and change the rendered image');
+  console.log('Chromium/WASM rendered the loopback server’s terrain; W moved and stopped at its stone wall.');
   assert.deepEqual(pageErrors, [], 'uncaught browser errors');
   console.log('Chromium/WASM passed synthetic protocol-776 login and configuration (compression, split/coalesced frames, and explicit failures).');
 } finally {
