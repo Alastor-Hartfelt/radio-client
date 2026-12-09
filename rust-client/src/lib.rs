@@ -144,3 +144,4 @@ pub mod recipe_sync_wire;
 
 pub mod play_startup_wire;
 pub mod attribute_wire;
+pub mod system_chat_wire;

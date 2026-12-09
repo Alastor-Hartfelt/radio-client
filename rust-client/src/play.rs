@@ -5,6 +5,7 @@ use crate::{
     attribute_wire::{self, AttributeError},
     command_tree_wire::{self, CommandTreeError},
     play_startup_wire::{self, PlayStartupError},
+    system_chat_wire::{self, SystemChatError},
     framing::MAX_PACKET_BYTES,
     player_info_wire::{self, PlayerInfoError},
     recipe_sync_wire::{self, RecipeSyncError},
@@ -41,6 +42,7 @@ pub enum PlayError {
     CommandTree(CommandTreeError),
     Attributes(AttributeError),
     StartupMetadata(PlayStartupError),
+    SystemChat(SystemChatError),
     PlayerInfo(PlayerInfoError),
     RecipeSync(RecipeSyncError),
 }
@@ -145,6 +147,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
         | play_startup_wire::PERMISSION_ENTITY_EVENT_ID
         | play_startup_wire::RECIPE_BOOK_SETTINGS_ID =>
             play_startup_wire::discard_startup_metadata(id, payload).map_err(PlayError::StartupMetadata)?,
+        system_chat_wire::SYSTEM_CHAT_ID =>
+            system_chat_wire::discard_system_chat(payload).map_err(PlayError::SystemChat)?,
         command_tree_wire::CLIENTBOUND_COMMANDS =>
             command_tree_wire::validate_commands(payload).map_err(PlayError::CommandTree)?,
         player_info_wire::PLAY_PLAYER_INFO_UPDATE_ID =>
