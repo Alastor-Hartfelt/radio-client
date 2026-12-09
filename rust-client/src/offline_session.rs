@@ -2,6 +2,7 @@
 //! Does not implement authentication, full registries, world updates or gameplay.
 use crate::{
     system_chat_wire,
+    block_registry::{OAK_DOOR_LOWER_CLOSED, OAK_DOOR_LOWER_OPEN, OAK_DOOR_UPPER_CLOSED, OAK_DOOR_UPPER_OPEN},
     block_updates::{self, BlockMutation, BlockUpdateError},
     chunk_flow::{self, ChunkFlowError, ChunkPacer},
     chunk_wire::{CLIENTBOUND_CHUNK_WITH_LIGHT, CLIENTBOUND_LIGHT_UPDATE},
@@ -2950,6 +2951,123 @@ mod tests {
             Err(SessionError::BlockUpdate(block_updates::BlockUpdateError::Truncated)),
         );
         assert!(state.take_scene_updates().is_empty());
+    }
+
+
+    fn fixture_door_test_setup(armed: bool) -> (OfflineSession, BlockHit, crate::block_registry::ClosedOakDoorPair) {
+        let mut state = OfflineSession::default();
+        if armed {
+            state.arm_fixture_door_use().unwrap();
+        }
+        state.begin_direct_configuration().unwrap();
+        let state = respawn_test_configure(state);
+        let hit = BlockHit {
+            position: BlockPosition { x: 8, y: 2, z: 8 },
+            face: BlockFace::South,
+            cursor: [0.5, 0.625, 0.1875],
+            inside_block: false,
+            world_border: false,
+        };
+        let pair = crate::block_registry::closed_oak_door_pair([8, 2, 8], |pos| match pos {
+            [8, 2, 8] => Some(5666),
+            [8, 3, 8] => Some(5658),
+            _ => None,
+        }).unwrap();
+        (state, hit, pair)
+    }
+
+    // VarLong field bytes for stock 26.2 exact lower/upper open and lower closed.
+    const DOOR_SECTION_LOWER_OPEN: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0x82, 0x91, 0x88, 0x0b];
+    const DOOR_SECTION_UPPER_OPEN: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0x83, 0x91, 0x86, 0x0b];
+    const DOOR_SECTION_LOWER_CLOSED: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0x82, 0xd1, 0x88, 0x0b];
+
+    #[test]
+    fn fixture_door_use_requires_explicit_ready_and_writes_only_exact_main_hand_use() {
+        let (mut passive, hit, pair) = fixture_door_test_setup(false);
+        mining_inventory(&mut passive, false);
+        assert!(passive.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+        assert!(passive.fixture_door_open_proof().is_none());
+
+        let (mut state, hit, pair) = fixture_door_test_setup(true);
+        assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+        mining_inventory(&mut state, true);
+        assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+        mining_inventory(&mut state, false);
+        assert!(state.fixture_door_use_ready());
+        let different = BlockHit { position: BlockPosition { x: 9, ..hit.position }, ..hit };
+        assert!(state.encode_fixture_door_use(different, pair).unwrap().is_empty());
+        assert!(direct_close_test_packet(&mut state, 0, &[]).is_empty());
+        assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+        assert!(direct_close_test_packet(&mut state, 0, &[]).is_empty());
+        let bytes = state.encode_fixture_door_use(hit, pair).unwrap();
+        assert_eq!(bytes, [
+            26, 0x42, 0, 0, 0, 2, 0, 0, 0, 0x80, 2, 3,
+            0x3f, 0, 0, 0, 0x3f, 0x20, 0, 0, 0x3e, 0x40, 0, 0, 0, 0, 1,
+        ]);
+        assert!(state.take_scene_updates().is_empty());
+        assert!(state.inventory.held().is_none());
+        assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+        assert!(!state.fixture_door_use_ready());
+    }
+
+    #[test]
+    fn fixture_door_proof_requires_exact_ack_same_pair_and_both_committed_open_halves() {
+        for ack_first in [false, true] {
+            let (mut state, hit, pair) = fixture_door_test_setup(true);
+            mining_inventory(&mut state, false);
+            state.encode_fixture_door_use(hit, pair).unwrap();
+            if ack_first {
+                assert!(direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]).is_empty());
+            }
+            assert!(state.fixture_door_open_proof().is_none());
+            let mut foreign = DOOR_SECTION_UPPER_OPEN.to_vec();
+            foreign[9] = 0x93; // local z=9, not selected pair z=8.
+            assert!(direct_close_test_packet(&mut state, 0x54, &foreign).is_empty());
+            assert!(direct_close_test_packet(&mut state, 0x54, DOOR_SECTION_LOWER_OPEN).is_empty());
+            assert!(state.fixture_door_open_proof().is_none());
+            assert!(direct_close_test_packet(&mut state, 0, &[]).is_empty());
+            assert!(direct_close_test_packet(&mut state, 0x54, DOOR_SECTION_UPPER_OPEN).is_empty());
+            assert!(state.fixture_door_open_proof().is_none());
+            assert!(direct_close_test_packet(&mut state, 0, &[]).is_empty());
+            if !ack_first {
+                assert!(direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[0]).is_empty());
+                assert!(state.fixture_door_open_proof().is_none());
+                assert!(direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]).is_empty());
+            }
+            assert_eq!(state.fixture_door_open_proof(), Some(hit.position));
+            assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+            assert!(direct_close_test_packet(&mut state, 0x54, DOOR_SECTION_LOWER_CLOSED).is_empty());
+            assert!(state.fixture_door_open_proof().is_none());
+            assert!(direct_close_test_packet(&mut state, 0x54, DOOR_SECTION_LOWER_OPEN).is_empty());
+            assert!(state.fixture_door_open_proof().is_none(), "later re-open cannot resurrect a revoked witness");
+            assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn fixture_door_proof_does_not_survive_unload_authoritative_world_reset_or_close() {
+        for invalidate in [0, 1, 2] {
+            let (mut state, hit, pair) = fixture_door_test_setup(true);
+            mining_inventory(&mut state, false);
+            state.encode_fixture_door_use(hit, pair).unwrap();
+            direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+            direct_close_test_packet(&mut state, 0x54, DOOR_SECTION_LOWER_OPEN);
+            direct_close_test_packet(&mut state, 0x54, DOOR_SECTION_UPPER_OPEN);
+            assert_eq!(state.fixture_door_open_proof(), Some(hit.position));
+            match invalidate {
+                0 => {
+                    direct_close_test_packet(&mut state, play_updates::CLIENTBOUND_FORGET_CHUNK, &[0; 8]);
+                }
+                1 => {
+                    let mut respawn = respawn_test_spawn(1, "minecraft:the_nether");
+                    respawn.push(0);
+                    direct_close_test_packet(&mut state, play::CLIENTBOUND_RESPAWN, &respawn);
+                }
+                _ => state.finish_play_input().unwrap(),
+            }
+            assert!(state.fixture_door_open_proof().is_none());
+            assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+        }
     }
 
     fn respawn_test_teleport(flags: u32) -> Vec<u8> {
