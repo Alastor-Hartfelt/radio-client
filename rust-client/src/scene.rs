@@ -385,6 +385,12 @@ fn network_color(state: u32) -> [f32; 3] {
             DarkOakPlanks => [0.33, 0.25, 0.16],
             PaleOakPlanks => [0.81, 0.79, 0.75],
             MangrovePlanks => [0.64, 0.32, 0.29],
+            JungleBark => [0.45, 0.35, 0.22],
+            AcaciaBark => [0.49, 0.47, 0.41],
+            CherryBark => [0.36, 0.22, 0.30],
+            DarkOakBark => [0.23, 0.19, 0.15],
+            PaleOakBark => [0.53, 0.52, 0.50],
+            MangroveBark => [0.35, 0.28, 0.22],
         };
     }
 

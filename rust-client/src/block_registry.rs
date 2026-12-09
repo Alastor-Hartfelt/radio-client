@@ -171,6 +171,12 @@ pub enum FullTerrainMaterial {
     DarkOakPlanks,
     PaleOakPlanks,
     MangrovePlanks,
+    JungleBark,
+    AcaciaBark,
+    CherryBark,
+    DarkOakBark,
+    PaleOakBark,
+    MangroveBark,
 }
 
 impl FullTerrainMaterial {
@@ -179,7 +185,7 @@ impl FullTerrainMaterial {
     }
 }
 
-const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 55] = [
+const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 61] = [
     FullTerrainMaterial::Granite,
     FullTerrainMaterial::Diorite,
     FullTerrainMaterial::Andesite,
@@ -235,6 +241,12 @@ const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 55] = [
     FullTerrainMaterial::DarkOakPlanks,
     FullTerrainMaterial::PaleOakPlanks,
     FullTerrainMaterial::MangrovePlanks,
+    FullTerrainMaterial::JungleBark,
+    FullTerrainMaterial::AcaciaBark,
+    FullTerrainMaterial::CherryBark,
+    FullTerrainMaterial::DarkOakBark,
+    FullTerrainMaterial::PaleOakBark,
+    FullTerrainMaterial::MangroveBark,
 ];
 
 const _: () = {
@@ -300,6 +312,13 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
         136..=138 | 201..=203 => Some(PreviewBlock::FullTerrain(OakBark)),
         139..=141 | 204..=206 => Some(PreviewBlock::FullTerrain(SpruceBark)),
         142..=144 | 207..=209 => Some(PreviewBlock::FullTerrain(BirchBark)),
+        // Exact 26.2 behavior/model pins: unit cube on each X/Y/Z axis.
+        145..=147 | 210..=212 => Some(PreviewBlock::FullTerrain(JungleBark)),
+        148..=150 | 213..=215 => Some(PreviewBlock::FullTerrain(AcaciaBark)),
+        151..=153 | 216..=218 => Some(PreviewBlock::FullTerrain(CherryBark)),
+        154..=156 | 219..=221 => Some(PreviewBlock::FullTerrain(DarkOakBark)),
+        157..=159 | 22..=24 => Some(PreviewBlock::FullTerrain(PaleOakBark)),
+        160..=162 | 222..=224 => Some(PreviewBlock::FullTerrain(MangroveBark)),
         // 26.2 block behavior uses unit-cube collision/outline index 1.
         // Client models at mcmeta a4151022c4c3870ac75e8d3a90e5c28e81137b60
         // independently inherit the six-faced 16x16x16 block/cube model.
@@ -356,6 +375,28 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bark_keeps_axis_state_on_the_wire_and_excludes_stripped_and_leaf_neighbors() {
+        use FullTerrainMaterial::*;
+        use crate::{block_shapes::{lookup_block_shape, ShapeLookup}, terrain_view::network_preview_voxel};
+        for (logs, woods, material) in [
+            (145..=147, 210..=212, JungleBark), (148..=150, 213..=215, AcaciaBark),
+            (151..=153, 216..=218, CherryBark), (154..=156, 219..=221, DarkOakBark),
+            (157..=159, 22..=24, PaleOakBark), (160..=162, 222..=224, MangroveBark),
+        ] {
+            for raw in logs.chain(woods) {
+                let ShapeLookup::Solid(shape) = lookup_block_shape(raw) else { panic!("missing bark {raw}") };
+                assert_eq!(shape.bounds.min(), [0.0; 3]);
+                assert_eq!(shape.bounds.max(), [1.0; 3]);
+                assert_eq!(shape.collision_bounds(), Some(shape.bounds));
+                assert_eq!(network_preview_voxel(raw).unwrap().world_state(), material.world_state());
+            }
+        }
+        for raw in [163, 177, 194, 225, 252, 280, 308] {
+            assert_eq!(preview_block(raw), Some(PreviewBlock::Other));
+        }
+    }
 
     #[test]
     fn added_planks_have_distinct_exact_registry_and_projected_identities() {
@@ -512,7 +553,7 @@ mod tests {
         assert_eq!(preview_block(7), Some(PreviewBlock::Other)); // polished andesite, not claimed
         // Other species, stripped logs, water, and leaves are not claimed.
         for raw in [
-            86, 145, 192, 210, 252, 280, 308, 581, 6_927, 13_250, 13_482, 13_484,
+            86, 192, 225, 252, 280, 308, 581, 6_927, 13_250, 13_482, 13_484,
         ] {
             assert_eq!(preview_block(raw), Some(PreviewBlock::Other));
         }
