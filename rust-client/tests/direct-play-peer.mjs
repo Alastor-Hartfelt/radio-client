@@ -2,6 +2,7 @@
 // The caller supplies a loopback-only WebSocket and calls receive once per message.
 // This deliberately never assembles a TCP stream or accepts public connections.
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import { fixtureChunk, fixtureRegistries, terrainSpawn, terrainYaw } from './network-terrain-peer.mjs';
 
 const hex = value => Buffer.from(value.replaceAll(' ', ''), 'hex');
@@ -113,4 +114,60 @@ export function createDirectPlayPeer({ send, mode = '/terrain' }) {
       }
     },
   };
+}
+
+// `node --test tests/direct-play-peer.mjs` exercises the peer in isolation,
+// without registering tests when imported by a Chromium fixture runner.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { test } = await import('node:test');
+  const clientPackets = [
+    '0102000100050001030805526164696f04746573740000',
+    '0405526164696f000000000000',
+    '08',
+    '0005656e5f75730800017f01000000',
+    '0700',
+    '0580000025',
+    '03',
+    '00ac02',
+    '1f40200000000000003ff00000000000004028000000000000433400000000000000',
+  ].map(hex);
+
+  for (const mode of directPlayModes) {
+    test(`synthetic direct Play peer: ${mode}`, () => {
+      const sent = [];
+      const peer = createDirectPlayPeer({ send: packet => sent.push(packet), mode });
+      const length = mode === '/terrain-coalesced' ? 7 : 9;
+      for (const bytes of clientPackets.slice(0, length)) peer.receive(bytes, true);
+      assert.ok(peer.complete);
+      assert.deepEqual(peer.trace, expectedDirectPlayTrace(mode));
+      assert.deepEqual(sent.slice(0, 9).map(reply => reply[0]), [2, 5, 9, 14, 5, 7, 7, 12, 3]);
+      if (mode === '/terrain-coalesced') {
+        assert.equal(sent.length, 10);
+        assert.equal(sent[9][0], 0x31);
+        assert.deepEqual(sent[9].subarray(-63, -60), hex('48 ac 02'));
+      } else {
+        assert.equal(sent.length, 12);
+        assert.equal(sent[9][0], 0x31);
+        assert.deepEqual(sent[10].subarray(0, 3), hex('48 ac 02'));
+        const chunk = fixtureChunk();
+        if (mode === '/terrain') assert.deepEqual(sent[11], chunk);
+        else {
+          assert.notEqual(sent[11][0], 0x2d);
+          assert.deepEqual(sent[11].subarray(2), chunk);
+        }
+      }
+      assert.throws(() => peer.receive(clientPackets[0], true), /unexpected extra/);
+    });
+  }
+
+  test('synthetic direct Play peer rejects text, split, empty, oversize and coalesced client messages', () => {
+    const expected = clientPackets[0];
+    const peer = createDirectPlayPeer({ send: () => {} });
+    assert.throws(() => peer.receive(expected, false), /one binary/);
+    assert.throws(() => peer.receive(expected.subarray(0, 5), true), /one unframed/);
+    assert.throws(() => peer.receive(Buffer.alloc(0), true), /message size/);
+    assert.throws(() => peer.receive(Buffer.alloc(4097), true), /message size/);
+    assert.throws(() => peer.receive(Buffer.concat([expected, clientPackets[1]]), true), /one unframed/);
+    assert.deepEqual(peer.trace, []);
+  });
 }
