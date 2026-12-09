@@ -88,9 +88,17 @@ fixed same-origin WebSocket path. The page never accepts an alternative
 server or authenticates an account. The test demands actual browser
 terrain pixels and movement, literal server text, and a verified read-only
 hotbar before a clean close counts as completed. It tests omission of each
-piece separately and confirms the same canvas can join again without stale
-panels or controls. This remains an independently authored synthetic peer,
-not the actual-server and gameplay check below.
+piece separately and confirms compatible canvas reuse on rejoin without
+stale panels or controls.
+
+Local Play checks WebGPU setup before dialing. Unavailable or failed setup
+can fall back to WebGL2 without a second connection. If an active WebGPU
+renderer stops, the associated session ends; only a new trusted Join can
+start the WebGL2 retry. A successful handshake or mocked WebGPU callback
+does not demonstrate real GPU pixels. Keep results for actual WebGL2, mocked
+WebGPU lifecycle, and actual WebGPU pixels separate. This remains an
+independently authored synthetic peer, not the actual-server and gameplay
+check below.
 
 ## Separate transport smoke from playability
 
