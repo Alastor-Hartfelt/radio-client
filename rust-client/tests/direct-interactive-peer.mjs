@@ -210,9 +210,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const reply = packet => Buffer.concat([Buffer.from([0x1c]), packet.subarray(1)]);
   const move = Buffer.from('1f40200000000000003ff00000000000004021000000000000433400000000000003', 'hex');
 
-  function start() {
+  function start(options = {}) {
     const sent = [];
-    const peer = createDirectInteractivePeer({ send: message => sent.push(message) });
+    const peer = createDirectInteractivePeer({ ...options, send: message => sent.push(message) });
     for (const request of open) peer.receive(request, true);
     assert.deepEqual(peer.trace, expectedDirectInteractiveTrace());
     return { peer, sent };
@@ -241,6 +241,57 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     peer.observeClose(1000, Buffer.from('fixture complete'));
     assert.deepEqual(peer.closed, { code: 1000, reason: 'fixture complete' });
     assert.throws(() => peer.receive(move, true), /after clean close/);
+  });
+
+  test('custom slab column, teleport, and explicitly allowed raw Play packet remain bounded', async () => {
+    const { fixtureSlabChunk, slabFixture } = await import('./slab-terrain-peer.mjs');
+    const customIds = [];
+    const swap = Buffer.from([0x10, 0, 0, 36, 0, 0, 0]);
+    const { peer, sent } = start({
+      column: fixtureSlabChunk,
+      validateMovement: sample => sample.x === 4.5 && sample.y === 1 && sample.z >= 8.29,
+      onPlayMessage: message => {
+        if (!message.equals(swap)) return false;
+        customIds.push(message[0]);
+        return true;
+      },
+    });
+    assert.deepEqual(sent.at(-3), fixtureSlabChunk());
+    peer.receive(ack, true);
+    peer.receive(reply(sent.at(-1)), true);
+    assert.throws(() => peer.sendTeleport({ position: [16, 1, 12] }), /inside the loaded/);
+    const id = peer.sendTeleport(slabFixture.lanes[0].approach);
+    assert.equal(id, 301);
+    const teleport = sent.at(-1);
+    assert.equal(teleport.length, 63);
+    assert.deepEqual(teleport.subarray(0, 3), Buffer.from([0x48, 0xad, 2]));
+    assert.deepEqual([3, 11, 19].map(offset => teleport.readDoubleBE(offset)), [4.5, 1, 12]);
+    assert.deepEqual([51, 55].map(offset => teleport.readFloatBE(offset)), [180, 15]);
+    assert.equal(teleport.readUInt32BE(59), 0);
+    assert.throws(() => peer.observeClose(1000), /before the expected exchange finished/);
+    assert.throws(() => peer.receive(Buffer.from([0, 0xac, 2]), true), /matching fixture teleport ACK/);
+    peer.receive(Buffer.from([0, 0xad, 2]), true);
+    assert.equal(peer.teleportAcks, 0);
+    assert.throws(() => peer.receive(move, true), /position\/rotation echo/);
+    const echo = Buffer.from('1f40120000000000003ff00000000000004028000000000000433400004170000000', 'hex');
+    peer.receive(echo, true);
+    assert.equal(peer.teleportAcks, 1);
+    const walk = Buffer.from(echo);
+    walk.writeDoubleBE(8.5, 17);
+    walk[33] = 3;
+    peer.receive(walk, true);
+    assert.deepEqual(peer.movement, [{ x: 4.5, y: 1, z: 8.5, yaw: 180, pitch: 15, onGround: true, collided: true }]);
+    assert.throws(() => peer.receive(Buffer.from([0x10]), true), /unexpected direct Play message/);
+    peer.receive(swap, true);
+    assert.deepEqual(customIds, [0x10]);
+    peer.sendPlay(Buffer.from([0x0a, 2, 0]));
+    assert.deepEqual(sent.at(-1), Buffer.from([0x0a, 2, 0]));
+    assert.throws(() => peer.sendPlay(Buffer.alloc(4097)), /outbound message/);
+    peer.forget();
+    peer.resend();
+    assert.deepEqual(sent.at(-2), fixtureSlabChunk());
+    peer.receive(ack, true);
+    peer.observeClose(1000);
   });
 
   test('direct Play rejects coalescing, lost heartbeat, wall crossing and premature close', () => {
