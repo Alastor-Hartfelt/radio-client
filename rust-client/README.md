@@ -135,6 +135,20 @@ Run `node tests/local-craft-table-fixture.mjs --menu-id=1` or
 exercise separate stock menu-ID endpoints. Omitting the argument runs the
 fixture with ID 2.
 
+### Optional local door test
+
+`local-door.html` uses one fixed numeric loopback address and the local
+Direct 26.2 test peer. It never takes a server address or account. An empty
+server-confirmed selected slot and one deliberate aim-and-use action let
+you try the test oak door. After the peer opens both halves, move forward
+again. The chat and hotbar in this test are read-only.
+
+Use a mouse drag and right-click on desktop. If the browser reports both
+touch input and a coarse pointer, drag the canvas with a finger to aim and
+tap **Use door**. After the pair opens, make a fresh press on the up arrow.
+The touch controls sit below the canvas without covering chat or inventory.
+Chromium's emulated touchscreen is not proof of physical-device compatibility.
+
 ### Reading build-size and startup measurements
 
 Run `node scripts/report-preview-size.mjs` after packaging, or open the Rust CI job summary. The report counts startup files the browser actually needs, not TypeScript declarations or the artifact ZIP. It lists forced WebGL2 and the additional WebGPU-attempt cost separately. Gzip sizes are estimates, not measured network transfer.
