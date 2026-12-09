@@ -301,3 +301,7 @@ removal without moving the camera or altering authoritative targeting.
 The read-only local preview shows [literal server notices](docs/real-server-validation.md#literal-native-server-notices-in-local-preview)
 below the game and clears them on Leave. It does not send chat, run
 commands, or display clickable links.
+
+On a supported touchscreen, drag on the game to look and hold the
+D-pad to move. Looking alone does not send movement to the server.
+See the [touch camera witness](docs/real-server-validation.md#read-only-touch-camera-look).
