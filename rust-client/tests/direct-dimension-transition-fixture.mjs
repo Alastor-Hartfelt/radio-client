@@ -12,6 +12,8 @@ import {
 import { fixtureRegistries } from './network-terrain-peer.mjs';
 
 const touch = process.argv.includes('--touch');
+const readiness = process.argv.includes('--readiness');
+assert.ok(!touch || !readiness, 'choose at most one alternate fixture mode');
 const touchModule = touch ? await import('./touch-dimension-transition-input.mjs') : null;
 const host = '127.0.0.1';
 const path = '/fixture-dimension-transition';
@@ -36,7 +38,11 @@ const respawn = Buffer.concat([
   Buffer.from([1, 0xff, 0, 1, 0, 0, 0, 0]),
 ]);
 
-function replacementColumn() {
+// Protocol 776 Game Event, LEVEL_CHUNKS_LOAD_START (13), float data zero.
+const loadStartPacket = Buffer.from([0x26, 13, 0, 0, 0, 0]);
+const playerLoadedPacket = Buffer.from([0x2c]);
+
+function replacementColumn(x = 0) {
   // Stone floor at Y=3 in a differently sized, exactly two-section column.
   // Y index is the high nibble of all 4096 X-fastest block positions.
   const counts = Buffer.alloc(4);
@@ -46,8 +52,10 @@ function replacementColumn() {
   const lower = Buffer.concat([counts, Buffer.from([4, 2, 0, 1]), packed, Buffer.alloc(2)]);
   const upper = Buffer.alloc(8); // zero counters; air and biome 0 singletons
   const size = lower.length + upper.length;
+  const coordinatesAndHeightmapCount = Buffer.alloc(9);
+  coordinatesAndHeightmapCount.writeInt32BE(x);
   return Buffer.concat([
-    Buffer.from([0x2d]), Buffer.alloc(9), Buffer.from([(size & 127) | 128, size >> 7]),
+    Buffer.from([0x2d]), coordinatesAndHeightmapCount, Buffer.from([(size & 127) | 128, size >> 7]),
     lower, upper, Buffer.alloc(7),
   ]);
 }
@@ -77,6 +85,9 @@ relay.on('connection', socket => {
   let nextBatch = false;
   let previousWorldFenced = false;
   let nextAck = 0;
+  let expectedAcks = 0;
+  let readyCount = 0;
+  let allowedReadies = 0;
   let sentRegistry = false;
   let sentLogin = false;
   const peer = createDirectInteractivePeer({
@@ -110,18 +121,30 @@ relay.on('connection', socket => {
   session = {
     peer, socket,
     get nextAck() { return nextAck; },
+    get readyCount() { return readyCount; },
+    loadStart() {
+      assert.ok(readiness);
+      peer.sendPlay(loadStartPacket);
+    },
+    allowReady() {
+      assert.ok(readiness && allowedReadies < 2);
+      ++allowedReadies;
+    },
     transition() {
       assert.equal(phase, 'first');
       assert.ok(sentRegistry && sentLogin);
       phase = 'between';
       peer.sendPlay(respawn);
     },
-    column() {
+    column(x = 0) {
       assert.equal(phase, 'between');
-      assert.equal(nextBatch, false);
+      assert.equal(nextAck, expectedAcks, 'previous batch must be acknowledged');
+      assert.ok(x === 0 || (readiness && x === 1 && expectedAcks === 0));
+      assert.equal(expectedAcks, readiness && x === 0 ? 1 : 0, 'only expected columns may be delivered');
       nextBatch = true;
+      ++expectedAcks;
       peer.sendPlay(Buffer.from([0x0c]));
-      peer.sendPlay(replacementColumn());
+      peer.sendPlay(replacementColumn(x));
       peer.sendPlay(Buffer.from([0x0b, 1]));
     },
     fencePreviousWorld() { previousWorldFenced = true; },
@@ -130,10 +153,15 @@ relay.on('connection', socket => {
   socket.on('error', error => errors.push(error.message));
   socket.on('message', (data, binary) => {
     try {
-      if (nextBatch && data[0] === 0x0b) {
+      if (readiness && peer.complete && data[0] === playerLoadedPacket[0]) {
         assert.equal(binary, true);
-        assert.equal(nextAck, 0);
-        assert.deepEqual(data, Buffer.from([0x0b, 0x40, 0x80, 0, 0]), 'exact second batch receipt');
+        assert.deepEqual(data, playerLoadedPacket, 'Player Loaded must be exactly one raw byte, no payload');
+        assert.ok(readyCount < allowedReadies, 'premature or duplicate Player Loaded');
+        ++readyCount;
+      } else if (nextBatch && data[0] === 0x0b) {
+        assert.equal(binary, true);
+        assert.ok(nextAck < expectedAcks, 'duplicate replacement batch receipt');
+        assert.deepEqual(data, Buffer.from([0x0b, 0x40, 0x80, 0, 0]), 'exact replacement batch receipt');
         ++nextAck;
       } else peer.receive(data, binary);
     } catch (error) { errors.push(error.message); socket.close(1002, 'unexpected transition traffic'); }
@@ -209,16 +237,45 @@ try {
     (await pixels(canvas, touchInput)).grass > 1000, 'original grass column not rendered');
   assert.deepEqual(session.peer.trace, expectedDirectInteractiveTrace());
 
+  const heartbeat = async () => {
+    const count = session.peer.keepAliveReplies + 1;
+    session.peer.keepAlive();
+    await until(() => session.peer.keepAliveReplies === count, 'missing exact heartbeat response');
+  };
+  const inputTicks = () => page.evaluate(() => new Promise(resolve => {
+    let remaining = 4;
+    let frame;
+    const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 2500);
+    const tick = () => {
+      if (--remaining === 0) { clearTimeout(timeout); resolve(true); }
+      else frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+  }));
+  const fenceReadiness = async expected => {
+    // Allow the browser to compile retained sections and then fence all
+    // outbound WebSocket traffic with a matching heartbeat (not a sleep).
+    assert.equal(await inputTicks(), true, 'browser animation/input ticks did not run');
+    await heartbeat();
+    assert.deepEqual(errors, []);
+    assert.equal(session.readyCount, expected);
+  };
+  if (readiness) {
+    await fenceReadiness(0); // Loaded pixels and first batch ACK alone are not a request.
+    session.allowReady();
+    session.loadStart();
+    await until(() => session.readyCount === 1, 'first dimension did not report Player Loaded');
+    session.loadStart();
+    await fenceReadiness(1); // Repeated status is not a second ready.
+  }
+
   if (!touch) await canvas.focus();
   await controls.hold();
   await until(() => session.peer.movement.some(sample => sample.z < 11.98), 'trusted W never reached original world');
   const firstRemesh = await number('terrain-remesh-serial');
   session.transition(); // Deliberately leave the physical W down across reset.
-  const heartbeat = async count => {
-    session.peer.keepAlive();
-    await until(() => session.peer.keepAliveReplies === count, 'missing exact heartbeat response');
-  };
-  await heartbeat(2);
+  if (readiness) session.loadStart(); // Arm the new dimension before its absolute anchor.
+  await heartbeat();
   session.fencePreviousWorld();
   const oldPoseCount = session.peer.movement.length;
   await until(async () => {
@@ -230,26 +287,30 @@ try {
 
   session.peer.sendTeleport({ position: [8, 4, 12] });
   await until(() => session.peer.teleportAcks === 1, 'exact fresh teleport ACK and pose echo missing');
-  await heartbeat(3);
+  await heartbeat();
+  if (readiness) {
+    await fenceReadiness(1);
+    session.column(1); // Fully receive and actually compile a different column.
+    await until(async () => session.nextAck === 1 &&
+      await canvas.getAttribute('data-terrain-remeshed-columns') === '1,0',
+    'unrelated column did not compile and acknowledge its batch');
+    await fenceReadiness(1); // A batch ACK and an unrelated mesh are not spawn readiness.
+    session.loadStart(); // Repeating while armed must not reset progress or emit early.
+    await fenceReadiness(1);
+    session.allowReady();
+  }
   session.column();
-  await until(async () => session.nextAck === 1 &&
-    await canvas.getAttribute('data-terrain-remeshed-columns') === '0,0' &&
+  await until(async () => session.nextAck === (readiness ? 2 : 1) &&
+    (await canvas.getAttribute('data-terrain-remeshed-columns'))?.split(';').includes('0,0') &&
     (await pose())[1] === 5.62 && (await pixels(canvas, touchInput)).stone > 1000,
   'replacement stone column did not render at new feet anchor');
   assert.equal((await pixels(canvas, touchInput)).grass, 0, 'old grass must not reappear over replacement stone');
-  // A correct idle world intentionally skips new draws. Wait for actual
-  // animation callbacks (not draw counters or sleeps) to exercise input ticks.
-  const inputTicks = () => page.evaluate(() => new Promise(resolve => {
-    let remaining = 4;
-    let frame;
-    const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 2500);
-    const tick = () => {
-      if (--remaining === 0) { clearTimeout(timeout); resolve(true); }
-      else frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-  }));
-  await heartbeat(4);
+  if (readiness) {
+    await until(() => session.readyCount === 2, 'compiled feet section of the new dimension did not report Player Loaded');
+    session.loadStart();
+    await fenceReadiness(2);
+  }
+  await heartbeat();
   assert.equal(await inputTicks(), true, 'browser animation/input ticks did not run');
   const assertNoReplay = () => {
     const newPoses = session.peer.movement.slice(oldPoseCount);
@@ -273,7 +334,7 @@ try {
     await page.keyboard.down('w'); // CDP emits a trusted repeat for an already-down key.
     assert.deepEqual(await page.evaluate(() => globalThis.transitionRepeat), ['KeyW', true, true]);
   }
-  await heartbeat(5);
+  await heartbeat();
   assert.equal(await inputTicks(), true, 'browser animation/input ticks did not run');
   assert.deepEqual(errors, []);
   assertNoReplay();
@@ -285,7 +346,7 @@ try {
     await until(() => session.peer.movement.slice(oldPoseCount).some(sample =>
       sample.z < 11.98 && sample.onGround && !sample.collided), 'fresh trusted W did not move in replacement world');
   } finally { await controls.release(); }
-  await heartbeat(6);
+  await heartbeat();
   session.socket.close(1000, 'dimension transition complete');
   const abort = new AbortController();
   try {
@@ -298,6 +359,10 @@ try {
   assert.deepEqual(errors, []);
   assert.equal(await canvas.getAttribute('data-fixture-render-active'), 'false');
   await touchInput?.assertEnded();
+  if (readiness) {
+    assert.equal(session.readyCount, 2);
+    console.log('Player Loaded was exactly one empty packet per dimension, after reason 13 and only matching feet terrain.');
+  }
   console.log(`Chromium Direct respawn clears old pixels, accepts new layout/pose, then resumes only fresh trusted ${touch ? 'touch' : 'W'} on the same socket.`);
 } finally {
   await browser?.close();
