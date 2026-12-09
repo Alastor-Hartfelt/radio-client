@@ -215,6 +215,10 @@ const RECEIPT_ITEM_COUNT: i32 = 1537;
 const COMPONENT_COUNT: i32 = 111;
 const MAX_RECEIPT_STACK_BYTES: usize = 64 * 1024;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
+const ENCHANTMENTS_COMPONENT: i32 = 13;
+const STORED_ENCHANTMENTS_COMPONENT: i32 = 42;
+const MAX_ENCHANTMENTS: usize = 64;
+const ENCHANTMENT_REFERENCE_LIMIT: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StackReceiptError {
@@ -229,6 +233,10 @@ pub enum StackReceiptError {
     InvalidDamage,
     InvalidText,
     InvalidLoreCount,
+    InvalidEnchantmentCount,
+    InvalidEnchantmentReference,
+    DuplicateEnchantment,
+    InvalidEnchantmentLevel,
 }
 
 /// Validate a trusted vanilla OPTIONAL_ITEM_STACK prefix exactly as transmitted.
@@ -276,6 +284,7 @@ pub(crate) fn validate_received_stack_prefix(bytes: &[u8]) -> Result<&[u8], Stac
                     input.text()?;
                 }
             }
+            ENCHANTMENTS_COMPONENT | STORED_ENCHANTMENTS_COMPONENT => input.enchantments()?,
             _ => return Err(UnsupportedComponents),
         }
     }
@@ -309,6 +318,38 @@ impl ReceiptInput<'_> {
         }
         *seen |= mask;
         Ok(id)
+    }
+
+    fn enchantments(&mut self) -> Result<(), StackReceiptError> {
+        use StackReceiptError::*;
+        // Mojang 26.2 client SHA-1 2dc72797acbc1b63fc16a11c4ac393605f453754:
+        // ItemEnchantments.STREAM_CODEC composes a VarInt-counted map of
+        // Enchantment.STREAM_CODEC (holderRegistry, raw reference ID) and a
+        // VarInt level. LEVEL_CODEC bounds vanilla data to 1..=255.
+        // The synced enchantment registry is dynamic; this is structural
+        // receipt only, not a registry lookup or an enchantment effect.
+        let count = usize::try_from(self.varint()?).map_err(|_| InvalidEnchantmentCount)?;
+        if count > MAX_ENCHANTMENTS {
+            return Err(InvalidEnchantmentCount);
+        }
+        let mut references = [0u64; ENCHANTMENT_REFERENCE_LIMIT / 64];
+        for _ in 0..count {
+            let reference =
+                usize::try_from(self.varint()?).map_err(|_| InvalidEnchantmentReference)?;
+            if reference >= ENCHANTMENT_REFERENCE_LIMIT {
+                return Err(InvalidEnchantmentReference);
+            }
+            let bit = 1 << (reference % 64);
+            let bits = &mut references[reference / 64];
+            if *bits & bit != 0 {
+                return Err(DuplicateEnchantment);
+            }
+            *bits |= bit;
+            if !(1..=255).contains(&self.varint()?) {
+                return Err(InvalidEnchantmentLevel);
+            }
+        }
+        Ok(())
     }
 
     fn text(&mut self) -> Result<(), StackReceiptError> {
@@ -961,6 +1002,90 @@ mod tests {
         assert_eq!(
             decode_clientbound(CLIENTBOUND_CONTAINER_CONTENT, &content),
             Err(InventoryError::UnsupportedComponents)
+        );
+    }
+
+    #[test]
+    fn enchantment_receipts_keep_exact_weapon_and_book_bytes_without_authorizing_editable_stacks() {
+        // Synthetic dynamic registry refs; these are not universal raw IDs
+        // for named enchantments. Item IDs: iron_sword 959, enchanted_book 1274.
+        const SWORD: &[u8] = &[1, 0xbf, 7, 2, 1, 3, 7, 13, 2, 0, 3, 0x80, 1, 2, 0];
+        const BOOK: &[u8] = &[1, 0xfa, 9, 1, 0, 42, 2, 0, 1, 0xff, 0x1f, 0xff, 1];
+        for stack in [SWORD, BOOK] {
+            let mut fields = stack.to_vec();
+            fields.extend([0xff, 0x7b]);
+            assert_eq!(validate_received_stack_prefix(&fields), Ok(stack));
+            for end in 0..stack.len() {
+                assert_eq!(
+                    validate_received_stack_prefix(&stack[..end]),
+                    Err(StackReceiptError::Incomplete),
+                    "prefix {end}"
+                );
+            }
+            assert_eq!(
+                decode_clientbound(CLIENTBOUND_CURSOR_ITEM, stack),
+                Err(InventoryError::UnsupportedComponents)
+            );
+        }
+        let mut inv = ReadonlyInventory::default();
+        let mut fields = vec![0, 2, 46];
+        fields.extend([0; 36]);
+        fields.extend(SWORD);
+        fields.extend([0; 9]);
+        fields.extend(BOOK);
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &fields).unwrap();
+        let view = inv.view().unwrap();
+        assert_eq!(
+            view.hotbar[0],
+            ReadonlySlot {
+                count: 1,
+                has_components: true
+            }
+        );
+        assert_eq!(view.cursor_count, 1);
+        assert!(view.cursor_has_components);
+        let snapshot = inv.snapshot.as_ref().unwrap();
+        assert_eq!(&*snapshot.slots[36].as_ref().unwrap().wire, SWORD);
+        assert_eq!(&*snapshot.cursor.as_ref().unwrap().wire, BOOK);
+    }
+
+    #[test]
+    fn malformed_or_unverified_enchantment_maps_fail_without_advancing_inventory() {
+        use StackReceiptError::*;
+        let mut inv = ReadonlyInventory::default();
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(2))
+            .unwrap();
+        let prior = inv.view();
+        for (fields, error) in [
+            (&[65][..], InvalidEnchantmentCount),
+            (&[1, 0x80, 0x20, 1], InvalidEnchantmentReference),
+            (&[1, 0, 0], InvalidEnchantmentLevel),
+            (&[1, 0, 0x80, 2], InvalidEnchantmentLevel),
+            (&[2, 1, 2, 1, 1], DuplicateEnchantment),
+            (
+                &[1, 0xff, 0xff, 0xff, 0xff, 0x0f, 1],
+                InvalidEnchantmentReference,
+            ),
+            (
+                &[1, 1, 0xff, 0xff, 0xff, 0xff, 0x0f],
+                InvalidEnchantmentLevel,
+            ),
+            (&[0xff, 0xff, 0xff, 0xff, 0x0f], InvalidEnchantmentCount),
+        ] {
+            let mut packet = vec![0, 3, 0, 36, 1, 1, 1, 0, 13];
+            packet.extend(fields);
+            assert_eq!(
+                inv.observe(CLIENTBOUND_CONTAINER_SLOT, &packet),
+                Err(ReadonlyInventoryError::Stack(error))
+            );
+            assert_eq!(inv.view(), prior);
+        }
+        assert_eq!(
+            &*inv.snapshot.as_ref().unwrap().slots[36]
+                .as_ref()
+                .unwrap()
+                .wire,
+            COMPONENT_STACK
         );
     }
 
