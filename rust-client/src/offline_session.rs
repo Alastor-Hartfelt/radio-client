@@ -3540,6 +3540,22 @@ mod tests {
     }
 
     #[test]
+    fn raw_direct_play_keeps_prepose_terrain_hidden_until_packet_position() {
+        let mut state = prepose_test_session();
+        let cold = Packet { id: 0x2d, payload: prepose_test_chunk([1, -1], 24) };
+        assert!(state.step_direct_packet(cold).unwrap().is_empty());
+        assert!(state.take_scene_updates().is_empty());
+        assert!(state.play_entry().unwrap().position.is_none());
+        assert!(state.player_load_request().is_none());
+
+        let anchor = Packet { id: 0x48, payload: respawn_test_teleport(0) };
+        assert!(!state.step_direct_packet(anchor).unwrap().is_empty());
+        assert!(matches!(&state.take_scene_updates()[..], [SceneUpdate::Column(chunk, _)]
+            if chunk.column == [1, -1]));
+        assert!(state.take_scene_updates().is_empty());
+    }
+
+    #[test]
     fn prepose_scene_fails_closed_before_login_on_malformed_chunk_and_at_caps() {
         let chunk = prepose_test_chunk([0, 0], 24);
         let mut before_login = OfflineSession { phase: Phase::AwaitingPlayLogin, ..Default::default() };
