@@ -12,7 +12,7 @@ use crate::{
     entity_cache::EntitySnapshot,
     entity_hurt_visual::{EntityHurtFlash, EntityLifetime},
     entity_mesh::{
-        entity_vertices_with_hurt, EntityProxy, ProxyKind, MAX_ENTITY_PROXIES, MAX_PROXY_COORDINATE,
+        entity_vertices_with_hurt_and_head, EntityProxy, ProxyKind, MAX_ENTITY_PROXIES, MAX_PROXY_COORDINATE,
     },
     entity_registry::{entity_type, EntityKind},
     entity_target::{self, EntityHit, TargetBounds},
@@ -565,6 +565,7 @@ fn retire_fixture(owner: &Rc<()>) {
         .canvas
         .set_attribute("data-fixture-render-active", "false");
     let _ = fixture.canvas.remove_attribute("data-entity-pickup-id");
+    let _ = fixture.canvas.remove_attribute("data-entity-head-yaw");
     if fixture.canvas.has_attribute("data-touch-active") {
         let _ = fixture.canvas.set_attribute("data-touch-active", "false");
     }
@@ -693,14 +694,21 @@ pub(crate) fn entity_proxy_is_submitted(entities: &[EntitySnapshot], id: i32) ->
 fn live_entity_vertices(
     entities: &[EntitySnapshot],
     hurt_id: Option<i32>,
-) -> Result<(Vec<f32>, Option<i32>), JsValue> {
+    visual: Option<&EntityVisual>,
+) -> Result<(Vec<f32>, Option<i32>, Option<f32>), JsValue> {
     let mut hurt_index = None;
+    let mut head_angles = [None; MAX_ENTITY_PROXIES];
+    let mut first_head = None;
     let proxies: Vec<_> = submitted_entities(entities)
         .enumerate()
         .map(|(index, entity)| {
             let kind = entity_type(entity.kind);
             if hurt_id == Some(entity.id) && kind.is_some() {
                 hurt_index = Some(index);
+            }
+            if let Some(angle) = visual.and_then(|view| view.head_yaw(entity.id)) {
+                head_angles[index] = Some(angle);
+                first_head.get_or_insert(angle);
             }
             EntityProxy {
                 kind: match kind {
@@ -715,8 +723,8 @@ fn live_entity_vertices(
             }
         })
         .collect();
-    entity_vertices_with_hurt(&proxies, hurt_index)
-        .map(|vertices| (vertices, hurt_index.and(hurt_id)))
+    entity_vertices_with_hurt_and_head(&proxies, hurt_index, |index| head_angles[index])
+        .map(|vertices| (vertices, hurt_index.and(hurt_id), first_head))
         .map_err(|e| err(&format!("invalid entity projection: {e:?}")))
 }
 
@@ -793,8 +801,8 @@ fn compose_live_mesh<'a>(
     entities: &[EntitySnapshot],
     desired_outline: Option<[i32; 3]>,
     hurt_id: Option<i32>,
-) -> Result<(&'a [f32], Option<i32>), JsValue> {
-    let (figures, tinted) = live_entity_vertices(entities, hurt_id)?;
+) -> Result<(&'a [f32], Option<i32>, Option<f32>), JsValue> {
+    let (figures, tinted, head_angle) = live_entity_vertices(entities, hurt_id, state.visual_entities.as_ref())?;
     let outline = desired_outline
         .and_then(scene::placement_outline_vertices)
         .unwrap_or_default();
@@ -828,7 +836,7 @@ fn compose_live_mesh<'a>(
             || new_terrain.ok_or_else(|| err("missing changed terrain mesh")),
             &[figures.as_slice(), outline],
         )
-        .map(|vertices| (vertices, tinted))
+        .map(|vertices| (vertices, tinted, head_angle))
         .map_err(|e| err(&format!("invalid live preview mesh: {e:?}")))
 }
 
@@ -1081,6 +1089,8 @@ fn start(
     let mut last_hurt_requested: Option<EntityLifetime> = None;
     let mut rendered_hurt_id = None;
     let mut rendered_pickup_id = None;
+    let mut rendered_head_yaw = None;
+    let mut last_head_yaw = None;
     let mut motion_was_held = false;
     let mut revision = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => state.borrow().revision,
@@ -1458,10 +1468,11 @@ fn start(
                         past_destination,
                         requested_hurt.map(|actor| actor.id),
                     )
-                    .and_then(|(vertices, tinted)| {
+                    .and_then(|(vertices, tinted, head_angle)| {
                         renderer.replace_mesh(vertices)?;
                         rendered_hurt_id = tinted;
                         rendered_pickup_id = pickup_id;
+                        rendered_head_yaw = head_angle;
                         Ok(())
                     })
                 });
@@ -1569,6 +1580,10 @@ fn start(
                         let _ = canvas.set_attribute("data-entity-hurt-id", &value);
                     }
                 }
+                if rendered_head_yaw.is_some() || last_head_yaw.is_some() {
+                    publish_changed(&canvas, "data-entity-head-yaw", &mut last_head_yaw,
+                        rendered_head_yaw, |angle| angle.map_or_else(String::new, |value| format!("{value:.3}")));
+                }
                 if scene.pickup_probe {
                     scene.pickup_rendered |= rendered_pickup_id.is_some();
                     let value = rendered_pickup_id.map_or_else(String::new, |id| id.to_string());
@@ -1647,6 +1662,7 @@ fn start(
             "data-entity-render-x",
             "data-entity-hurt-id",
             "data-entity-pickup-id",
+            "data-entity-head-yaw",
             "data-touch-active",
             "data-selected",
             "data-residency-blocked",
