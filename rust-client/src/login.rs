@@ -84,7 +84,17 @@ pub fn decode_clientbound_login(input: &[u8]) -> Result<(ClientboundLogin<'_>, u
         _ => LoginError::Frame(err),
     })?;
     let mut reader = Reader(body);
-    let packet = match reader.varint()? {
+    let id = reader.varint()?;
+    Ok((decode_clientbound_packet(id, reader.0)?, consumed))
+}
+
+/// Parse one decoded packet independently of its framing or compression mode.
+pub(crate) fn decode_clientbound_packet(
+    id: i32,
+    payload: &[u8],
+) -> Result<ClientboundLogin<'_>, LoginError> {
+    let mut reader = Reader(payload);
+    let packet = match id {
         0x00 => ClientboundLogin::Disconnect {
             reason_json: reader.string(MAX_DISCONNECT_UNITS)?,
         },
@@ -126,7 +136,7 @@ pub fn decode_clientbound_login(input: &[u8]) -> Result<(ClientboundLogin<'_>, u
     if !reader.0.is_empty() {
         return Err(LoginError::TrailingBytes);
     }
-    Ok((packet, consumed))
+    Ok(packet)
 }
 
 struct Reader<'a>(&'a [u8]);

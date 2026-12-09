@@ -1,9 +1,14 @@
-//! A synthetic uncompressed 26.2 Login → Configuration exchange.
-//! Registry setup, authentication, Eagler transport and actual Play are not implemented here.
+//! A synthetic Java 26.2 Login → Configuration exchange.
+//! Implements the compression boundary, but not encryption, authentication,
+//! Eagler transport, registry setup, or actual Play.
 use crate::{
     configuration::{self, ConfigurationError, ConfigurationPacket},
-    login::{ClientboundLogin, LoginError, OfflineLogin, WireUuid},
-    protocol::{encode_login_handshake, StatusError},
+    framing::{FrameCodec, FrameError, Packet},
+    login::{self, ClientboundLogin, LoginError, WireUuid},
+    protocol::{
+        decode_uncompressed_frame, decode_varint, encode_login_handshake, encode_varint,
+        StatusError,
+    },
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -21,21 +26,27 @@ pub enum SessionError {
     Handshake(StatusError),
     Login(LoginError),
     Configuration(ConfigurationError),
+    Framing(FrameError),
     WrongPhase,
-    CompressionRequired,
+    RepeatedCompression,
     EncryptionRequired,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Step {
+    /// Bytes consumed from this chunk, including partial data held by the session.
     pub consumed: usize,
+    /// Whether this step processed a complete packet.
+    pub packet_complete: bool,
+    /// Reply for the caller to write before continuing with another packet.
     pub send: Vec<u8>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct OfflineSession {
     pub phase: Phase,
-    login: OfflineLogin,
+    framing: FrameCodec,
+    compression_negotiated: bool,
 }
 
 impl OfflineSession {
@@ -50,64 +61,108 @@ impl OfflineSession {
             return Err(SessionError::WrongPhase);
         }
         let mut bytes = encode_login_handshake(host, port).map_err(SessionError::Handshake)?;
-        bytes.extend(self.login.start(name, uuid).map_err(SessionError::Login)?);
+        bytes.extend(login::encode_login_start(name, uuid).map_err(SessionError::Login)?);
         self.phase = Phase::Login;
         Ok(bytes)
     }
 
-    /// Handle only one frame. The caller retains any remainder; phase IDs can change
-    /// at a boundary even when a relay coalesces the bytes in a single WebSocket message.
+    /// Consume at most one new frame, retaining partial input. Feed only the
+    /// suffix after `consumed` on the next call; that next frame can use a new
+    /// compression format and/or a different protocol phase.
     pub fn step(&mut self, input: &[u8]) -> Result<Step, SessionError> {
-        match self.phase {
-            Phase::Login => {
-                let (packet, consumed) = self.login.receive(input).map_err(SessionError::Login)?;
-                let send = match packet {
-                    ClientboundLogin::Finished(_) => {
-                        let ack = self.login.acknowledge().map_err(SessionError::Login)?;
-                        self.phase = Phase::Configuration;
-                        ack.to_vec()
-                    }
-                    ClientboundLogin::Disconnect { .. } => {
-                        self.phase = Phase::Stopped;
-                        Vec::new()
-                    }
-                    ClientboundLogin::Compression { .. } => {
-                        self.phase = Phase::Stopped;
-                        return Err(SessionError::CompressionRequired);
-                    }
-                    ClientboundLogin::EncryptionRequest { .. } => {
-                        self.phase = Phase::Stopped;
-                        return Err(SessionError::EncryptionRequired);
-                    }
-                };
-                Ok(Step { consumed, send })
+        if !matches!(self.phase, Phase::Login | Phase::Configuration) {
+            return Err(SessionError::WrongPhase);
+        }
+        let result = self.step_active(input);
+        if result.is_err() {
+            self.phase = Phase::Stopped;
+        }
+        result
+    }
+
+    fn step_active(&mut self, input: &[u8]) -> Result<Step, SessionError> {
+        let (consumed, packet) = self.framing.push(input).map_err(SessionError::Framing)?;
+        let Some(packet) = packet else {
+            return Ok(Step { consumed, packet_complete: false, send: Vec::new() });
+        };
+        let send = match self.phase {
+            Phase::Login => self.step_login(&packet)?,
+            Phase::Configuration => self.step_configuration(&packet)?,
+            _ => return Err(SessionError::WrongPhase),
+        };
+        Ok(Step { consumed, packet_complete: true, send })
+    }
+
+    fn step_login(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
+        match login::decode_clientbound_packet(packet.id, &packet.payload)
+            .map_err(SessionError::Login)?
+        {
+            ClientboundLogin::Finished(_) => {
+                let send = self.encode_reply(&login::encode_login_acknowledgement())?;
+                self.phase = Phase::Configuration;
+                Ok(send)
             }
-            Phase::Configuration => {
-                let (packet, consumed) =
-                    configuration::decode_clientbound_frame(input).map_err(SessionError::Configuration)?;
-                let send = match packet {
-                    ConfigurationPacket::KeepAlive(id) => configuration::encode_keep_alive(id).to_vec(),
-                    ConfigurationPacket::Ping(id) => configuration::encode_pong(id).to_vec(),
-                    ConfigurationPacket::KnownPacks(_) => configuration::encode_empty_pack_selection().to_vec(),
-                    ConfigurationPacket::Finish => {
-                        self.phase = Phase::ConfigurationFinished;
-                        configuration::encode_finish_acknowledgment().to_vec()
-                    }
-                };
-                Ok(Step { consumed, send })
+            ClientboundLogin::Disconnect { .. } => {
+                self.phase = Phase::Stopped;
+                Ok(Vec::new())
             }
-            _ => Err(SessionError::WrongPhase),
+            ClientboundLogin::Compression { threshold } => {
+                if self.compression_negotiated {
+                    return Err(SessionError::RepeatedCompression);
+                }
+                // FrameCodec has completed this old-format frame. Only future
+                // packets (including acknowledgements) see the new threshold.
+                if !self.framing.set_compression(threshold) {
+                    return Err(SessionError::Framing(FrameError::DecoderFailed));
+                }
+                self.compression_negotiated = true;
+                Ok(Vec::new())
+            }
+            ClientboundLogin::EncryptionRequest { .. } => Err(SessionError::EncryptionRequired),
         }
     }
+
+    fn step_configuration(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
+        let mut body = Vec::with_capacity(packet.payload.len() + 5);
+        encode_varint(packet.id, &mut body);
+        body.extend_from_slice(&packet.payload);
+        let packet = configuration::decode_clientbound_body(&body)
+            .map_err(SessionError::Configuration)?;
+        match packet {
+            ConfigurationPacket::KeepAlive(id) => self.encode_reply(&configuration::encode_keep_alive(id)),
+            ConfigurationPacket::Ping(id) => self.encode_reply(&configuration::encode_pong(id)),
+            ConfigurationPacket::KnownPacks(_) => self.encode_reply(&configuration::encode_empty_pack_selection()),
+            ConfigurationPacket::Finish => {
+                let send = self.encode_reply(&configuration::encode_finish_acknowledgment())?;
+                self.phase = Phase::ConfigurationFinished;
+                Ok(send)
+            }
+        }
+    }
+
+    fn encode_reply(&self, reply: &[u8]) -> Result<Vec<u8>, SessionError> {
+        // State-specific encoders still return plain frames; reframe their
+        // packet IDs and payloads under the negotiated transport mode.
+        let (body, _) = decode_uncompressed_frame(reply).map_err(SessionError::Handshake)?;
+        let (id, offset) = decode_varint(body)
+            .map_err(|_| SessionError::Framing(FrameError::InvalidPacketId))?;
+        self.framing.encode(id, &body[offset..]).map_err(SessionError::Framing)
+    }
 }
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::decode_uncompressed_frame;
 
     const PROFILE: WireUuid = [0x11; 16];
     const SESSION: WireUuid = [0x22; 16];
+    // Precomputed independently with Python zlib.compress for the 40-byte
+    // Login Finished body: id, profile UUID, "Radio", empty properties, session UUID.
+    const COMPRESSED_LOGIN_FINISH: &[u8] = &[
+        22, 40, 0x78, 0x9c, 0x63, 0x12, 0x44, 0x03, 0xac, 0x41, 0x89, 0x29, 0x99,
+        0xf9, 0x0c, 0x4a, 0x68, 0x00, 0x00, 0x5a, 0xdd, 0x05, 0x27,
+    ];
 
     fn login_finished() -> Vec<u8> {
         let mut bytes = vec![40, 2];
@@ -132,8 +187,9 @@ mod tests {
     fn coalesced_login_and_configuration_are_processed_in_distinct_phases() {
         let mut state = begin();
         let mut bytes = login_finished();
-        bytes.extend([2, 0x0e, 0, 1, 3]); // empty known pack offer, then finish
+        bytes.extend([2, 0x0e, 0, 1, 3]);
         let ack = state.step(&bytes).unwrap();
+        assert!(ack.packet_complete);
         assert_eq!(ack.send, [1, 3]);
         assert_eq!(state.phase, Phase::Configuration);
         let packs = state.step(&bytes[ack.consumed..]).unwrap();
@@ -145,19 +201,71 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_login_does_not_advance_or_send_ack() {
+    fn buffers_partial_frames_without_requiring_resubmission() {
         let mut state = begin();
         let finished = login_finished();
-        assert!(state.step(&finished[..5]).is_err());
+        assert_eq!(
+            state.step(&finished[..5]).unwrap(),
+            Step { consumed: 5, packet_complete: false, send: Vec::new() },
+        );
         assert_eq!(state.phase, Phase::Login);
-        assert_eq!(state.step(&finished).unwrap().send, [1, 3]);
+        assert_eq!(state.step(&finished[5..]).unwrap().send, [1, 3]);
     }
 
     #[test]
-    fn negotiation_cannot_be_mistaken_for_configuration_finish() {
+    fn splits_old_and_new_framing_and_preserves_coalesced_suffixes() {
         let mut state = begin();
-        assert_eq!(state.step(&[2, 3, 0]), Err(SessionError::CompressionRequired));
+        assert!(!state.step(&[2]).unwrap().packet_complete); // split old-mode packet
+        let mut chunk = vec![3, 10]; // compression threshold 10
+        chunk.extend_from_slice(&COMPRESSED_LOGIN_FINISH[..5]);
+        let negotiation = state.step(&chunk).unwrap();
+        assert_eq!(negotiation, Step { consumed: 2, packet_complete: true, send: Vec::new() });
+        let partial = state.step(&chunk[negotiation.consumed..]).unwrap();
+        assert_eq!(partial, Step { consumed: 5, packet_complete: false, send: Vec::new() });
+        assert_eq!(state.phase, Phase::Login);
+
+        let mut chunk = COMPRESSED_LOGIN_FINISH[5..].to_vec();
+        chunk.extend([3, 0, 0x0e, 0, 2, 0, 3]); // size-zero compression headers for small packets
+        let ack = state.step(&chunk).unwrap();
+        assert_eq!(ack.consumed, COMPRESSED_LOGIN_FINISH.len() - 5);
+        assert_eq!(ack.send, [2, 0, 3]); // Login Acknowledgement with new framing
+        assert_eq!(state.phase, Phase::Configuration);
+        let packs = state.step(&chunk[ack.consumed..]).unwrap();
+        assert_eq!(packs.send, [3, 0, 7, 0]);
+        let finish = state.step(&chunk[ack.consumed + packs.consumed..]).unwrap();
+        assert_eq!(finish.send, [2, 0, 3]);
+        assert_eq!(state.phase, Phase::ConfigurationFinished);
+    }
+
+    #[test]
+    fn zero_threshold_compresses_even_the_single_byte_ack() {
+        let mut state = begin();
+        let mut chunk = vec![2, 3, 0];
+        chunk.extend(COMPRESSED_LOGIN_FINISH);
+        let negotiation = state.step(&chunk).unwrap();
+        assert_eq!(negotiation.consumed, 3);
+        let ack = state.step(&chunk[negotiation.consumed..]).unwrap();
+        assert_eq!(&ack.send[..2], [10, 1]);
+        let mut peer = FrameCodec::new();
+        assert!(peer.set_compression(0));
+        assert_eq!(peer.push(&ack.send).unwrap(), (ack.send.len(), Some(Packet { id: 3, payload: Vec::new() })));
+    }
+
+    #[test]
+    fn encryption_and_repeated_negotiation_stop_the_exchange() {
+        let mut state = begin();
+        assert_eq!(state.step(&[5, 1, 0, 0, 0, 0]), Err(SessionError::EncryptionRequired));
         assert_eq!(state.phase, Phase::Stopped);
         assert_eq!(state.step(&[1, 3]), Err(SessionError::WrongPhase));
+
+        let mut state = begin();
+        let negative_threshold = [6, 3, 0xff, 0xff, 0xff, 0xff, 0x0f];
+        assert!(state.step(&negative_threshold).unwrap().send.is_empty());
+        assert_eq!(state.step(&[2, 3, 0]), Err(SessionError::RepeatedCompression));
+        assert_eq!(state.phase, Phase::Stopped);
+
+        let mut state = begin();
+        assert!(state.step(&negative_threshold).unwrap().send.is_empty());
+        assert_eq!(state.step(&login_finished()).unwrap().send, [1, 3]);
     }
 }
