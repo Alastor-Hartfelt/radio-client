@@ -15,7 +15,7 @@ pub struct Face {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeshFace {
     pub face: Face,
-    // Local bounds in half-block units. Slab side coverage can be clipped
+    // Local bounds in sixteenths of a block. Slab side coverage can be clipped
     // independently of the height of the underlying block.
     y: [u8; 2],
 }
@@ -26,7 +26,7 @@ impl MeshFace {
     pub fn light_position(self) -> [i32; 3] {
         let direction = self.face.direction;
         let position = self.face.position;
-        if (direction == 2 && self.y[1] != 2) || (direction == 3 && self.y[0] != 0) {
+        if (direction == 2 && self.y[1] != CELL_Y) || (direction == 3 && self.y[0] != 0) {
             position
         } else {
             NORMALS
@@ -56,9 +56,11 @@ impl Quad for MeshFace {
         self.face
     }
     fn y_span(&self) -> [f32; 2] {
-        self.y.map(|half| f32::from(half) * 0.5)
+        self.y.map(|units| f32::from(units) / f32::from(CELL_Y))
     }
 }
+
+const CELL_Y: u8 = 16;
 
 const NORMALS: [[i32; 3]; 6] = [
     [1, 0, 0],
@@ -76,21 +78,22 @@ fn adjacent([x, y, z]: [i32; 3], [dx, dy, dz]: [i32; 3]) -> Option<[i32; 3]> {
 fn solid_span(state: BlockState) -> Option<[u8; 2]> {
     match state {
         // Explicit local full-block preview material IDs, not raw registry IDs.
-        1..=5 => Some([0, 2]),
-        _ if full_terrain_material(state).is_some() => Some([0, 2]),
+        1..=5 => Some([0, CELL_Y]),
+        _ if full_terrain_material(state).is_some() => Some([0, CELL_Y]),
         // Explicit fallback storage policy, not a declaration about the raw
         // Minecraft state's real collision shape, opacity, or materials.
-        _ if unverified_raw_state(state).is_some() => Some([0, 2]),
+        _ if unverified_raw_state(state).is_some() => Some([0, CELL_Y]),
         _ => {
             let ShapeLookup::Solid(shape) = lookup_block_shape(state) else {
                 return None;
             };
-            // For raw states, only slabs are stored as solids in the preview.
-            // The registry's other full cubes are projected to local IDs first.
-            shape.slab?;
+            if !shape.preserves_raw_state() {
+                return None;
+            }
+            let visual = shape.visual_bounds();
             Some([
-                (shape.bounds.min()[1] * 2.0) as u8,
-                (shape.bounds.max()[1] * 2.0) as u8,
+                (visual.min()[1] * f64::from(CELL_Y)) as u8,
+                (visual.max()[1] * f64::from(CELL_Y)) as u8,
             ])
         }
     }
@@ -102,8 +105,8 @@ fn exposed_span(own: [u8; 2], neighbor: Option<[u8; 2]>, direction: usize) -> Op
     };
     match direction {
         // Only a vertical face at the block boundary can meet a neighboring box.
-        2 => (own[1] != 2 || other[0] != 0).then_some(own),
-        3 => (own[0] != 0 || other[1] != 2).then_some(own),
+        2 => (own[1] != CELL_Y || other[0] != 0).then_some(own),
+        3 => (own[0] != 0 || other[1] != CELL_Y).then_some(own),
         _ => {
             if other[1] <= own[0] || own[1] <= other[0] {
                 Some(own)
@@ -112,8 +115,8 @@ fn exposed_span(own: [u8; 2], neighbor: Option<[u8; 2]>, direction: usize) -> Op
             } else if other[0] <= own[0] {
                 Some([other[1], own[1]])
             } else {
-                // Only full/upper/lower spans exist, so a neighbor cannot
-                // leave two disjoint strips. Revisit this for arbitrary boxes.
+                // Each supported solid meets either the lower or upper
+                // cell boundary, so subtraction cannot leave two strips.
                 Some([own[0], other[0]])
             }
         }
@@ -338,5 +341,29 @@ mod tests {
         let faces = mesh_section(&w, [0, 0, 0]);
         assert_eq!(faces.len(), 6);
         assert!(faces.iter().all(|q| q.face.state == (0x8000 | 32_365)));
+    }
+    #[test]
+    fn low_terrain_culls_equal_seams_and_clips_the_exact_top_strip() {
+        let mut world = World::default();
+        world.set_block(-1, -16, 0, 14_815);
+        world.set_block(0, -16, 0, 5_326);
+        let left = mesh_section(&world, [-1, -1, 0]);
+        let right = mesh_section(&world, [0, -1, 0]);
+        assert_eq!((left.len(), right.len()), (5, 5));
+        assert!(!left.iter().any(|face| face.face.direction == 0));
+        assert!(!right.iter().any(|face| face.face.direction == 1));
+        let top = *left.iter().find(|face| face.face.direction == 2).unwrap();
+        assert_eq!(top.light_position(), [-1, -16, 0]);
+        assert!(triangles(&[top])
+            .iter()
+            .all(|vertex| vertex.position[1] == -15.0625));
+
+        world.set_block(0, -16, 0, 5);
+        let right = mesh_section(&world, [0, -1, 0]);
+        let strip = *right.iter().find(|face| face.face.direction == 1).unwrap();
+        assert_eq!(strip.y_span(), [15.0 / 16.0, 1.0]);
+        assert!(triangles(&[strip]).iter().all(|vertex| {
+            vertex.position[0] == 0.0 && (-15.0625..=-15.0).contains(&vertex.position[1])
+        }));
     }
 }

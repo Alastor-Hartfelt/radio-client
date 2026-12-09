@@ -358,6 +358,12 @@ fn network_color(state: u32) -> [f32; 3] {
             ShapeLookup::Solid(shape) if shape.material == ShapeMaterial::StoneSlab => {
                 [0.50, 0.62, 0.72]
             }
+            ShapeLookup::Solid(shape) if shape.material == ShapeMaterial::Farmland => {
+                [0.50, 0.31, 0.19]
+            }
+            ShapeLookup::Solid(shape) if shape.material == ShapeMaterial::DirtPath => {
+                [0.64, 0.49, 0.30]
+            }
             _ => [0.75, 0.36, 0.75],
         },
     }
@@ -897,5 +903,48 @@ mod tests {
         );
         assert!(!left.chunks_exact(9).any(|v| v[3] == 1.0));
         assert!(!right.chunks_exact(9).any(|v| v[0] == 0.0 && v[3] == -1.0));
+    }
+    #[test]
+    fn low_terrain_uses_verified_height_and_own_cell_light_on_its_top() {
+        use crate::{
+            chunk_lighting::{ChunkLighting, LightSection, LIGHT_BYTES_PER_SECTION},
+            dimension::DimensionLayout,
+            light_cache::LightCache,
+            network_nbt::decode_prefix,
+            terrain_view::network_preview_voxel,
+        };
+        let raw = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(raw).unwrap().0).unwrap();
+        let mut lighting = LightCache::new(layout, 1).unwrap();
+        let bright = [0xff; LIGHT_BYTES_PER_SECTION];
+        lighting
+            .apply(
+                [0, 0],
+                &ChunkLighting {
+                    sky: vec![
+                        LightSection::Empty,
+                        LightSection::Empty,
+                        LightSection::Data(&bright),
+                    ],
+                    block: vec![LightSection::Unchanged; 3],
+                },
+            )
+            .unwrap();
+        let mut world = World::default();
+        for (x, state) in [(1, 5_319), (3, 5_326), (5, 14_815)] {
+            assert_eq!(network_preview_voxel(state).unwrap().world_state(), state);
+            world.set_block(x, 15, 2, state);
+        }
+        let got = network_vertices(&world, Some(&lighting), [0, 0], 0, 1).unwrap();
+        let tops: Vec<_> = got
+            .chunks_exact(9)
+            .filter(|vertex| vertex[4] == 1.0)
+            .collect();
+        assert_eq!(tops.len(), 18);
+        assert!(tops.iter().all(|vertex| vertex[1] == 15.9375));
+        let farmland = [0.50, 0.31, 0.19].map(|v| v * 0.32);
+        let path = [0.64, 0.49, 0.30].map(|v| v * 0.32);
+        assert_eq!(tops.iter().filter(|v| v[6..9] == farmland).count(), 12);
+        assert_eq!(tops.iter().filter(|v| v[6..9] == path).count(), 6);
     }
 }
