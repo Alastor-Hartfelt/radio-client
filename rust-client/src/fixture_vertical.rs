@@ -258,6 +258,28 @@ mod tests {
     }
 
     #[test]
+    fn deferred_jump_never_allows_automatic_step_before_launch_or_in_the_air() {
+        let mut world = World::default();
+        world.set_block(0, 0, 0, 1);
+        let anchor = [0.5, EYE_HEIGHT + 1.0, 0.5];
+        let mut physics = FixtureVertical::default();
+        assert!(!physics.ready_for_half_step());
+        let grounded = physics.advance(&world, anchor, TICK_MS, input(false), |_| true);
+        assert!(grounded.on_ground && physics.ready_for_half_step());
+        let pending = physics.advance(&world, grounded.eye, 1.0, input(true), |_| true);
+        assert!(pending.on_ground && pending.ticks == 0);
+        assert!(!physics.ready_for_half_step());
+        let released = physics.advance(&world, pending.eye, 1.0, input(false), |_| true);
+        assert!(released.on_ground && released.ticks == 0);
+        assert!(!physics.ready_for_half_step());
+        let rising = physics.advance(&world, released.eye, TICK_MS - 2.0, input(false), |_| true);
+        assert!(!rising.on_ground && rising.eye[1] > anchor[1]);
+        assert!(!physics.ready_for_half_step());
+        physics.reset();
+        assert!(!physics.ready_for_half_step());
+    }
+
+    #[test]
     fn removing_a_carpet_can_drop_to_lower_floor_without_airborne_frame() {
         let mut world = World::default();
         world.set_block(0, 0, 0, 1); // preview grass
