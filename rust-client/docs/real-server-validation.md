@@ -745,3 +745,26 @@ inventory. A fresh complete menu and selected slot are required before
 display returns. Existing strict paths remain strict. Synthetic
 browser tests confirm this reset and a waiting, collapsed fresh Join.
 The preview is not a full inventory editor or an online release.
+
+## Trusted sound control and a native pig cue
+
+Local Preview sound starts off on every Join. The accessible sound
+control accepts a trusted user activation for both Enable and Disable.
+Only a live, rendered session can enable it. Toggling discards pending
+cues; Disable and Leave stop active voices, release the context, and
+do not replay cues on a later Enable. The control retires on Leave.
+
+On the owned EaglerXServer/Velocity → Minestom stack, the server sent
+three paced stock pig-ambient sound packets in an unchanged world.
+The first and third were silent while disabled. Only the trusted
+middle opt-in started Web Audio, producing an original nonzero 4,851-
+sample mono cue at 22.05 kHz. A synthetic click could not change
+consent; a trusted mute stopped the voice and closed its context.
+The client echoed a signed heartbeat after the last muted cue and
+sent no gameplay writes. The backend independently verified its
+player, inventory and terrain baselines.
+
+The packaged synthetic browser also verifies mute, Leave, and a fresh
+Join without replay or audio asset requests. This demonstrates
+browser playback of the original cue, not physical speaker output,
+stock Minecraft audio coverage, or normal upstream close.
