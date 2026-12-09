@@ -198,11 +198,25 @@ try {
   await page.mouse.move(position.x + position.width / 2, position.y + position.height / 2);
   await canvas.focus();
 
-  // The exact same native input before a menu snapshot cannot arm mining.
+  // Hold a genuine primary press through more than one input tick before
+  // delivering inventory; a quick down/up in one animation frame proves less.
+  await canvas.evaluate(element => element.addEventListener('pointerdown', event => {
+    globalThis.firstMiningPress = [event.isTrusted, event.pointerType, event.button];
+  }, { once: true, capture: true }));
   await page.mouse.down(primary);
-  await page.mouse.up(primary);
-  await fence();
-  assert.equal(session.packets.length, 0);
+  try {
+    assert.deepEqual(await page.evaluate(() => globalThis.firstMiningPress), [true, 'mouse', 0]);
+    const ticked = await page.evaluate(() => new Promise(resolve => {
+      let frame;
+      const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 2000);
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(true); });
+      });
+    }));
+    assert.ok(ticked, 'trusted held input did not reach a browser input frame');
+    await fence();
+    assert.equal(session.packets.length, 0);
+  } finally { await page.mouse.up(primary); }
   session.offer();
   await fence();
   const baselineRevision = await revision();
