@@ -379,6 +379,12 @@ fn network_color(state: u32) -> [f32; 3] {
             CrackedStoneBricks => [0.44, 0.45, 0.40],
             ChiseledStoneBricks => [0.53, 0.55, 0.62],
             SmoothStone => [0.76, 0.78, 0.81],
+            JunglePlanks => [0.64, 0.45, 0.30],
+            AcaciaPlanks => [0.77, 0.43, 0.22],
+            CherryPlanks => [0.88, 0.64, 0.65],
+            DarkOakPlanks => [0.33, 0.25, 0.16],
+            PaleOakPlanks => [0.81, 0.79, 0.75],
+            MangrovePlanks => [0.64, 0.32, 0.29],
         };
     }
 

@@ -165,6 +165,12 @@ pub enum FullTerrainMaterial {
     CrackedStoneBricks,
     ChiseledStoneBricks,
     SmoothStone,
+    JunglePlanks,
+    AcaciaPlanks,
+    CherryPlanks,
+    DarkOakPlanks,
+    PaleOakPlanks,
+    MangrovePlanks,
 }
 
 impl FullTerrainMaterial {
@@ -173,7 +179,7 @@ impl FullTerrainMaterial {
     }
 }
 
-const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 49] = [
+const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 55] = [
     FullTerrainMaterial::Granite,
     FullTerrainMaterial::Diorite,
     FullTerrainMaterial::Andesite,
@@ -223,6 +229,12 @@ const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 49] = [
     FullTerrainMaterial::CrackedStoneBricks,
     FullTerrainMaterial::ChiseledStoneBricks,
     FullTerrainMaterial::SmoothStone,
+    FullTerrainMaterial::JunglePlanks,
+    FullTerrainMaterial::AcaciaPlanks,
+    FullTerrainMaterial::CherryPlanks,
+    FullTerrainMaterial::DarkOakPlanks,
+    FullTerrainMaterial::PaleOakPlanks,
+    FullTerrainMaterial::MangrovePlanks,
 ];
 
 const _: () = {
@@ -270,6 +282,13 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
         15 => Some(PreviewBlock::FullTerrain(OakPlanks)),
         16 => Some(PreviewBlock::FullTerrain(SprucePlanks)),
         17 => Some(PreviewBlock::FullTerrain(BirchPlanks)),
+        // Pinned standard solid, non-translucent plank states from rows 928–934.
+        18 => Some(PreviewBlock::FullTerrain(JunglePlanks)),
+        19 => Some(PreviewBlock::FullTerrain(AcaciaPlanks)),
+        20 => Some(PreviewBlock::FullTerrain(CherryPlanks)),
+        21 => Some(PreviewBlock::FullTerrain(DarkOakPlanks)),
+        25 => Some(PreviewBlock::FullTerrain(PaleOakPlanks)),
+        26 => Some(PreviewBlock::FullTerrain(MangrovePlanks)),
         85 => Some(PreviewBlock::FullTerrain(Bedrock)),
         118 => Some(PreviewBlock::FullTerrain(Sand)),
         123 => Some(PreviewBlock::FullTerrain(RedSand)),
@@ -337,6 +356,20 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn added_planks_have_distinct_exact_registry_and_projected_identities() {
+        use FullTerrainMaterial::*;
+        use crate::terrain_view::network_preview_voxel;
+        let rows = [(18, JunglePlanks), (19, AcaciaPlanks), (20, CherryPlanks),
+            (21, DarkOakPlanks), (25, PaleOakPlanks), (26, MangrovePlanks)];
+        for (raw, material) in rows {
+            assert_eq!(preview_block(raw), Some(PreviewBlock::FullTerrain(material)));
+            assert_eq!(network_preview_voxel(raw).unwrap().world_state(), material.world_state());
+            assert_eq!(full_terrain_material(material.world_state()), Some(material));
+        }
+        assert_eq!(preview_block(27), Some(PreviewBlock::Other)); // bamboo, not claimed here
+    }
 
     #[test]
     fn masonry_resolves_only_the_verified_exact_states() {
@@ -479,7 +512,7 @@ mod tests {
         assert_eq!(preview_block(7), Some(PreviewBlock::Other)); // polished andesite, not claimed
         // Other species, stripped logs, water, and leaves are not claimed.
         for raw in [
-            18, 86, 145, 192, 210, 252, 280, 308, 581, 6_927, 13_250, 13_482, 13_484,
+            86, 145, 192, 210, 252, 280, 308, 581, 6_927, 13_250, 13_482, 13_484,
         ] {
             assert_eq!(preview_block(raw), Some(PreviewBlock::Other));
         }
