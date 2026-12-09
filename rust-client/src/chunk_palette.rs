@@ -234,3 +234,171 @@ fn validate_id(id: u32, limit: u32) -> Result<(), PaletteError> {
         Err(PaletteError::InvalidRegistryId { id, limit })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REGISTRY: RegistryLimits = RegistryLimits {
+        block_states: 32_700,
+        biomes: 67,
+    };
+
+    #[test]
+    fn singleton_containers_use_two_counts_and_no_word_count() {
+        // 4096 occupied blocks; 258 fluids; one state ID (300) and one biome ID (65).
+        let mut bytes = vec![0x10, 0, 1, 2, 0, 0xac, 2, 0, 65];
+        let size = bytes.len();
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        let (section, used) = decode_chunk_section(&bytes, REGISTRY).unwrap();
+        assert_eq!(used, size);
+        assert_eq!(
+            (section.non_empty_block_count, section.fluid_count),
+            (4096, 258)
+        );
+        assert_eq!(section.block_states.len(), BLOCKS);
+        assert_eq!(section.biomes.len(), BIOMES);
+        assert_eq!(section.block_state(15, 15, 15), Some(300));
+        assert_eq!(section.biome(3, 3, 3), Some(65));
+        assert_eq!(section.block_state(16, 0, 0), None);
+        assert_eq!(section.biome(usize::MAX, 0, 0), None);
+        assert_eq!(section.block_states.get(BLOCKS), None);
+        assert_eq!(
+            decode_chunk_section(&bytes[used..], REGISTRY)
+                .unwrap()
+                .0
+                .biomes
+                .get(0),
+            Some(1)
+        );
+        for end in 0..size {
+            assert_eq!(
+                decode_chunk_section(&bytes[..end], REGISTRY),
+                Err(PaletteError::Truncated)
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_block_selectors_use_four_bits_and_x_varies_first() {
+        let mut bytes = vec![0, 0, 0, 0, 1, 3, 0, 0xac, 2, 5];
+        // First packed long: value[0]=2, value[1]=1, value[15]=1.
+        bytes.extend_from_slice(&0x1000000000000012u64.to_be_bytes());
+        // Second packed long: index 16 (z=1) gets value 2.
+        bytes.extend_from_slice(&2u64.to_be_bytes());
+        bytes.resize(10 + 256 * 8, 0);
+        bytes.extend_from_slice(&[0, 0]);
+        let (section, used) = decode_chunk_section(&bytes, REGISTRY).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(section.block_state(0, 0, 0), Some(5));
+        assert_eq!(section.block_state(1, 0, 0), Some(300));
+        assert_eq!(section.block_state(15, 0, 0), Some(300));
+        assert_eq!(section.block_state(0, 0, 1), Some(5));
+        assert_eq!(section.block_state(0, 1, 0), Some(0));
+    }
+
+    #[test]
+    fn five_bit_blocks_and_three_bit_biomes_do_not_cross_longs() {
+        let mut bytes = vec![0, 0, 0, 0, 5, 3, 0, 1, 2];
+        let block_start = bytes.len();
+        bytes.extend_from_slice(&(2u64 << 55).to_be_bytes()); // index 11
+        bytes.extend_from_slice(&1u64.to_be_bytes()); // index 12
+        bytes.resize(block_start + 342 * 8, 0);
+        bytes.extend_from_slice(&[3, 3, 0, 1, 2]);
+        bytes.extend_from_slice(&(2u64 << 60).to_be_bytes()); // index 20
+        bytes.extend_from_slice(&1u64.to_be_bytes()); // index 21
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(&2u64.to_be_bytes()); // index 63
+        let (section, used) = decode_chunk_section(&bytes, REGISTRY).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(section.block_states.get(11), Some(2));
+        assert_eq!(section.block_states.get(12), Some(1));
+        assert_eq!(section.biomes.get(20), Some(2));
+        assert_eq!(section.biomes.get(21), Some(1));
+        assert_eq!(section.biome(3, 3, 3), Some(2));
+        assert_eq!(
+            decode_chunk_section(&bytes[..bytes.len() - 1], REGISTRY),
+            Err(PaletteError::Truncated)
+        );
+    }
+
+    #[test]
+    fn direct_values_take_width_from_registry_not_selector() {
+        let mut bytes = vec![0, 0, 0, 0, 9];
+        bytes.extend_from_slice(&(1 | (300 << 15) | (253 << 30) | (32600u64 << 45)).to_be_bytes());
+        bytes.resize(5 + 1024 * 8, 0);
+        let biome_start = bytes.len();
+        bytes.push(4);
+        bytes.extend_from_slice(&(66 | (65u64 << 7)).to_be_bytes());
+        bytes.resize(biome_start + 1 + 8 * 8, 0);
+        let (section, used) = decode_chunk_section(&bytes, REGISTRY).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(
+            (section.block_states.get(0), section.block_states.get(3)),
+            (Some(1), Some(32600))
+        );
+        assert_eq!(
+            (section.biomes.get(0), section.biomes.get(1)),
+            (Some(66), Some(65))
+        );
+        bytes[biome_start + 8] = 67 | 128;
+        assert_eq!(
+            decode_chunk_section(&bytes, REGISTRY),
+            Err(PaletteError::InvalidRegistryId { id: 67, limit: 67 })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_counts_varints_selectors_and_palette_sizes() {
+        for (data, error) in [
+            (&[0xff, 0xff][..], PaletteError::InvalidSectionCount(-1)),
+            (&[0, 0, 0x10, 1], PaletteError::InvalidSectionCount(4097)),
+            (&[0, 0, 0, 0, 0xff], PaletteError::InvalidSelector(255)),
+            (
+                &[0, 0, 0, 0, 0, 255, 255, 255, 255, 15],
+                PaletteError::NegativeId(-1),
+            ),
+            (
+                &[0, 0, 0, 0, 0, 128, 128, 128, 128, 128],
+                PaletteError::InvalidVarInt,
+            ),
+            (&[0, 0, 0, 0, 4, 17], PaletteError::InvalidPaletteSize(17)),
+            (&[0, 0, 0, 0, 4, 0], PaletteError::InvalidPaletteSize(0)),
+            (
+                &[0, 0, 0, 0, 0, 0, 1, 3],
+                PaletteError::InvalidPaletteSize(3),
+            ),
+            (
+                &[0, 0, 0, 0, 0, 0, 0, 67],
+                PaletteError::InvalidRegistryId { id: 67, limit: 67 },
+            ),
+        ] {
+            assert_eq!(decode_chunk_section(data, REGISTRY), Err(error));
+        }
+        assert_eq!(
+            decode_chunk_section(
+                &[0; 8],
+                RegistryLimits {
+                    block_states: 1,
+                    biomes: 0
+                }
+            ),
+            Err(PaletteError::InvalidRegistrySize)
+        );
+    }
+
+    #[test]
+    fn prevalidates_indirect_index_in_last_word() {
+        let mut bytes = vec![0, 0, 0, 0, 4, 1, 1];
+        bytes.resize(7 + 255 * 8, 0);
+        bytes.extend_from_slice(&(1u64 << 60).to_be_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            decode_chunk_section(&bytes, REGISTRY),
+            Err(PaletteError::InvalidPaletteIndex {
+                index: 1,
+                palette_len: 1
+            })
+        );
+    }
+}
