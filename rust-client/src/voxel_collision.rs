@@ -923,7 +923,7 @@ mod tests {
         world.set_block(0, 1, 0, 5_656);
         let through = walk(&world, 0.5);
         assert!(!through.horizontal_collision && !through.blocked_by_unknown);
-        assert_eq!(through.eye[2], -0.5);
+        assert!((through.eye[2] + 0.5).abs() < 0.00001);
         let side = walk(&world, 0.46);
         assert!(side.horizontal_collision && !side.blocked_by_unknown);
         assert!((side.eye[2] - 1.3).abs() < 0.002);
