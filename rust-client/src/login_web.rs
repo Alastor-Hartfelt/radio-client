@@ -6,11 +6,13 @@ use std::{
 
 use js_sys::{ArrayBuffer, Function, Promise, Uint8Array};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
-use web_sys::{BinaryType, Event, MessageEvent, WebSocket, Window};
+use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
     browser::{self, ActionTarget, FixtureAction, LiveTerrain},
     camera::Camera,
+    direct_play::DirectPlay,
+    direct_transport,
     interactions::{BlockFace, BlockHit, BlockPosition},
     light_cache::LightCache,
     loopback_fixture::{port as fixture_port, HOST},
@@ -30,6 +32,7 @@ const DEADLINE_MS: i32 = 5_000;
 const MESSAGE_LIMIT: usize = MAX_FRAME_BYTES + 3;
 const MAX_BROWSER_BUFFER: usize = 2 * 1024 * 1024;
 const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
+const DIRECT_SUSTAINED: &str = "Synthetic direct EaglerX interactive session completed";
 const SUSTAINED: &str = "Synthetic interactive session completed";
 const TERRAIN: &str = "Synthetic network terrain loaded";
 const SPAWNED: &str = "Synthetic Play spawn acknowledged";
@@ -40,6 +43,7 @@ const FIXTURE_PROFILE: [u8; 16] = [
 
 enum Transport {
     Raw,
+    Direct,
     Wisp {
         stream: WispTcpStream,
         pending: Option<Vec<u8>>,
@@ -120,12 +124,33 @@ impl LiveProbe {
     }
 }
 
+enum Engine {
+    Java(Box<OfflineSession>),
+    Direct(Box<DirectPlay>),
+}
+
+impl Engine {
+    fn session(&self) -> &OfflineSession {
+        match self {
+            Self::Java(session) => session,
+            Self::Direct(direct) => direct.session(),
+        }
+    }
+
+    fn session_mut(&mut self) -> &mut OfflineSession {
+        match self {
+            Self::Java(session) => session,
+            Self::Direct(direct) => direct.session_mut(),
+        }
+    }
+}
+
 struct Probe {
     transport: Transport,
     test_spawn: bool,
     test_terrain: bool,
     live: Option<LiveProbe>,
-    session: OfflineSession,
+    engine: Engine,
     socket: WebSocket,
     window: Window,
     timer: Option<i32>,
@@ -171,7 +196,9 @@ impl Probe {
             Ok(()) => {
                 let _ = self.resolve.call1(
                     &JsValue::UNDEFINED,
-                    &JsValue::from_str(if self.live.is_some() {
+                    &JsValue::from_str(if matches!(self.transport, Transport::Direct) {
+                        DIRECT_SUSTAINED
+                    } else if self.live.is_some() {
                         SUSTAINED
                     } else if self.test_terrain {
                         TERRAIN
@@ -188,9 +215,18 @@ impl Probe {
         }
     }
 
-    fn send_tcp(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+    fn send_session_frames(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         match &mut self.transport {
             Transport::Raw => send_bounded(&self.socket, bytes),
+            Transport::Direct => {
+                let messages = direct_transport::split_plain_replies(bytes).map_err(|e| {
+                    JsValue::from_str(&format!("invalid direct fixture control frames: {e:?}"))
+                })?;
+                for raw in messages {
+                    send_bounded(&self.socket, &raw)?;
+                }
+                Ok(())
+            }
             Transport::Wisp { stream, outbox, .. } => {
                 enqueue_wisp(outbox, bytes)?;
                 flush_wisp(&self.socket, stream, outbox)
@@ -233,10 +269,11 @@ impl Probe {
             horizontal_collision: collided,
         };
         let bytes = self
-            .session
+            .engine
+            .session_mut()
             .encode_and_record_movement(movement)
             .map_err(|e| JsValue::from_str(&format!("fixture movement error: {e:?}")))?;
-        self.send_tcp(&bytes)
+        self.send_session_frames(&bytes)
     }
 
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
@@ -258,7 +295,8 @@ impl Probe {
                 }
                 live.last_entity_action = Some(now);
                 let packet = self
-                    .session
+                    .engine
+                    .session_mut()
                     .encode_entity_action(
                         hit.id,
                         hit.relative_hit,
@@ -268,7 +306,7 @@ impl Probe {
                         JsValue::from_str(&format!("fixture entity action failed: {e:?}"))
                     })?;
                 if !packet.is_empty() {
-                    self.send_tcp(&packet)?;
+                    self.send_session_frames(&packet)?;
                 }
                 return Ok(());
             }
@@ -290,11 +328,12 @@ impl Probe {
             world_border: false,
         };
         let bytes = self
-            .session
+            .engine
+            .session_mut()
             .encode_block_action(hit, matches!(command, FixtureAction::Break))
             .map_err(|e| JsValue::from_str(&format!("fixture action failed: {e:?}")))?;
         if !bytes.is_empty() {
-            self.send_tcp(&bytes)?;
+            self.send_session_frames(&bytes)?;
         }
         Ok(())
     }
@@ -304,14 +343,15 @@ impl Probe {
             return Ok(());
         }
         let bytes = self
-            .session
+            .engine
+            .session_mut()
             .select_hotbar(slot)
             .map_err(|e| JsValue::from_str(&format!("fixture selection failed: {e:?}")))?;
         if !bytes.is_empty() {
-            self.send_tcp(&bytes)?;
+            self.send_session_frames(&bytes)?;
         }
         if let Some(live) = self.live.as_mut() {
-            live.terrain.borrow_mut().hotbar = self.session.hotbar();
+            live.terrain.borrow_mut().hotbar = self.engine.session().hotbar();
         }
         Ok(())
     }
@@ -322,20 +362,20 @@ impl Probe {
         };
         {
             let mut display = live.terrain.borrow_mut();
-            display.hotbar = self.session.hotbar();
-            display.player_status = self.session.status_snapshot();
-            display.bundle_open = self.session.bundle_open();
-            let mut sounds = self.session.take_sounds();
+            display.hotbar = self.engine.session().hotbar();
+            display.player_status = self.engine.session().status_snapshot();
+            display.bundle_open = self.engine.session().bundle_open();
+            let mut sounds = self.engine.session_mut().take_sounds();
             sounds.truncate(32usize.saturating_sub(display.sounds.len()));
             display.sounds.extend(sounds);
-            let entity_revision = self.session.entity_revision();
+            let entity_revision = self.engine.session().entity_revision();
             if live.entities_revision != entity_revision {
-                display.entities = self.session.entities().iter().copied().collect();
+                display.entities = self.engine.session().entities().iter().copied().collect();
                 display.revision = display.revision.wrapping_add(1);
                 live.entities_revision = entity_revision;
             }
         }
-        let updates = self.session.take_scene_updates();
+        let updates = self.engine.session_mut().take_scene_updates();
         if !updates.is_empty() {
             let mut state = live.terrain.borrow_mut();
             for update in updates {
@@ -395,13 +435,13 @@ impl Probe {
                 state.revision = state.revision.wrapping_add(1);
             }
         }
-        let Some(entry) = self.session.play_entry() else {
+        let Some(entry) = self.engine.session().play_entry() else {
             return Ok(());
         };
         let Some(spawn) = entry.position else {
             return Ok(());
         };
-        let revision = self.session.position_revision();
+        let revision = self.engine.session().position_revision();
         let camera =
             browser::camera_from_spawn(spawn.position, spawn.rotation.yaw, spawn.rotation.pitch)?;
         if live.started && live.correction_revision != revision {
@@ -458,7 +498,14 @@ impl Probe {
             .dyn_into::<ArrayBuffer>()
             .map_err(|_| JsValue::from_str("login fixture sent non-binary data"))?;
         let size = source.byte_length() as usize;
-        if size == 0 || size > MESSAGE_LIMIT || size > EXCHANGE_LIMIT - self.received {
+        let limit = match &self.engine {
+            Engine::Direct(direct) if direct.handshake_complete() => {
+                direct_transport::MAX_MESSAGE_BYTES
+            }
+            Engine::Direct(_) => 1 + 2 + 2 + 2 * (1 + 255) + 4,
+            Engine::Java(_) => MESSAGE_LIMIT,
+        };
+        if size == 0 || size > limit || size > EXCHANGE_LIMIT.saturating_sub(self.received) {
             return Err(JsValue::from_str(
                 "login fixture exceeded its receive limits",
             ));
@@ -467,6 +514,18 @@ impl Probe {
         let bytes = Uint8Array::new(&source).to_vec();
         let tcp_data = match &mut self.transport {
             Transport::Raw => bytes.as_slice(),
+            Transport::Direct => {
+                let Engine::Direct(direct) = &mut self.engine else {
+                    return Err(JsValue::from_str("missing direct fixture engine"));
+                };
+                for outgoing in direct.receive(&bytes).map_err(|e| {
+                    JsValue::from_str(&format!("invalid direct fixture exchange: {e:?}"))
+                })? {
+                    send_bounded(&self.socket, &outgoing)?;
+                }
+                self.update_live(probe)?;
+                return Ok(false);
+            }
             Transport::Wisp {
                 stream,
                 pending,
@@ -497,9 +556,12 @@ impl Probe {
                         .is_some_and(|live| live.started && live.last_motion.is_some())
                         && outbox.is_empty() =>
                 {
-                    self.session.finish_play_input().map_err(|error| {
-                        JsValue::from_str(&format!("incomplete play stream: {error:?}"))
-                    })?;
+                    self.engine
+                        .session_mut()
+                        .finish_play_input()
+                        .map_err(|error| {
+                            JsValue::from_str(&format!("incomplete play stream: {error:?}"))
+                        })?;
                     return Ok(true);
                 }
                 WispEvent::Closed(reason) => {
@@ -517,7 +579,7 @@ impl Probe {
         };
         let mut unread = tcp_data;
         while !unread.is_empty() {
-            let step = self.session.step(unread).map_err(|e| {
+            let step = self.engine.session_mut().step(unread).map_err(|e| {
                 JsValue::from_str(&format!("invalid login fixture exchange: {e:?}"))
             })?;
             if step.consumed == 0 || step.consumed > unread.len() {
@@ -527,22 +589,24 @@ impl Probe {
             }
             unread = &unread[step.consumed..];
             if !step.send.is_empty() {
-                self.send_tcp(&step.send)?;
+                self.send_session_frames(&step.send)?;
             }
             if self.live.is_some() {
                 self.update_live(probe)?;
             } else if self.test_terrain {
-                if let Some(chunk) =
-                    self.session
-                        .take_scene_updates()
-                        .into_iter()
-                        .find_map(|event| match event {
-                            SceneUpdate::Column(chunk, _) => Some(chunk),
-                            _ => None,
-                        })
+                if let Some(chunk) = self
+                    .engine
+                    .session_mut()
+                    .take_scene_updates()
+                    .into_iter()
+                    .find_map(|event| match event {
+                        SceneUpdate::Column(chunk, _) => Some(chunk),
+                        _ => None,
+                    })
                 {
                     let entry = self
-                        .session
+                        .engine
+                        .session()
                         .play_entry()
                         .ok_or_else(|| JsValue::from_str("fixture is missing a world entry"))?;
                     let spawn = entry
@@ -560,9 +624,9 @@ impl Probe {
                     return Ok(self.finish_when_writes_drain());
                 }
             }
-            match self.session.phase {
+            match self.engine.session().phase {
                 Phase::ConfigurationFinished if self.test_spawn => {
-                    self.session.enter_play().map_err(|error| {
+                    self.engine.session_mut().enter_play().map_err(|error| {
                         JsValue::from_str(&format!("fixture could not enter Play: {error:?}"))
                     })?;
                 }
@@ -570,7 +634,8 @@ impl Probe {
                 Phase::Play
                     if !self.test_terrain
                         && self
-                            .session
+                            .engine
+                            .session()
                             .play_entry()
                             .and_then(|entry| entry.position)
                             .is_some() =>
@@ -621,6 +686,33 @@ pub fn probe_wisp_local_interactive(url: &str, username: &str) -> Result<Promise
     local_login(url, username, true, true, true, true)
 }
 
+/// Keep a synthetic no-auth EaglerX v5 Play fixture on loopback alive.
+/// No public endpoints, account authentication, or real-world compatibility claim.
+#[wasm_bindgen]
+pub fn probe_eagler_local_interactive(url: &str, username: &str) -> Result<Promise, JsValue> {
+    fixture_port(url)
+        .ok_or_else(|| JsValue::from_str("direct fixture requires ws://127.0.0.1:<port>"))?;
+    let mut session = DirectPlay::new_live(username)
+        .map_err(|e| JsValue::from_str(&format!("invalid direct fixture request: {e:?}")))?;
+    let first = session
+        .begin()
+        .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
+    let live = LiveProbe::new()?;
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
+    let socket = WebSocket::new(url)?;
+    socket.set_binary_type(BinaryType::Arraybuffer);
+    start_probe(
+        socket,
+        window,
+        Engine::Direct(Box::new(session)),
+        Transport::Direct,
+        Some(first),
+        Some(live),
+        true,
+        true,
+    )
+}
+
 fn local_login(
     url: &str,
     username: &str,
@@ -661,7 +753,7 @@ fn local_login(
     start_probe(
         socket,
         window,
-        session,
+        Engine::Java(Box::new(session)),
         transport,
         raw_initial,
         live,
@@ -673,16 +765,16 @@ fn local_login(
 fn start_probe(
     socket: WebSocket,
     window: Window,
-    session: OfflineSession,
+    engine: Engine,
     transport: Transport,
     raw_initial: Option<Vec<u8>>,
     live: Option<LiveProbe>,
     test_spawn: bool,
     test_terrain: bool,
 ) -> Result<Promise, JsValue> {
-    let mut initialized = Some((session, transport, raw_initial, live));
+    let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
-        let (session, transport, initial, live) = initialized
+        let (engine, transport, initial, live) = initialized
             .take()
             .expect("Promise initializer executes once");
         let interactive = live.is_some();
@@ -691,7 +783,7 @@ fn start_probe(
             test_spawn,
             test_terrain,
             live,
-            session,
+            engine,
             socket: socket.clone(),
             window: window.clone(),
             timer: None,
@@ -708,7 +800,7 @@ fn start_probe(
             let mut state = state.borrow_mut();
             state.opened = true;
             if let Some(bytes) = &initial {
-                if let Err(error) = state.socket.send_with_u8_array(bytes) {
+                if let Err(error) = send_bounded(&state.socket, bytes) {
                     state.settle(Err(error));
                 }
             }
@@ -730,14 +822,42 @@ fn start_probe(
         socket.set_onmessage(Some(message.unchecked_ref()));
 
         let state = Rc::clone(&probe);
-        let closed = Closure::wrap(Box::new(move |_: Event| {
-            state.borrow_mut().settle(Err(JsValue::from_str(
-                "login fixture disconnected before configuration finished",
-            )));
-        }) as Box<dyn FnMut(Event)>)
+        let closed = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
+            let mut state = state.borrow_mut();
+            let had_controls = state
+                .live
+                .as_ref()
+                .is_some_and(|live| live.started && live.last_motion.is_some());
+            let result = if let Engine::Direct(direct) = &mut state.engine {
+                if event.was_clean() && event.code() == 1000 && had_controls {
+                    direct.finish_play_input().map_err(|error| {
+                        JsValue::from_str(&format!(
+                            "incomplete direct fixture play stream: {error:?}"
+                        ))
+                    })
+                } else {
+                    Err(JsValue::from_str(
+                        "direct fixture closed before clean interactive completion",
+                    ))
+                }
+            } else {
+                Err(JsValue::from_str(
+                    "login fixture disconnected before completion",
+                ))
+            };
+            state.settle(result);
+        })
         .into_js_value();
         socket.set_onclose(Some(closed.unchecked_ref()));
-        socket.set_onerror(Some(closed.unchecked_ref()));
+
+        let state = Rc::clone(&probe);
+        let error = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+            state
+                .borrow_mut()
+                .settle(Err(JsValue::from_str("fixture socket failed")));
+        })
+        .into_js_value();
+        socket.set_onerror(Some(error.unchecked_ref()));
 
         let state = Rc::clone(&probe);
         let timeout = Closure::wrap(Box::new(move || {
