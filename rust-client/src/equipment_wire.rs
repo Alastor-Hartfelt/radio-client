@@ -2,18 +2,16 @@
 //! Layout and IDs: mc26-data e8fe67509133c2999aaf40fa810f3b6a4a8c2a58,
 //! confirmed against Mojang client SHA-1 2dc72797acbc1b63fc16a11c4ac393605f453754
 //! (ClientboundSetEquipmentPacket, EquipmentSlot, ItemStack, DataComponentPatch).
-//! We deliberately accept only canonical empty and component-free item stacks.
+//! Equipment inherits the receipt-only component subset from inventory_wire.
 use crate::{
-    inventory_wire::MAX_STACK_COUNT,
+    inventory_wire::{validate_received_stack_prefix, StackReceiptError},
     protocol::{decode_varint, DecodeError},
 };
 
 pub const PLAY_SET_EQUIPMENT_ID: i32 = 0x66;
 
-const MAX_PAYLOAD: usize = 1024;
+const MAX_PAYLOAD: usize = 64 * 1024;
 const SLOT_COUNT: u8 = 8;
-// The stock 26.2 registry is dense 0..=1536; air (0) is not a nonempty stack.
-const ITEM_COUNT: i32 = 1537;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EquipmentError {
@@ -27,6 +25,7 @@ pub enum EquipmentError {
     InvalidStackCount,
     InvalidItemId,
     InvalidComponentCount,
+    InvalidComponentPatch(StackReceiptError),
     UnsupportedComponents,
     TrailingBytes,
 }
@@ -72,28 +71,17 @@ pub fn validate_set_equipment(payload: &[u8]) -> Result<(), EquipmentError> {
 /// This is not the length-delimited untrusted variant. Unknown component
 /// bodies cannot be skipped and must not be treated as the next field.
 pub(crate) fn validate_optional_item_stack_prefix(bytes: &[u8]) -> Result<usize, EquipmentError> {
-    let mut input = Input(bytes);
-    let count = input.varint()?;
-    if count == 0 && bytes.first() == Some(&0) {
-        return Ok(1);
-    }
-    // Mojang decodes negative counts as empty; reject these and overlong zero
-    // explicitly in this strict subset. Use the current client stack bound.
-    if count <= 0 || count as u32 > MAX_STACK_COUNT {
-        return Err(EquipmentError::InvalidStackCount);
-    }
-    if !(1..ITEM_COUNT).contains(&input.varint()?) {
-        return Err(EquipmentError::InvalidItemId);
-    }
-    let added = input.varint()?;
-    let removed = input.varint()?;
-    if added < 0 || removed < 0 {
-        return Err(EquipmentError::InvalidComponentCount);
-    }
-    if added != 0 || removed != 0 {
-        return Err(EquipmentError::UnsupportedComponents);
-    }
-    Ok(bytes.len() - input.0.len())
+    validate_received_stack_prefix(bytes)
+        .map(<[u8]>::len)
+        .map_err(|error| match error {
+            StackReceiptError::Incomplete => EquipmentError::Incomplete,
+            StackReceiptError::InvalidVarInt => EquipmentError::InvalidVarInt,
+            StackReceiptError::InvalidStackCount => EquipmentError::InvalidStackCount,
+            StackReceiptError::InvalidItemId => EquipmentError::InvalidItemId,
+            StackReceiptError::InvalidComponentCount => EquipmentError::InvalidComponentCount,
+            StackReceiptError::UnsupportedComponents => EquipmentError::UnsupportedComponents,
+            _ => EquipmentError::InvalidComponentPatch(error),
+        })
 }
 
 struct Input<'a>(&'a [u8]);
@@ -118,6 +106,24 @@ impl Input<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_components_preserve_alignment_across_equipment_slots() {
+        // Entity 42, continuing main hand with exact Iron Sword component patch,
+        // then a separate terminal HEAD whose empty item must remain aligned.
+        let packet = b"\x66\x2a\x80\x01\xbf\x07\x04\x01\x03\x07\x04\x06\x08\0\x01X\x0b\x01\x08\0\x01L\0\x05\0";
+        assert_eq!(validate_set_equipment(&packet[1..]), Ok(()));
+        for end in 1..packet.len() {
+            assert_eq!(
+                validate_set_equipment(&packet[1..end]),
+                Err(EquipmentError::Incomplete)
+            );
+        }
+        assert_eq!(
+            validate_optional_item_stack_prefix(&[1, 1, 0, 1, 7, 0xff]),
+            Ok(5)
+        );
+    }
 
     #[test]
     fn exact_mixed_26_2_slots_and_item_tokens() {
@@ -182,8 +188,11 @@ mod tests {
             (&[1, 0x81, 0x0c], InvalidItemId),
             (&[1, 1], Incomplete),
             (&[1, 1, 0], Incomplete),
-            (&[1, 1, 1, 0], UnsupportedComponents),
-            (&[1, 1, 0, 1, 7], UnsupportedComponents),
+            (&[1, 1, 1, 0, 1], UnsupportedComponents),
+            (
+                &[1, 1, 0, 1, 111],
+                InvalidComponentPatch(StackReceiptError::InvalidComponentId),
+            ),
             (
                 &[1, 1, 0, 0xff, 0xff, 0xff, 0xff, 0x0f],
                 InvalidComponentCount,
