@@ -105,6 +105,15 @@ verified simple serializers. Unsupported item components and serializers
 still fail explicitly. No incoming value changes appearance, invisibility,
 equipment, health, or entity identity in this receipt-only path.
 
+## Server presentation metadata
+
+The client validates and discards bounded objective, sidebar, score/reset,
+team and boss-bar packets for Java 26.2. Their nested text is checked for wire
+structure only. They never populate an interface, member list or scoreboard,
+execute an action, or trigger music, fog or screen darkening. The synthetic
+Chromium regression compares the resulting pixels against a baseline. An
+unknown mode, format or effect flag still causes a strict decoder error.
+
 ## Evidence to collect
 
 Record the exact Rust commit, test account type (never credentials), transport and verified protocol number. Use a disposable world. Restrict logs to packet type, size, and actionable errors, not chat, cookies or credentials.
