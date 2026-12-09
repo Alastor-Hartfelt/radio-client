@@ -15,11 +15,17 @@ const deferred = () => {
 function fixture(t, options = {}) {
   const log = {
     buffers: [], depths: [], writes: [], passes: [], configured: 0, unconfigured: 0,
-    destroyedDevice: 0, scopes: [], submitted: 0, claimed: 0,
+    destroyedDevice: 0, scopes: [], submitted: 0, claimed: 0, depthViews: [],
   };
   const lost = deferred();
   function resource(description) {
-    return { ...description, destroyed: 0, destroy() { this.destroyed++; } };
+    return {
+      ...description, destroyed: 0,
+      destroy() {
+        this.destroyed++;
+        if (options.destroyError?.(description)) throw new Error('simulated resource destroy failure');
+      },
+    };
   }
   const device = Object.assign(new EventTarget(), {
     lost: lost.promise,
@@ -32,7 +38,11 @@ function fixture(t, options = {}) {
         if (options.writeError?.(buffer)) throw new Error('simulated write failure');
         log.writes.push({ buffer, floats: array.length });
       },
-      submit(commands) { assert.equal(commands.length, 1); log.submitted++; },
+      submit(commands) {
+        assert.equal(commands.length, 1);
+        if (options.submitError?.()) throw new Error('simulated frame submit failure');
+        log.submitted++;
+      },
       onSubmittedWorkDone: () => options.finished ?? Promise.resolve(),
     },
     pushErrorScope(scope) { log.scopes.push(scope); },
@@ -55,7 +65,12 @@ function fixture(t, options = {}) {
     createBindGroup: info => info,
     createTexture(description) {
       const depth = resource(description);
-      depth.createView = () => ({});
+      depth.createView = () => {
+        if (options.viewError?.()) throw new Error('simulated depth view failure');
+        const view = { depth };
+        log.depthViews.push(view);
+        return view;
+      };
       log.depths.push(depth);
       return depth;
     },
@@ -88,7 +103,10 @@ function fixture(t, options = {}) {
           if (options.configureError) throw new Error('simulated configure failure');
           log.configured++;
         },
-        unconfigure() { log.unconfigured++; },
+        unconfigure() {
+          log.unconfigured++;
+          if (options.unconfigureError) throw new Error('simulated unconfigure failure');
+        },
         getCurrentTexture() { return { createView: () => ({}) }; },
       };
     },
@@ -125,6 +143,7 @@ test('entry remains compatible with the nonempty generated demo and detached cal
   assert.equal(log.scopes.length, 0);
   draw(uniforms(), 300, 150);
   assert.equal(log.depths.length, 1, 'unchanged viewport reuses its depth buffer');
+  assert.equal(log.depthViews.length, 1, 'unchanged viewport reuses its GPUTextureView too');
   draw(uniforms(), 640, 480);
   assert.deepEqual([canvas.width, canvas.height], [640, 480]);
   assert.deepEqual(log.depths[1].size, [640, 480]);
@@ -149,6 +168,11 @@ test('empty startup and dynamic empty/reused/reallocated uploads never bind stal
   assert.equal(log.buffers.length, 1, 'empty startup allocates uniform only');
   assert.equal(log.passes[0].count, null);
   assert.equal(log.passes[0].options.colorAttachments[0].loadOp, 'clear');
+  assert.equal(log.depths.length, 0);
+  assert.equal(log.writes.length, 0);
+  draw(uniforms(), 400, 250);
+  assert.equal(log.passes.at(-1).options.depthStencilAttachment, undefined);
+  assert.equal(log.depths.length, 0, 'empty resizes never allocate depth');
 
   assert.equal(replaceMesh(mesh(1)), 3);
   const first = log.buffers.at(-1);
@@ -168,6 +192,9 @@ test('empty startup and dynamic empty/reused/reallocated uploads never bind stal
   draw(uniforms(), 300, 150);
   assert.equal(log.passes.at(-1).count, null);
   assert.equal(log.passes.at(-1).bound, null);
+  assert.equal(log.passes.at(-1).options.depthStencilAttachment, undefined);
+  assert.equal(log.depths[0].destroyed, 1, 'clearing an emptied mesh releases old depth');
+  assert.equal(log.writes.length, writes, 'clear-only frames do not write camera uniforms');
   assert.equal(replaceMesh(mesh(1)), 3);
   assert.equal(log.buffers.at(-1), grown);
   renderer.dispose();
@@ -281,5 +308,70 @@ test('running device loss reports once, cleans up, and prevents future draws or 
   assert.throws(() => renderer.draw(uniforms(), 300, 150), /runtime GPU lost/);
   assert.throws(() => renderer.replaceMesh(mesh(0)), /runtime GPU lost/);
   renderer.dispose();
+  assert.equal(log.destroyedDevice, 1);
+});
+
+
+
+test('failed resize views and submissions retire only the tentative target', async t => {
+  let failure = '';
+  const { canvas, log } = fixture(t, {
+    viewError: () => failure === 'view',
+    submitError: () => failure === 'submit',
+  });
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(1));
+  const first = log.depths[0];
+  const firstView = log.depthViews[0];
+  failure = 'view';
+  assert.throws(() => renderer.draw(uniforms(), 640, 480), /depth view failure/);
+  assert.equal(log.depths[1].destroyed, 1);
+  assert.equal(first.destroyed, 0);
+
+  failure = 'submit';
+  assert.throws(() => renderer.draw(uniforms(), 640, 480), /frame submit failure/);
+  assert.equal(log.depths[2].destroyed, 1);
+  assert.equal(first.destroyed, 0);
+
+  failure = '';
+  renderer.draw(uniforms(), 300, 150);
+  assert.equal(log.passes.at(-1).options.depthStencilAttachment.view, firstView);
+  assert.equal(log.depths.length, 3);
+
+  renderer.draw(uniforms(), 640, 480);
+  assert.equal(log.depths.length, 4);
+  assert.equal(first.destroyed, 1);
+  assert.equal(log.depths[3].destroyed, 0);
+  renderer.dispose();
+  assert.ok(log.depths.every(target => target.destroyed === 1));
+});
+
+test('runtime validation error cleans every resource even if teardown throws', async t => {
+  const { canvas, device, log } = fixture(t, {
+    unconfigureError: true,
+    destroyError: description => description.label.includes('depth'),
+  });
+  const notices = [];
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(1), reason => notices.push(reason));
+  const event = Object.assign(new Event('uncapturederror', { cancelable: true }), {
+    error: { message: 'render validation failed' },
+  });
+  assert.equal(device.dispatchEvent(event), false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(notices, ['render validation failed']);
+  assert.equal(log.unconfigured, 1);
+  assert.equal(log.destroyedDevice, 1);
+  assert.ok(log.depths.every(target => target.destroyed === 1));
+  assert.ok(log.buffers.every(buffer => buffer.destroyed === 1));
+  assert.throws(() => renderer.replaceMesh(mesh(0)), /render validation failed/);
+  assert.throws(() => renderer.draw(uniforms(), 300, 150), /render validation failed/);
+  renderer.dispose();
+  assert.equal(log.destroyedDevice, 1);
+});
+
+test('startup configure error remains intact even if unconfigure throws', async t => {
+  const { canvas, log } = fixture(t, { configureError: true, unconfigureError: true });
+  await assert.rejects(makeWebGpuRenderer(canvas, () => mesh(1)), /simulated configure failure/);
+  assert.equal(log.unconfigured, 1);
+  assert.ok(log.buffers.every(buffer => buffer.destroyed === 1));
   assert.equal(log.destroyedDevice, 1);
 });
