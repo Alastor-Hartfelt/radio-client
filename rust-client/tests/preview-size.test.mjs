@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { formatPreviewSizes, previewSizes } from '../scripts/preview-size.mjs';
-import { formatLocalPlaySizes, localPlaySizes, formatLocalCraftSizes, localCraftSizes } from '../scripts/report-preview-size.mjs';
+import { formatLocalPlaySizes, localPlaySizes, formatLocalCraftSizes, localCraftSizes, formatLocalDoorSizes, localDoorSizes } from '../scripts/report-preview-size.mjs';
 
 async function makePackage(t) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'radio-preview-size-'));
@@ -138,4 +138,17 @@ test('optional crafting files have their own size and cannot load from normal st
   await writeFile(new URL('index.html', site), '<link rel="prefetch" href="./local-craft.html">');
   await assert.rejects(localPlaySizes(site), /must not be referenced by startup source/);
   await assert.rejects(localCraftSizes(site), /must not be referenced by startup source/);
+});
+
+test('optional door controls are accounted separately and not reachable from preview startup', async t => {
+  const site = await makePackage(t);
+  const before = await previewSizes(site);
+  await writeFile(new URL('local-door.html', site), '<script type="module" src="./local-door.js"></script>');
+  await writeFile(new URL('local-door.js', site), localJS);
+  assert.deepEqual(await previewSizes(site), before);
+  const door = await localDoorSizes(site);
+  assert.deepEqual(door.assets.map(a => a.name), ['local-door.html', 'local-door.js']);
+  assert.match(formatLocalDoorSizes(door), /local door assets \(not preview startup\)/);
+  await writeFile(new URL('webgpu.js', site), 'import("./local-door.js")');
+  await assert.rejects(localDoorSizes(site), /must not be referenced by startup source/);
 });

@@ -5,7 +5,7 @@ import { conditionalAssets, formatPreviewSizes, previewSizes, startupAssets } fr
 
 const previewSources = [...startupAssets, ...conditionalAssets].filter(name => /\.(?:html|js)$/.test(name));
 const MAX_SOURCE_BYTES = 512 * 1024;
-const addonReference = /\blocal-(?:play|craft)\.(?:js|html)\b/i;
+const addonReference = /\blocal-(?:play|craft|door)\.(?:js|html)\b/i;
 
 async function source(base, name) {
   const url = new URL(name, base);
@@ -22,6 +22,7 @@ async function source(base, name) {
 // The packaged browser suite verifies actual default-page network behavior.
 export const localPlaySizes = site => localAddonSizes(site, 'local-play');
 export const localCraftSizes = site => localAddonSizes(site, 'local-craft');
+export const localDoorSizes = site => localAddonSizes(site, 'local-door');
 
 async function localAddonSizes(site, stem) {
   const base = new URL('./', site);
@@ -35,7 +36,7 @@ async function localAddonSizes(site, stem) {
   const [html, module] = files.map(bytes => bytes.toString('utf8'));
   if (![...html.matchAll(/<script\b([^>]*)>/gi)].some(([, attributes]) =>
     /(?:^|\s)type\s*=\s*["']module["']/i.test(attributes)
-      && (/(?:^|\s)src\s*=\s*["'](?:\.\/|\/)?(local-(?:play|craft)\.js)["']/i.exec(attributes)?.[1]
+      && (/(?:^|\s)src\s*=\s*["'](?:\.\/|\/)?(local-(?:play|craft|door)\.js)["']/i.exec(attributes)?.[1]
         === localAssets[1])))
     throw new Error(`Standalone ${localAssets[0]} must load its own ${localAssets[1]} module`);
   if (!/\bimport\s*\(\s*["'](?:\.\/|\/)?pkg\/radio_rust_web\.js["']\s*\)/.test(module))
@@ -63,6 +64,7 @@ async function localAddonSizes(site, stem) {
 
 export const formatLocalPlaySizes = sizes => formatLocalAddonSizes('local play', sizes);
 export const formatLocalCraftSizes = sizes => formatLocalAddonSizes('local crafting', sizes);
+export const formatLocalDoorSizes = sizes => formatLocalAddonSizes('local door', sizes);
 
 function formatLocalAddonSizes(title, { assets, total, renderer, withRenderer }) {
   const row = (name, { raw, gzip }) => `| ${name} | ${raw} | ${gzip} |`;
@@ -86,6 +88,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     formatPreviewSizes(await previewSizes(site)),
     formatLocalPlaySizes(await localPlaySizes(site)),
     formatLocalCraftSizes(await localCraftSizes(site)),
+    formatLocalDoorSizes(await localDoorSizes(site)),
   ].join('\n\n');
   console.log(report);
   const summary = process.env.GITHUB_STEP_SUMMARY;
