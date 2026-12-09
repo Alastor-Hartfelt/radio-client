@@ -911,6 +911,21 @@ impl LiveFixtureHandle {
         drop(retired);
     }
 
+    pub(crate) fn mute_preview_audio(&self) {
+        let audio = FRAME.with(|slot| {
+            let slot = slot.borrow();
+            let frame = slot.as_ref().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            frame.fixture.as_ref()?.audio.as_ref().cloned()
+        });
+        if let Some((button, sink)) = audio {
+            let _ = sink.borrow_mut().disable();
+            let _ = button.set_attribute("disabled", "");
+            let _ = button.set_attribute("aria-pressed", "false");
+            let _ = button.set_attribute("data-state", "disabled");
+            button.set_text_content(Some("Enable preview sound"));
+        }
+    }
+
     pub(crate) fn stop(&self) {
         retire_fixture(&self.0);
     }
@@ -992,6 +1007,7 @@ pub(crate) struct LiveTerrain {
     pub lighting: Option<LightCache>,
     pub hotbar: HotbarSnapshot,
     pub player_status: StatusSnapshot,
+    pub preview_audio_retired: bool,
     pub sounds: Vec<SoundCue>,
     pub connected: bool,
     pub bundle_open: bool,

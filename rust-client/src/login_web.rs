@@ -346,6 +346,7 @@ impl LiveProbe {
                 lighting: None,
                 hotbar: Default::default(),
                 player_status: Default::default(),
+                preview_audio_retired: false,
                 sounds: Vec::new(),
                 connected: true,
                 bundle_open: false,
