@@ -1,6 +1,7 @@
 const join = document.getElementById("local-preview-join");
 const leave = document.getElementById("local-preview-leave");
 const touchPanel = document.getElementById("local-preview-touch");
+const notices = document.getElementById("local-preview-notices");
 const controlHint = document.getElementById("local-preview-controls");
 const keyboardHint = controlHint?.innerHTML;
 const status = document.getElementById("local-preview-status");
@@ -43,7 +44,15 @@ function releaseAfterCooldown() {
   }
 }
 
-function showKeyboardHint() {
+function refreshNotices(current) {
+  if (!notices || attempt !== current) return;
+  const showNotices = current.active === true && !current.leaveRequested &&
+    notices.querySelector("#fixture-system-chat:not([hidden]), #fixture-action-bar:not([hidden])") !== null;
+  if (notices.hidden !== !showNotices) notices.hidden = !showNotices;
+}
+
+function hidePreviewExtras() {
+  if (notices) notices.hidden = true;
   if (touchPanel) touchPanel.hidden = true;
   if (controlHint && keyboardHint !== undefined) controlHint.innerHTML = keyboardHint;
 }
@@ -51,7 +60,8 @@ function showKeyboardHint() {
 function finish(current, state, message) {
   if (attempt !== current) return;
   current.observer?.disconnect();
-  showKeyboardHint();
+  current.noticeObserver?.disconnect();
+  hidePreviewExtras();
   attempt = undefined;
   retryAt = performance.now() + REJOIN_DELAY_MS;
   refreshControls();
@@ -72,6 +82,7 @@ function inspectFrame(current) {
       !(Number(canvas.dataset.vertices) > 0)) return;
   current.active = true;
   show("active", "Local preview active · WebGL2.");
+  refreshNotices(current);
   if (touchPanel?.querySelector('[data-mode="readonly-preview"]')) {
     touchPanel.hidden = false;
     if (controlHint) controlHint.textContent = "Hold a direction on the touch pad to move. This preview is read-only.";
@@ -85,7 +96,8 @@ function requestLeave(current, byUser) {
   if (attempt !== current || current.leaveRequested) return;
   current.leaveRequested = true;
   current.userLeave = byUser;
-  showKeyboardHint();
+  current.noticeObserver?.disconnect();
+  hidePreviewExtras();
   if (byUser) show("leaving", current.active ? "Leaving the local preview…" : "Canceling Join…");
   refreshControls();
   // During Wasm preparation there is no socket. start() observes leaveRequested
@@ -115,6 +127,10 @@ async function start(current) {
     if (!isLocalPreview()) throw new Error("Not the local preview page.");
     show("connecting", "Connecting to the local test harness…");
     current.observer = new MutationObserver(() => inspectFrame(current));
+    if (notices) {
+      current.noticeObserver = new MutationObserver(() => refreshNotices(current));
+      current.noticeObserver.observe(notices, {childList:true, subtree:true, attributes:true, attributeFilter:["hidden"]});
+    }
     current.observer.observe(renderer, {attributes: true, attributeFilter: ["data-state", "data-renderer"]});
     current.observer.observe(canvas, {attributes: true, attributeFilter: ["data-vertices", "data-fixture-render-active"]});
     current.session = wasm.probe_eagler_local_preview();
