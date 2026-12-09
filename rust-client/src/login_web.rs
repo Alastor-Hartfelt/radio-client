@@ -9,14 +9,16 @@ use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{BinaryType, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
-    browser::{self, LiveTerrain},
+    browser::{self, FixtureAction, LiveTerrain},
     camera::Camera,
+    interactions::{BlockFace, BlockHit, BlockPosition},
     loopback_fixture::{port as fixture_port, HOST},
     offline_session::{OfflineSession, Phase},
     play::{Movement, MovementChange, Rotation},
     protocol::MAX_FRAME_BYTES,
     terrain_cache::TerrainCache,
     voxel_collision::EYE_HEIGHT,
+    voxel_target::{Face, Hit},
     wisp_outbox::WispOutbox,
     wisp_v1::{WispClientClose, WispError, WispEvent, WispServerClose, WispState, WispTcpStream},
 };
@@ -198,6 +200,36 @@ impl Probe {
         self.send_tcp(&bytes)
     }
 
+    fn send_action(&mut self, hit: Hit, command: FixtureAction) -> Result<(), JsValue> {
+        if self.done || !self.live.as_ref().is_some_and(|live| live.started) {
+            return Ok(());
+        }
+        let [x, y, z] = hit.block;
+        let face = match hit.face {
+            Face::Down => BlockFace::Down,
+            Face::Up => BlockFace::Up,
+            Face::North => BlockFace::North,
+            Face::South => BlockFace::South,
+            Face::West => BlockFace::West,
+            Face::East => BlockFace::East,
+        };
+        let hit = BlockHit {
+            position: BlockPosition { x, y, z },
+            face,
+            cursor: hit.cursor,
+            inside_block: false,
+            world_border: false,
+        };
+        let bytes = self
+            .session
+            .encode_block_action(hit, matches!(command, FixtureAction::Break))
+            .map_err(|e| JsValue::from_str(&format!("fixture action failed: {e:?}")))?;
+        if !bytes.is_empty() {
+            self.send_tcp(&bytes)?;
+        }
+        Ok(())
+    }
+
     fn update_live(&mut self, probe: &Weak<RefCell<Self>>) -> Result<(), JsValue> {
         let Some(live) = self.live.as_mut() else {
             return Ok(());
@@ -205,7 +237,8 @@ impl Probe {
         let next = self.session.take_terrain();
         let forget = self.session.take_unloaded_column();
         let reset = self.session.take_dimension_reset();
-        if next.is_some() || forget.is_some() || reset {
+        let changes = self.session.take_block_changes();
+        if next.is_some() || forget.is_some() || reset || !changes.is_empty() {
             let mut state = live.terrain.borrow_mut();
             if reset {
                 state.cache =
@@ -219,6 +252,16 @@ impl Probe {
             }
             if let Some(column) = forget {
                 state.cache.unload(column);
+            }
+            if !changes.is_empty() {
+                let updates: Vec<_> = changes
+                    .into_iter()
+                    .map(|b| ([b.x, b.y, b.z], b.state_id))
+                    .collect();
+                state
+                    .cache
+                    .apply_blocks(&updates)
+                    .map_err(|e| JsValue::from_str(&format!("invalid block updates: {e:?}")))?;
             }
             state.revision = state.revision.wrapping_add(1);
         }
@@ -236,6 +279,7 @@ impl Probe {
             live.correction_revision = revision;
         } else if !live.started && live.terrain.borrow().cache.columns().len() > 0 {
             let weak = probe.clone();
+            let weak_action = probe.clone();
             browser::start_live_fixture(
                 Rc::clone(&live.terrain),
                 camera,
@@ -243,6 +287,14 @@ impl Probe {
                     if let Some(state) = weak.upgrade() {
                         let mut state = state.borrow_mut();
                         if let Err(e) = state.send_motion(time, camera, collided) {
+                            state.settle(Err(e));
+                        }
+                    }
+                }),
+                Box::new(move |hit, command| {
+                    if let Some(state) = weak_action.upgrade() {
+                        let mut state = state.borrow_mut();
+                        if let Err(e) = state.send_action(hit, command) {
                             state.settle(Err(e));
                         }
                     }

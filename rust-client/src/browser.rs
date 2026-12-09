@@ -11,6 +11,7 @@ use crate::{
     scene,
     terrain_cache::TerrainCache,
     voxel_collision::{self, EYE_HEIGHT},
+    voxel_target::{self, Hit},
     world::World,
 };
 
@@ -241,6 +242,8 @@ pub fn start_webgpu(draw: js_sys::Function, count: u32) -> Result<(), JsValue> {
 struct Controls {
     input: Input,
     pointer: Option<(i32, i32, i32)>,
+    click_origin: Option<(i32, i32, i32, FixtureAction)>,
+    action: Option<FixtureAction>,
 }
 
 fn listen<E: JsCast + 'static>(
@@ -259,6 +262,7 @@ fn listen<E: JsCast + 'static>(
 fn attach_controls(
     canvas: &HtmlCanvasElement,
     controls: &Rc<RefCell<Controls>>,
+    interactive: bool,
 ) -> Result<(), JsValue> {
     for (name, pressed) in [("keydown", true), ("keyup", false)] {
         let control = controls.clone();
@@ -276,18 +280,36 @@ fn attach_controls(
         let mut control = control.borrow_mut();
         control.input.clear();
         control.pointer = None;
+        control.click_origin = None;
+        control.action = None;
     })?;
 
     let control = controls.clone();
     let target = canvas.clone();
     listen(canvas, "pointerdown", move |event: PointerEvent| {
-        if event.button() != 0 || control.borrow().pointer.is_some() {
+        if !matches!(event.button(), 0 | 2) || control.borrow().pointer.is_some() {
+            return;
+        }
+        if event.button() == 2 && !interactive {
             return;
         }
         let _ = target.focus();
         let _ = target.set_pointer_capture(event.pointer_id());
-        control.borrow_mut().pointer =
-            Some((event.pointer_id(), event.client_x(), event.client_y()));
+        let mut state = control.borrow_mut();
+        state.pointer = Some((event.pointer_id(), event.client_x(), event.client_y()));
+        if interactive {
+            let action = if event.button() == 0 {
+                FixtureAction::Break
+            } else {
+                FixtureAction::Use
+            };
+            state.click_origin = Some((
+                event.pointer_id(),
+                event.client_x(),
+                event.client_y(),
+                action,
+            ));
+        }
         event.prevent_default();
     })?;
 
@@ -306,6 +328,12 @@ fn attach_controls(
         }
     })?;
 
+    if interactive {
+        listen(canvas, "contextmenu", move |event: Event| {
+            event.prevent_default()
+        })?;
+    }
+
     for name in ["pointerup", "pointercancel", "lostpointercapture"] {
         let control = controls.clone();
         listen(canvas, name, move |event: PointerEvent| {
@@ -315,6 +343,14 @@ fn attach_controls(
                 .is_some_and(|(id, _, _)| id == event.pointer_id())
             {
                 state.pointer = None;
+                if let Some((_, x, y, action)) = state.click_origin.take() {
+                    if name == "pointerup"
+                        && x.abs_diff(event.client_x()) < 5
+                        && y.abs_diff(event.client_y()) < 5
+                    {
+                        state.action = Some(action);
+                    }
+                }
             }
         })?;
     }
@@ -337,6 +373,13 @@ pub(crate) struct LiveTerrain {
     pub correction: Option<Camera>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FixtureAction {
+    Break,
+    Use,
+}
+
+type ActionHook = Box<dyn FnMut(Hit, FixtureAction)>;
 type MotionHook = Box<dyn FnMut(f64, Camera, bool)>;
 
 enum TerrainPreview {
@@ -344,6 +387,7 @@ enum TerrainPreview {
     Live {
         state: Rc<RefCell<LiveTerrain>>,
         motion: MotionHook,
+        action: ActionHook,
     },
 }
 
@@ -395,12 +439,17 @@ pub(crate) fn start_live_fixture(
     state: Rc<RefCell<LiveTerrain>>,
     camera: Camera,
     motion: MotionHook,
+    action: ActionHook,
 ) -> Result<(), JsValue> {
     let vertices = live_vertices(&state.borrow())?;
     start(
         None,
         Some(NetworkPreview {
-            source: TerrainPreview::Live { state, motion },
+            source: TerrainPreview::Live {
+                state,
+                motion,
+                action,
+            },
             vertices,
             camera,
         }),
@@ -459,7 +508,10 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         }
     };
     let controls = Rc::new(RefCell::new(Controls::default()));
-    attach_controls(&canvas, &controls)?;
+    let interactive = preview
+        .as_ref()
+        .is_some_and(|p| matches!(p.source, TerrainPreview::Live { .. }));
+    attach_controls(&canvas, &controls, interactive)?;
 
     let (mut terrain, mut camera) = match preview {
         Some(preview) => (Some(preview.source), preview.camera),
@@ -485,11 +537,11 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
             .replace(timestamp)
             .map_or(0.0, |last| ((timestamp - last) * 0.001).clamp(0.0, 0.05))
             as f32;
-        let (dx, dy, side, forward) = {
+        let (dx, dy, side, forward, requested_action) = {
             let mut controls = controls.borrow_mut();
             let [dx, dy] = controls.input.take_mouse();
             let [side, forward] = controls.input.movement();
-            (dx, dy, side, forward)
+            (dx, dy, side, forward, controls.action.take())
         };
         let mut refreshed = false;
         if let Some(TerrainPreview::Live { state, .. }) = &terrain {
@@ -525,7 +577,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                     (camera.position, blocked) =
                         voxel_collision::move_horizontal(world, camera.position, delta);
                 }
-                Some(TerrainPreview::Live { state, motion }) => {
+                Some(TerrainPreview::Live { state, motion, .. }) => {
                     let world = state.borrow();
                     if world.cache.columns().len() != 0 {
                         (camera.position, blocked) = voxel_collision::move_horizontal(
@@ -543,6 +595,19 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                     }
                     camera = target;
                 }
+            }
+        }
+        if let (Some(command), Some(TerrainPreview::Live { state, action, .. })) =
+            (requested_action, &mut terrain)
+        {
+            let hit = voxel_target::target(
+                state.borrow().cache.world(),
+                camera.position,
+                camera.forward(),
+                5.0,
+            );
+            if let Some(hit) = hit {
+                action(hit, command);
             }
         }
         let ratio = browser.device_pixel_ratio().clamp(1.0, 2.0);

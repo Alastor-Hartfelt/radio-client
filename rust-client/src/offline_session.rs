@@ -1,14 +1,19 @@
 //! Synthetic Java 26.2 Login, Configuration and initial Play packet exchange.
 //! Does not implement authentication, full registries, world updates or gameplay.
 use crate::{
+    block_updates::{self, BlockMutation, BlockUpdateError},
+    chunk_flow::{self, ChunkFlowError, ChunkPacer},
     chunk_wire::CLIENTBOUND_CHUNK_WITH_LIGHT,
     config_extras::{self, ClientboundConfigExtra, ConfigExtraError},
     configuration::{self, ConfigurationError, ConfigurationPacket},
     dimension::{DimensionError, DimensionLayout},
     framing::{FrameCodec, FrameError, Packet},
+    interaction_ack::{AckError, InteractionAck, BLOCK_CHANGED_ACK_ID},
+    interactions::{self, BlockHit, DigAction, Hand, InteractionError},
     login::{self, ClientboundLogin, LoginError, WireUuid},
     network_chunk::{NetworkChunk, NetworkChunkError},
     play::{self, Movement, MovementChange, PlayError, PlayPacket, PlayerPosition},
+    play_metadata::{self, PlayMetadataError},
     play_updates::{self, Transform, UpdateError},
     protocol::{decode_uncompressed_frame, decode_varint, encode_login_handshake, StatusError},
     registry_catalog::{CatalogError, RegistryCatalog},
@@ -39,9 +44,14 @@ pub enum SessionError {
     UnknownDimension(i32),
     MissingBiomeRegistry,
     NetworkChunk(NetworkChunkError),
+    BlockUpdate(BlockUpdateError),
+    Interaction(InteractionError),
+    ActionAck(AckError),
+    ChunkFlow(ChunkFlowError),
     RelativePositionUnsupported(u32),
     Play(PlayError),
     PlayUpdate(UpdateError),
+    PlayMetadata(PlayMetadataError),
     WrongPhase,
     RepeatedCompression,
     EncryptionRequired,
@@ -77,6 +87,9 @@ pub struct OfflineSession {
     unloaded_column: Option<[i32; 2]>,
     dimension_reset: bool,
     position_revision: u64,
+    block_changes: Vec<BlockMutation>,
+    interactions: InteractionAck,
+    chunk_pacer: Option<ChunkPacer>,
 }
 
 impl OfflineSession {
@@ -98,6 +111,7 @@ impl OfflineSession {
         if self.phase != Phase::ConfigurationFinished {
             return Err(SessionError::WrongPhase);
         }
+        self.chunk_pacer = Some(ChunkPacer::new(4.0).map_err(SessionError::ChunkFlow)?);
         self.phase = Phase::AwaitingPlayLogin;
         Ok(())
     }
@@ -143,6 +157,43 @@ impl OfflineSession {
                 MovementChange::StatusOnly => {}
             }
         }
+        Ok(bytes)
+    }
+
+    pub fn take_block_changes(&mut self) -> Vec<BlockMutation> {
+        std::mem::take(&mut self.block_changes)
+    }
+
+    /// The loopback fixture has a creative-mode test target. Do not simulate
+    /// survival breaking or change terrain before authoritative server updates.
+    pub fn encode_block_action(
+        &mut self,
+        hit: BlockHit,
+        break_block: bool,
+    ) -> Result<Vec<u8>, SessionError> {
+        if self.phase != Phase::Play || self.play_entry().and_then(|entry| entry.position).is_none()
+        {
+            return Err(SessionError::WrongPhase);
+        }
+        let Some(sequence) = self.interactions.issue().map_err(SessionError::ActionAck)? else {
+            return Ok(Vec::new());
+        };
+        let (id, payload) = if break_block {
+            interactions::encode_dig(DigAction::Start, hit.position, hit.face, sequence)
+        } else {
+            interactions::encode_use_on_block(Hand::Main, hit, sequence)
+        }
+        .map_err(SessionError::Interaction)?;
+        let mut bytes = self
+            .framing
+            .encode(id, &payload)
+            .map_err(SessionError::Framing)?;
+        let (swing_id, swing) = interactions::encode_swing(Hand::Main);
+        bytes.extend(
+            self.framing
+                .encode(swing_id, &swing)
+                .map_err(SessionError::Framing)?,
+        );
         Ok(bytes)
     }
 
@@ -322,6 +373,52 @@ impl OfflineSession {
 
     fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
         match packet.id {
+            play_metadata::DIFFICULTY_ID
+            | play_metadata::CUSTOM_PAYLOAD_ID
+            | play_metadata::GAME_EVENT_ID
+            | play_metadata::INITIALIZE_BORDER_ID
+            | play_metadata::PLAYER_ABILITIES_ID
+                if self.phase == Phase::Play =>
+            {
+                // Recognize and validate metadata, but do not execute plugin messages
+                // or present unimplemented abilities, difficulty, and border effects as working.
+                play_metadata::decode_clientbound(packet.id, &packet.payload)
+                    .map_err(SessionError::PlayMetadata)?;
+                return Ok(Vec::new());
+            }
+            BLOCK_CHANGED_ACK_ID if self.phase == Phase::Play => {
+                self.interactions
+                    .observe(&packet.payload)
+                    .map_err(SessionError::ActionAck)?;
+                return Ok(Vec::new());
+            }
+            block_updates::CLIENTBOUND_BLOCK_UPDATE if self.phase == Phase::Play => {
+                self.block_changes = vec![block_updates::decode_block_update(&packet.payload)
+                    .map_err(SessionError::BlockUpdate)?];
+                return Ok(Vec::new());
+            }
+            block_updates::CLIENTBOUND_SECTION_BLOCKS_UPDATE if self.phase == Phase::Play => {
+                self.block_changes = block_updates::decode_section_blocks_update(&packet.payload)
+                    .map_err(SessionError::BlockUpdate)?;
+                return Ok(Vec::new());
+            }
+            chunk_flow::CHUNK_BATCH_START_ID
+            | chunk_flow::CHUNK_BATCH_FINISH_ID
+            | chunk_flow::CHUNK_CACHE_CENTER_ID
+            | chunk_flow::CHUNK_CACHE_RADIUS_ID
+            | chunk_flow::SIMULATION_DISTANCE_ID
+                if self.phase == Phase::Play =>
+            {
+                let event = chunk_flow::decode_chunk_flow(packet.id, &packet.payload)
+                    .map_err(SessionError::ChunkFlow)?;
+                let reply = self
+                    .chunk_pacer
+                    .as_mut()
+                    .ok_or(SessionError::WrongPhase)?
+                    .handle_control(event)
+                    .map_err(SessionError::ChunkFlow)?;
+                return reply.map_or(Ok(Vec::new()), |body| self.encode_body(&body));
+            }
             play_updates::CLIENTBOUND_KEEP_ALIVE if self.phase == Phase::Play => {
                 let counter = play_updates::decode_keep_alive(&packet.payload)
                     .map_err(SessionError::PlayUpdate)?;
@@ -369,6 +466,13 @@ impl OfflineSession {
             let terrain =
                 NetworkChunk::decode(&packet.payload, entry.layout, biomes.entries.len() as u32)
                     .map_err(SessionError::NetworkChunk)?;
+            if let Some(pacer) = self
+                .chunk_pacer
+                .as_mut()
+                .filter(|p| p.pending_chunks().is_some())
+            {
+                pacer.accepted_chunk().map_err(SessionError::ChunkFlow)?;
+            }
             self.terrain = Some(terrain);
             return Ok(Vec::new());
         }
