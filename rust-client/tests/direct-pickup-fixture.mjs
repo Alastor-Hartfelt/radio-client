@@ -173,16 +173,20 @@ try {
     cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
   });
   await cdp.send('Page.startScreencast', { format: 'png', maxWidth: width, maxHeight: height, everyNthFrame: 1 });
+  function compositorFrameSince(start, predicate) {
+    return captures.find(frame => {
+      if (frame.when < start) return false;
+      frame.pixels ??= masks(PNG.sync.read(Buffer.from(frame.data, 'base64')));
+      return predicate(frame.pixels);
+    });
+  }
   const first = performance.now();
   const marked = inbound.length;
   peer.sendPlay(take(item, collector));
   peer.keepAlive();
-  const moved = await until(() => captures.find(frame => {
-    if (frame.when < first) return false;
-    frame.pixels ??= masks(PNG.sync.read(Buffer.from(frame.data, 'base64')));
-    const { gold, goldX, pink } = frame.pixels;
-    return gold > 30 && goldX > baseline.goldX + 15 && pink > 100;
-  }), 'actual gold item pixels never moved toward the collector', 1000);
+  const moved = await until(() => compositorFrameSince(first,
+    ({ gold, goldX, pink }) => gold > 30 && goldX > baseline.goldX + 15 && pink > 100),
+  'actual gold item pixels never moved toward the collector', 1000);
   await until(() => peer.keepAliveReplies === 3, 'valid visual notice must leave signed heartbeat active');
   assert.deepEqual(inbound.slice(marked).map(packet => packet[0]), [0x1c]);
   await until(async () => {
@@ -208,15 +212,24 @@ try {
   const repeatStart = performance.now();
   peer.sendPlay(take(item, collector));
   await until(async () => (await activity()) === '42', 'second pulse was never submitted', 500);
+  const replacementStarted = performance.now();
   peer.sendPlay(remove(collector));
   peer.sendPlay(spawn(collector, 100, collectorX, 0x66));
   await until(async () => (await activity() ?? '') === '' && (await canvas.getAttribute('data-entities')) === '2',
     'replaced collector lifetime did not cancel pickup');
   assert.ok(performance.now() - repeatStart < 275, 'replacement canceled before natural expiry');
   assert.equal(Number(await canvas.getAttribute('data-entity-render-x')), startX);
+  await until(() => compositorFrameSince(replacementStarted,
+    ({ gold, goldX, pink, grass }) => gold > 30 && Math.abs(goldX - baseline.goldX) < 2 && pink > 100 && grass > 100),
+  'item must still be visibly gold after the collector was replaced');
+  const itemRemovalStarted = performance.now();
   peer.sendPlay(remove(item));
   await page.waitForFunction(() => document.querySelector('#game').dataset.entities === '1', null, { timeout: 4000 });
-  assert.equal(masks(PNG.sync.read(await page.screenshot())).gold, 0, 'explicit server removal clears proxy pixels');
+  // Render attributes update in the RAF before Chromium presents those pixels.
+  // Demand an actually presented new frame: no item pixels, but still the same pig and terrain.
+  await until(() => compositorFrameSince(itemRemovalStarted,
+    ({ gold, pink, grass }) => gold === 0 && pink > 100 && grass > 100),
+  'explicit server removal clears all proxy pixels in a newly presented frame');
   assert.equal(await canvas.getAttribute('data-terrain-column-builds'), builds);
 
   // Preserve normal control and the public fixture's ordinary clean close.
