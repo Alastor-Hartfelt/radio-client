@@ -17,7 +17,7 @@ use crate::{
     entity_registry::{entity_type, EntityKind},
     entity_target::{self, EntityHit, TargetBounds},
     entity_visual::EntityVisual,
-    fixture_mining_timing::{mining_supported, MiningHold, MiningTarget, MAX_MINING_FRAME_GAP_MS},
+    fixture_mining_timing::{mining_supported, MiningHold, MAX_MINING_FRAME_GAP_MS},
     fixture_placement::preflight_placement,
     fixture_vertical::{FixtureVertical, VerticalInput},
     input::{FixtureInputIntent, Input},

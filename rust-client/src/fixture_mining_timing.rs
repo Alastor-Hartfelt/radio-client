@@ -99,6 +99,46 @@ mod mining_input_tests {
     use crate::voxel_target::Face;
 
     #[test]
+    fn thresholds_match_stock_26_2_float_accumulation_for_supported_pairs() {
+        // Mojang divides speed by hardness and by 30 when the tool is
+        // correct for drops. Do not round the total number of ticks.
+        let accumulated_ticks = |speed: f32, hardness: f32, divisor: f32| {
+            let step = speed / hardness / divisor;
+            let mut progress = 0.0f32;
+            (1..=200).find(|_| {
+                progress += step;
+                progress >= 1.0
+            })
+        };
+        assert_eq!(
+            mining_ticks(PreviewMaterial::Soil as u32, FixtureMiningHand::Empty).map(u16::from),
+            accumulated_ticks(1.0, 0.5, 30.0)
+        );
+        assert_eq!(
+            mining_ticks(
+                PreviewMaterial::Stone as u32,
+                FixtureMiningHand::WoodenPickaxe
+            )
+            .map(u16::from),
+            accumulated_ticks(2.0, 1.5, 30.0)
+        );
+        assert_eq!(
+            mining_ticks(
+                PreviewMaterial::Stone as u32,
+                FixtureMiningHand::StonePickaxe
+            )
+            .map(u16::from),
+            accumulated_ticks(4.0, 1.5, 30.0)
+        );
+        assert_eq!(accumulated_ticks(1.0, 1.5, 100.0), Some(151));
+        assert_eq!(
+            mining_ticks(PreviewMaterial::Stone as u32, FixtureMiningHand::Empty),
+            None,
+            "the preview still doesn't complete stone by hand"
+        );
+    }
+
+    #[test]
     fn synthetic_dirt_needs_fifteen_ticks_with_same_live_contact() {
         let hit = Hit {
             block: [2, 5, -3],
@@ -107,15 +147,7 @@ mod mining_input_tests {
             distance: 2.0,
         };
         let material = PreviewMaterial::Soil as u32;
-        let mut hold = MiningHold {
-            contact: 1,
-            hit,
-            material,
-            hand: (FixtureMiningHand::Empty, 0),
-            elapsed_ms: 0.0,
-            continuation_observed: false,
-            cancel: false,
-        };
+        let mut hold = MiningHold::new(1, hit, material, (FixtureMiningHand::Empty, 0));
         let target = Some((hit, material, hold.hand));
         for _ in 0..20 {
             hold.advance(Some(1), target, 50.0, false);
@@ -147,15 +179,7 @@ mod mining_input_tests {
             let material = PreviewMaterial::Stone as u32;
             let hand = (kind, 0);
             let target = Some((hit, material, hand));
-            let mut hold = MiningHold {
-                contact: 1,
-                hit,
-                material,
-                hand,
-                elapsed_ms: 0.0,
-                continuation_observed: false,
-                cancel: false,
-            };
+            let mut hold = MiningHold::new(1, hit, material, hand);
             hold.advance(Some(1), target, 50.0, true);
             for _ in 1..ticks {
                 hold.advance(Some(1), target, 50.0, true);
@@ -184,15 +208,7 @@ mod mining_input_tests {
             (PreviewMaterial::Stone as u32, 50.0),
             (PreviewMaterial::Soil as u32, 201.0),
         ] {
-            let mut hold = MiningHold {
-                contact: 1,
-                hit,
-                material,
-                hand: (FixtureMiningHand::Empty, 0),
-                elapsed_ms: 0.0,
-                continuation_observed: false,
-                cancel: false,
-            };
+            let mut hold = MiningHold::new(1, hit, material, (FixtureMiningHand::Empty, 0));
             let target = Some((hit, material, hold.hand));
             for _ in 0..20 {
                 hold.advance(Some(1), target, gap, true);
