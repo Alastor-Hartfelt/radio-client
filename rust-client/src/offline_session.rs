@@ -804,12 +804,22 @@ impl OfflineSession {
     /// Only the explicitly authorized synthetic crafting preview enables
     /// its one recipe. Standard Java and direct sessions remain disarmed.
     pub fn arm_fixture_craft(&mut self) -> Result<(), SessionError> {
+        self.arm_craft(FixtureCraftAuthorization::LoopbackOakPlanks)
+    }
+
+    /// Explicitly opt in to one authoritative result pickup in the Direct fixture.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_craft_pickup(&mut self) -> Result<(), SessionError> {
+        self.arm_craft(FixtureCraftAuthorization::LoopbackOakPlanksWithPickup)
+    }
+
+    fn arm_craft(&mut self, authorization: FixtureCraftAuthorization) -> Result<(), SessionError> {
         self.require_editable_inventory()?;
         if self.phase != Phase::Fresh {
             return Err(SessionError::WrongPhase);
         }
         self.fixture_craft
-            .arm(FixtureCraftAuthorization::LoopbackOakPlanks)
+            .arm(authorization)
             .map_err(SessionError::FixtureCraft)
     }
 
@@ -819,6 +829,12 @@ impl OfflineSession {
 
     pub fn disconnect_fixture_craft(&mut self) {
         self.fixture_craft.disconnect();
+    }
+
+    fn disconnect_active_fixture_craft(&mut self) {
+        if self.fixture_craft.status() != FixtureCraftStatus::Disarmed {
+            self.disconnect_fixture_craft();
+        }
     }
 
     pub fn fill_fixture_recipe(&mut self) -> Result<Vec<u8>, SessionError> {
@@ -839,14 +855,20 @@ impl OfflineSession {
         }
     }
 
-    /// Native/test-only hook for the explicitly armed crafting table.
-    /// Browser transports do not call this. The pickup remains unconfirmed
-    /// until a newer authoritative fixture snapshot; never force a resync.
-    pub fn pickup_fixture_craft_output(&mut self) -> Result<Vec<u8>, SessionError> {
+    /// Read-only preflight. Reject an in-flight bundle even though the
+    /// previous committed snapshot remains visible until its delimiter.
+    pub fn check_fixture_craft_pickup(&self) -> Result<(), SessionError> {
         self.require_editable_inventory()?;
-        if self.phase != Phase::Play {
+        if self.phase != Phase::Play || self.bundle_open() {
             return Err(SessionError::WrongPhase);
         }
+        self.fixture_craft.check_pickup().map_err(SessionError::FixtureCraft)
+    }
+
+    /// One explicitly armed result click, unconfirmed until a newer full
+    /// authoritative snapshot. Never retry or force a resync.
+    pub fn pickup_fixture_craft_output(&mut self) -> Result<Vec<u8>, SessionError> {
+        self.check_fixture_craft_pickup()?;
         let (id, payload) = self
             .fixture_craft
             .prepare_pickup()
@@ -1211,6 +1233,7 @@ impl OfflineSession {
         self.disconnect_fixture_pickup();
         self.disconnect_fixture_head_yaw();
         self.fixture_mining = FixtureMining::default();
+        self.fixture_craft.disable_pickup();
         self.phase = Phase::Login;
         Ok(bytes)
     }
@@ -1232,6 +1255,7 @@ impl OfflineSession {
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
             self.disconnect_fixture_system_chat();
+            self.disconnect_active_fixture_craft();
             self.disconnect_fixture_pickup();
             self.disconnect_fixture_head_yaw();
         }
@@ -1282,6 +1306,7 @@ impl OfflineSession {
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
             self.disconnect_fixture_system_chat();
+            self.disconnect_active_fixture_craft();
             self.disconnect_fixture_pickup();
             self.disconnect_fixture_head_yaw();
         }
@@ -1325,6 +1350,7 @@ impl OfflineSession {
         self.discard_combat_observations();
         self.disconnect_fixture_sidebar();
         self.disconnect_fixture_system_chat();
+        self.disconnect_active_fixture_craft();
         self.disconnect_fixture_pickup();
         self.disconnect_fixture_head_yaw();
         self.play_bundle
@@ -2679,10 +2705,21 @@ mod tests {
             ordinary.pickup_fixture_craft_output(),
             Err(SessionError::FixtureCraft(FixtureCraftError::NotReady))
         );
-        state.arm_fixture_craft().unwrap();
-        state.begin("127.0.0.1", 25565, "Radio", PROFILE).unwrap();
-        let mut state = spawned_fixture_session(state);
-        feed_swap_fixture(&mut state, 0x3b, b"\x02\x0c\x08\x00\x05Craft");
+        fn direct_packet(state: &mut OfflineSession, id: i32, payload: &[u8]) -> Vec<u8> {
+            state.step_direct_packet(Packet { id, payload: payload.to_vec() }).unwrap()
+        }
+        fn direct_craft(mut state: OfflineSession) -> OfflineSession {
+            state.begin_direct_configuration().unwrap();
+            direct_packet(&mut state, 7, b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00");
+            direct_packet(&mut state, 3, &[]);
+            state.enter_play().unwrap();
+            direct_packet(&mut state, play::CLIENTBOUND_LOGIN, b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00");
+            direct_packet(&mut state, play::CLIENTBOUND_POSITION, &[0; 61]);
+            direct_packet(&mut state, 0x3b, b"\x02\x0c\x08\x00\x05Craft");
+            state
+        }
+        state.arm_fixture_craft_pickup().unwrap();
+        let mut state = direct_craft(state);
         assert_eq!(
             state.swap_fixture_hotbar(9, 8),
             Err(SessionError::FixtureMenuUnsafe)
@@ -2704,9 +2741,26 @@ mod tests {
             }
             fields
         };
-        feed_swap_fixture(&mut state, 0x12, &contents(1, false, false));
+        direct_packet(&mut state, 0x12, &contents(1, false, false));
         assert_eq!(state.fill_fixture_recipe(), Ok(vec![4, 0x27, 2, 7, 0]));
-        feed_swap_fixture(&mut state, 0x12, &contents(2, true, false));
+        direct_packet(&mut state, 0x12, &contents(2, true, false));
+        let mut legacy = OfflineSession::default();
+        legacy.arm_fixture_craft().unwrap();
+        assert!(legacy.arm_fixture_craft_pickup().is_err());
+        let mut legacy = direct_craft(legacy);
+        direct_packet(&mut legacy, 0x12, &contents(1, false, false));
+        assert_eq!(legacy.fill_fixture_recipe(), Ok(vec![4, 0x27, 2, 7, 0]));
+        direct_packet(&mut legacy, 0x12, &contents(2, true, false));
+        assert_eq!(legacy.fixture_craft().output().map(|stack| stack.count), Some(4));
+        assert_eq!(legacy.pickup_fixture_craft_output(), Err(SessionError::FixtureCraft(FixtureCraftError::NotReady)));
+
+        let bundle = crate::play_bundle::BUNDLE_DELIMITER_ID;
+        assert!(direct_packet(&mut state, bundle, &[]).is_empty());
+        assert_eq!(state.check_fixture_craft_pickup(), Err(SessionError::WrongPhase));
+        assert_eq!(state.pickup_fixture_craft_output(), Err(SessionError::WrongPhase));
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::OutputAvailable);
+        assert!(direct_packet(&mut state, bundle, &[]).is_empty());
+        assert_eq!(state.check_fixture_craft_pickup(), Ok(()));
         let pickup = state.pickup_fixture_craft_output().unwrap();
         assert_eq!(
             pickup,
@@ -2717,14 +2771,14 @@ mod tests {
             FixtureCraftStatus::PickupPending
         );
         assert_eq!(state.fixture_craft().pickup_cursor(), None);
-        feed_swap_fixture(&mut state, 0x14, &[2, 3, 0, 5, 0]);
-        feed_swap_fixture(&mut state, 0x60, &[4, 63, 0, 0]);
+        direct_packet(&mut state, 0x14, &[2, 3, 0, 5, 0]);
+        direct_packet(&mut state, 0x60, &[4, 63, 0, 0]);
         assert_eq!(
             state.fixture_craft().status(),
             FixtureCraftStatus::PickupPending
         );
         assert_eq!(state.fixture_craft().pickup_cursor(), None);
-        feed_swap_fixture(&mut state, 0x12, &contents(3, false, true));
+        direct_packet(&mut state, 0x12, &contents(3, false, true));
         assert_eq!(
             state.fixture_craft().status(),
             FixtureCraftStatus::PickupConfirmed
@@ -2742,8 +2796,11 @@ mod tests {
                 FixtureCraftError::PickupAlreadyRequested
             ))
         );
-        feed_swap_fixture(&mut state, 0x11, &[2]);
+        direct_packet(&mut state, 0x11, &[2]);
         assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::Closed);
+        assert_eq!(state.fixture_craft().pickup_cursor(), None);
+        assert!(state.step_direct_packet(Packet { id: 0x12, payload: vec![] }).is_err());
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::Disconnected);
         assert_eq!(state.fixture_craft().pickup_cursor(), None);
     }
 

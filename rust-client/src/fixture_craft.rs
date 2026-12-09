@@ -25,6 +25,8 @@ const STORAGE: std::ops::Range<usize> = 10..CRAFTING_TABLE_SLOTS;
 pub enum FixtureCraftAuthorization {
     /// Only a named local test peer with the agreed container/display IDs.
     LoopbackOakPlanks,
+    /// Separately consented one-shot pickup after the same bounded fill.
+    LoopbackOakPlanksWithPickup,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -83,6 +85,7 @@ struct PickupRequest {
 #[derive(Default)]
 pub struct FixtureCraft {
     status: FixtureCraftStatus,
+    pickup_enabled: bool,
     latest_revision: Option<i32>,
     snapshot: Option<CraftSnapshot>,
     submitted: Option<Request>,
@@ -121,13 +124,21 @@ impl FixtureCraft {
 
     pub fn arm(
         &mut self,
-        FixtureCraftAuthorization::LoopbackOakPlanks: FixtureCraftAuthorization,
+        authorization: FixtureCraftAuthorization,
     ) -> Result<(), FixtureCraftError> {
         if self.status != FixtureCraftStatus::Disarmed {
             return Err(FixtureCraftError::AlreadyArmed);
         }
+        self.pickup_enabled =
+            authorization == FixtureCraftAuthorization::LoopbackOakPlanksWithPickup;
         self.status = FixtureCraftStatus::WaitingForMenu;
         Ok(())
+    }
+
+    /// Raw Java startup may preserve the legacy fill-only test arm but never
+    /// its Direct-only picking capability.
+    pub(crate) fn disable_pickup(&mut self) {
+        self.pickup_enabled = false;
     }
 
     /// Bind the one fixture menu only from its authoritative Open Screen.
@@ -332,7 +343,7 @@ impl FixtureCraft {
         if self.pickup.is_some() {
             return Err(FixtureCraftError::PickupAlreadyRequested);
         }
-        if self.status != FixtureCraftStatus::OutputAvailable {
+        if !self.pickup_enabled || self.status != FixtureCraftStatus::OutputAvailable {
             return Err(FixtureCraftError::NotReady);
         }
         let before = self.snapshot.as_ref().ok_or(FixtureCraftError::NotReady)?;
@@ -523,7 +534,7 @@ mod tests {
     fn ready(revision: i32) -> FixtureCraft {
         let mut fixture = FixtureCraft::default();
         fixture
-            .arm(FixtureCraftAuthorization::LoopbackOakPlanks)
+            .arm(FixtureCraftAuthorization::LoopbackOakPlanksWithPickup)
             .unwrap();
         assert_eq!(
             fixture.observe_open(&decode_open_screen(OPEN).unwrap()),
