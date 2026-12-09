@@ -33,10 +33,10 @@ function fixture(t, options = {}) {
     queue: {
       writeBuffer(buffer, offset, array) {
         assert.equal(buffer.destroyed, 0);
-        assert.equal(offset, 0);
-        assert.ok(array.byteLength <= buffer.size);
+        assert.ok(Number.isInteger(offset) && offset >= 0 && offset % 4 === 0);
+        assert.ok(offset + array.byteLength <= buffer.size);
         if (options.writeError?.(buffer)) throw new Error('simulated write failure');
-        log.writes.push({ buffer, floats: array.length });
+        log.writes.push({ buffer, offset, floats: array.length, values: array.slice() });
       },
       submit(commands) {
         assert.equal(commands.length, 1);
@@ -511,4 +511,84 @@ test('depth spare is transactional, bounded, and released on empty and loss', as
   assert.ok(log.depths.every(target => target.destroyed === 1), 'device loss releases both exactly once');
   renderer.dispose();
   assert.ok(log.depths.every(target => target.destroyed === 1));
+});
+
+test('bounded vertex mirroring uploads only the changing suffix of small meshes', async t => {
+  const { canvas, log } = fixture(t);
+  const n = TRIANGLE * 256;
+  const carrier = new Float32Array(n + 7);
+  const data = new Float32Array(carrier.buffer, 7 * 4, n).fill(0.25);
+  const renderer = await makeWebGpuRenderer(canvas, () => data);
+  const buffer = log.buffers.find(b => b.label === 'Radio preview vertices');
+  const writes = () => log.writes.filter(w => w.buffer === buffer);
+  const resident = new Float32Array(buffer.size / 4);
+  resident.set(writes().at(-1).values);
+  const before = log.submitted;
+  for (let i = 0; i < 64; i++) {
+    data.fill(i + 1, n - TRIANGLE);
+    assert.equal(renderer.replaceMesh(data), n / 9);
+    const write = writes().at(-1);
+    assert.equal(write.offset, (n - TRIANGLE) * 4);
+    assert.equal(write.floats, TRIANGLE);
+    resident.set(write.values, write.offset / 4);
+    assert.deepEqual(resident.subarray(0, n), data);
+    renderer.draw(uniforms(), 300, 150);
+  }
+  assert.equal(log.submitted - before, 64);
+  assert.equal(writes().slice(1).reduce((sum, w) => sum + w.floats, 0), 64 * TRIANGLE);
+
+  const oldWrites = writes().length;
+  renderer.replaceMesh(new Float32Array(data));
+  renderer.replaceMesh(data.subarray(0, n - TRIANGLE));
+  assert.equal(writes().length, oldWrites, 'same prefix and smaller draw needs no transfer');
+  renderer.draw(uniforms(), 300, 150);
+  assert.equal(log.passes.at(-1).count, (n - TRIANGLE) / 9);
+  renderer.replaceMesh(data);
+  assert.equal(writes().at(-1).floats, TRIANGLE, 'regrowth repopulates an untrusted old tail');
+  data[n - 2] = -0;
+  renderer.replaceMesh(data);
+  assert.equal(writes().at(-1).offset, (n - 2) * 4);
+  assert.equal(writes().at(-1).floats, 1);
+  assert.ok(Object.is(writes().at(-1).values[0], -0));
+  renderer.dispose();
+});
+
+test('vertex mirror leaves valid bytes on failed updates and drops on empty, large or shared sources', async t => {
+  let failWrite = false;
+  const { canvas, log } = fixture(t, {
+    writeError: buffer => failWrite && buffer.label === 'Radio preview vertices',
+  });
+  const small = mesh(2);
+  const renderer = await makeWebGpuRenderer(canvas, () => small);
+  const writes = () => log.writes.filter(w => w.buffer.label === 'Radio preview vertices');
+  small[TRIANGLE + 1] = 5;
+  failWrite = true;
+  assert.throws(() => renderer.replaceMesh(small), /simulated write failure/);
+  assert.equal(writes().length, 1);
+  assert.equal(renderer.count, 6);
+  failWrite = false;
+  renderer.replaceMesh(small);
+  assert.equal(writes().at(-1).offset, (TRIANGLE + 1) * 4);
+  assert.equal(writes().at(-1).floats, 1);
+  renderer.replaceMesh(mesh(0));
+  renderer.replaceMesh(small);
+  assert.equal(writes().at(-1).floats, small.length);
+  const big = mesh(Math.ceil(65_537 / TRIANGLE));
+  renderer.replaceMesh(big);
+  big[big.length - 1] = 3;
+  renderer.replaceMesh(big);
+  assert.equal(writes().at(-1).offset, 0);
+  assert.equal(writes().at(-1).floats, big.length);
+  renderer.replaceMesh(small);
+  assert.equal(writes().at(-1).floats, small.length);
+
+  const shared = new Float32Array(new SharedArrayBuffer(small.byteLength));
+  shared.set(small);
+  renderer.replaceMesh(shared);
+  renderer.replaceMesh(shared);
+  assert.equal(writes().at(-1).floats, shared.length);
+  assert.equal(writes().at(-2).floats, shared.length);
+  renderer.replaceMesh(small);
+  assert.equal(writes().at(-1).floats, small.length, 'shared source did not establish caller-owned mirror');
+  renderer.dispose();
 });

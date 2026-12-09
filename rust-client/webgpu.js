@@ -32,6 +32,9 @@ struct VertexOutput {
 
 
 const VERTEX_FLOATS = 9;
+const FLOAT_BYTES = Float32Array.BYTES_PER_ELEMENT;
+// CPU mirrors are only for small, fixed-size, non-shared upload sources.
+const MAX_MIRRORED_VERTEX_FLOATS = 65_536;
 const UNIFORM_FLOATS = 20;
 const STRIDE = VERTEX_FLOATS * Float32Array.BYTES_PER_ELEMENT;
 const UNIFORM_BYTES = UNIFORM_FLOATS * Float32Array.BYTES_PER_ELEMENT;
@@ -79,6 +82,8 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
   const candidateCamera = new Float32Array(UNIFORM_FLOATS);
   const uploadedCamera = new Float32Array(UNIFORM_FLOATS);
   let cameraUploaded = false;
+  let vertexMirror;
+  let mirroredFloats = 0;
   let capacity = 0;
   let count = 0;
   let maxBytes = 0;
@@ -104,6 +109,8 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
     if (oldContext) cleanup(() => oldContext.unconfigure());
     retire(oldDepth);
     retire(oldSpareDepth);
+    vertexMirror = undefined;
+    mirroredFloats = 0;
     retire(oldVertices);
     retire(oldUniforms);
     retire(oldDevice);
@@ -138,15 +145,31 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
     if (mesh.byteLength > maxBytes) {
       throw new RangeError('WebGPU mesh exceeds the display upload budget.');
     }
+    const needed = mesh.byteLength;
+    const mirrorEligible = mesh.length <= MAX_MIRRORED_VERTEX_FLOATS
+      && mesh.buffer instanceof ArrayBuffer && !mesh.buffer.resizable;
+    const canCompare = mirrorEligible && needed <= capacity && vertexMirror !== undefined;
+    let first = canCompare ? mesh.length : 0;
+    let end = canCompare ? 0 : mesh.length;
     for (let i = 0; i < mesh.length; i++) {
-      if (!Number.isFinite(mesh[i])) throw new TypeError('WebGPU mesh contains a non-finite vertex.');
+      const value = mesh[i];
+      if (!Number.isFinite(value)) throw new TypeError('WebGPU mesh contains a non-finite vertex.');
+      if (canCompare && (i >= mirroredFloats || !Object.is(value, vertexMirror[i]))) {
+        first = Math.min(first, i);
+        end = i + 1;
+      }
     }
     if (mesh.length === 0) {
       count = 0; // Never write, allocate or bind a zero-byte vertex buffer.
+      vertexMirror = undefined;
+      mirroredFloats = 0;
       return count;
     }
 
-    const needed = mesh.byteLength;
+    const nextMirror = mirrorEligible
+      ? (vertexMirror && vertexMirror.length >= mesh.length ? vertexMirror : new Float32Array(mesh.length))
+      : undefined;
+    let changed;
     if (needed > capacity) {
       const size = Math.min(maxBytes, 2 ** Math.ceil(Math.log2(needed)));
       const replacement = device.createBuffer({
@@ -164,9 +187,18 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
       vertexBuffer = replacement;
       capacity = size;
       retire(previous);
-    } else {
-      device.queue.writeBuffer(vertexBuffer, 0, mesh);
+    } else if (first < end) {
+      // Narrow the typed view before passing it across WebGPU's copy boundary.
+      changed = first === 0 && end === mesh.length ? mesh
+        : new Float32Array(mesh.buffer, mesh.byteOffset + first * FLOAT_BYTES, end - first);
+      device.queue.writeBuffer(vertexBuffer, first * FLOAT_BYTES, changed);
     }
+    if (nextMirror) {
+      if (!canCompare || nextMirror !== vertexMirror) nextMirror.set(mesh);
+      else if (changed) nextMirror.set(changed, first);
+    }
+    vertexMirror = nextMirror;
+    mirroredFloats = nextMirror ? mesh.length : 0;
     count = mesh.length / VERTEX_FLOATS;
     return count;
   }
