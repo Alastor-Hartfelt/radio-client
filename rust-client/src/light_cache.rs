@@ -558,6 +558,29 @@ mod tests {
     }
 
     #[test]
+    fn repeated_section_data_does_not_mask_a_neighboring_layer_change() {
+        let mut cache = LightCache::new(layout(-32, 32), 2).unwrap();
+        let sky = [0xff; LIGHT_BYTES_PER_SECTION];
+        let lower_block = [0x33; LIGHT_BYTES_PER_SECTION];
+        let brighter_block = [0x88; LIGHT_BYTES_PER_SECTION];
+        let mut delta = unchanged();
+        // First regular section with sky and block data. An explicit empty
+        // padding section is a third change even if its sampled level is zero.
+        delta.sky[1] = LightSection::Data(&sky);
+        delta.block[1] = LightSection::Data(&lower_block);
+        delta.block[0] = LightSection::Empty;
+        assert_eq!(cache.apply(COLUMN, &delta), Ok(3));
+        assert_eq!(cache.apply(COLUMN, &delta), Ok(0));
+        assert_eq!(cache.apply(COLUMN, &unchanged()), Ok(0));
+
+        delta.block[1] = LightSection::Data(&brighter_block);
+        assert_eq!(cache.apply(COLUMN, &delta), Ok(1));
+        assert_eq!(cache.light_at(-15, -32, -16), LightSample { sky: Some(15), block: Some(8) });
+        assert_eq!(cache.section(COLUMN, -3, LightLayer::Block), LightSection::Empty);
+        assert_eq!(cache.apply(COLUMN, &delta), Ok(0));
+    }
+
+    #[test]
     fn malformed_or_unadmitted_columns_leave_existing_light_unchanged() {
         assert!(matches!(
             LightCache::new(layout(-32, 32), 0),
