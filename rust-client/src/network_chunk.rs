@@ -428,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_thin_blocks_survive_every_authoritative_moisture_update() {
+    fn strict_shape_states_survive_authoritative_raw_updates_and_reject_forged_tags() {
         use crate::{
             block_updates::{decode_block_update, BlockUpdateError},
             protocol::encode_varint,
@@ -457,7 +457,7 @@ mod tests {
             .insert(NetworkChunk::decode(&column(1), layout, 1).unwrap())
             .unwrap();
         let at = [3, 4, 5];
-        for raw in (5_319..=5_326).chain([14_815]) {
+        for raw in (5_319..=5_326).chain([14_815, 562, 27_161]).chain(7_098..=7_113) {
             let mut chunk = NetworkChunk::decode(&column(raw), layout, 1).unwrap();
             assert_eq!(chunk.world.block(3, 4, 5), raw);
             let mutation = decode_block_update(&update(raw)).unwrap();
@@ -488,7 +488,7 @@ mod tests {
             );
             assert_eq!(cache.world().block(3, 4, 5), raw);
         }
-        for raw in [562, 5_318, 5_327, 6_927, 14_814, 14_816] {
+        for raw in [86, 5_318, 5_327, 6_927, 8_300, 11_460, 14_814, 14_816] {
             assert!(matches!(
                 NetworkChunk::decode(&column(raw), layout, 1),
                 Err(NetworkChunkError::Projection(TerrainViewError::UnknownState { state, .. })) if state == raw

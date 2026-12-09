@@ -287,9 +287,9 @@ mod tests {
             assert!(is_verified_projected_state(state));
             assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | state), None);
         }
-        // Glass, ice, and neighboring non-shapes remain outside this
-        // narrow strict slice.
-        for state in [562, 5_318, 5_327, 6_927, 14_814, 14_816] {
+        // Panes, fluids, ice and neighboring non-shapes remain outside the
+        // framed cubic glass and verified thin-state slice.
+        for state in [86, 5_318, 5_327, 6_927, 8_300, 11_460, 14_814, 14_816] {
             assert_eq!(network_preview_voxel(state), None);
             assert!(!is_verified_projected_state(state));
             let tagged =
@@ -313,7 +313,7 @@ mod tests {
             assert_eq!(unverified_raw_state(projected), Some(raw));
             assert_eq!(network_preview_voxel_with_policy(projected, policy), None);
         }
-        for raw in [0, 1, 8, 9, 10, 13_398, 15_292, 15_293] {
+        for raw in [0, 1, 8, 9, 10, 562, 13_398, 15_292, 15_293, 27_161].into_iter().chain(7_098..=7_113) {
             let projected = network_preview_voxel_with_policy(raw, policy).unwrap();
             assert_eq!(Some(projected), network_preview_voxel(raw));
             assert_eq!(unverified_raw_state(projected.world_state()), None);
