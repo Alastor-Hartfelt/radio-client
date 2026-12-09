@@ -9,6 +9,7 @@ use web_sys::{Document, Element, Event, EventTarget, KeyboardEvent, PointerEvent
 const PANEL_ID: &str = "fixture-touch-controls";
 const MAX_POINTERS: usize = 10;
 const MAX_DOOR_TAP_DRAG_PX: i32 = 10;
+const MAX_PREVIEW_JUMP_DRAG_PX: u32 = 10;
 const CSS: &str = r#"
 #fixture-touch-controls {
     position:fixed; z-index:10; box-sizing:border-box;
@@ -39,6 +40,12 @@ const CSS: &str = r#"
 #fixture-touch-controls[data-mode="readonly-preview"] {
     position:static; z-index:auto; justify-content:center; margin-block-start:.75rem;
     --fixture-control-size:clamp(44px, 14vw, 56px);
+}
+#fixture-touch-controls[data-mode="readonly-preview"] #fixture-touch-jump {
+    margin-inline-start:clamp(.5rem, 3vw, .9rem);
+    align-self:center;
+    min-width:var(--fixture-control-size);
+    font-size:.95rem;
 }
 "#;
 
@@ -82,11 +89,143 @@ impl DoorPress {
     }
 
     fn within_drag_limit(self, event: &PointerEvent) -> bool {
+        self.within_limit(event, MAX_DOOR_TAP_DRAG_PX as u32)
+    }
+
+    fn within_limit(self, event: &PointerEvent, limit: u32) -> bool {
         let dx = event.client_x().abs_diff(self.origin[0]);
         let dy = event.client_y().abs_diff(self.origin[1]);
-        let limit = MAX_DOOR_TAP_DRAG_PX as u32;
         dx <= limit && dy <= limit && dx * dx + dy * dy <= limit * limit
     }
+}
+
+#[derive(Default)]
+struct PreviewJumpInput {
+    ready: bool,
+    retired: bool,
+    press: Option<DoorPress>,
+    completed: bool,
+    cancel_unlaunched: bool,
+}
+
+struct PreviewJumpButton {
+    button: Element,
+    state: RefCell<PreviewJumpInput>,
+}
+
+impl PreviewJumpButton {
+    fn refresh(&self) {
+        let state = self.state.borrow();
+        let held = if state.press.is_some() {
+            "true"
+        } else {
+            "false"
+        };
+        if self.button.get_attribute("data-held").as_deref() != Some(held) {
+            let _ = self.button.set_attribute("data-held", held);
+        }
+        if state.ready && self.button.has_attribute("disabled") {
+            let _ = self.button.remove_attribute("disabled");
+        } else if !state.ready && !self.button.has_attribute("disabled") {
+            let _ = self.button.set_attribute("disabled", "");
+        }
+    }
+
+    // Release only our exact contact. Do not mutate another control's capture.
+    fn invalidate(&self, disable: bool) {
+        let old = {
+            let mut state = self.state.borrow_mut();
+            if disable {
+                state.ready = false;
+            }
+            state.completed = false;
+            state.cancel_unlaunched = true;
+            state.press.take()
+        };
+        if let Some(press) = old {
+            if self.button.has_pointer_capture(press.pointer) {
+                let _ = self.button.release_pointer_capture(press.pointer);
+            }
+        }
+        self.refresh();
+    }
+
+    fn set_ready(&self, ready: bool) -> bool {
+        let ready = ready && !self.state.borrow().retired;
+        if ready {
+            if !self.state.borrow().ready {
+                self.state.borrow_mut().ready = true;
+                self.refresh();
+            }
+        } else if self.state.borrow().ready {
+            self.invalidate(true);
+        }
+        ready
+    }
+
+    fn begin(&self, pointer: i32, origin: [i32; 2]) -> bool {
+        {
+            let state = self.state.borrow();
+            if !state.ready || state.press.is_some() || state.completed {
+                return false;
+            }
+        }
+        if self.button.set_pointer_capture(pointer).is_err() {
+            return false;
+        }
+        self.state.borrow_mut().press = Some(DoorPress { pointer, origin });
+        self.refresh();
+        true
+    }
+
+    fn owns(&self, event: &PointerEvent) -> bool {
+        self.state
+            .borrow()
+            .press
+            .is_some_and(|press| press.matches(event))
+    }
+
+    fn valid_contact(&self, doc: &Document, canvas: &Element, event: &PointerEvent) -> bool {
+        let state = self.state.borrow();
+        state.ready
+            && state.press.is_some_and(|press| {
+                press.matches(event) && press.within_limit(event, MAX_PREVIEW_JUMP_DRAG_PX)
+            })
+            && preview_focus(doc, canvas)
+            && self.button.has_pointer_capture(event.pointer_id())
+            && hit_button(doc, &self.button, event)
+    }
+
+    fn finish(&self, complete: bool) {
+        let press = {
+            let mut state = self.state.borrow_mut();
+            state.completed = complete;
+            state.press.take()
+        };
+        if let Some(press) = press {
+            if self.button.has_pointer_capture(press.pointer) {
+                let _ = self.button.release_pointer_capture(press.pointer);
+            }
+        }
+        self.refresh();
+    }
+}
+
+fn preview_focus(doc: &Document, canvas: &Element) -> bool {
+    !doc.hidden()
+        && doc.has_focus().unwrap_or(false)
+        && canvas.is_connected()
+        && doc
+            .get_element_by_id("game")
+            .is_some_and(|owned| owned.is_same_node(Some(canvas.as_ref())))
+        && doc
+            .active_element()
+            .is_some_and(|active| active.is_same_node(Some(canvas.as_ref())))
+}
+
+fn hit_button(doc: &Document, button: &Element, event: &PointerEvent) -> bool {
+    doc.element_from_point(event.client_x() as f32, event.client_y() as f32)
+        .is_some_and(|element| element.is_same_node(Some(button.as_ref())))
 }
 
 struct State {
@@ -111,6 +250,7 @@ struct Contents {
     state: RefCell<State>,
     panel: Element,
     buttons: [Option<Element>; BUTTONS.len()],
+    preview_jump: Option<PreviewJumpButton>,
 }
 
 impl Contents {
@@ -127,6 +267,9 @@ impl Contents {
     }
 
     fn clear(&self) {
+        if let Some(jump) = &self.preview_jump {
+            jump.invalidate(true);
+        }
         let (pointers, door_press) = {
             let mut state = self.state.borrow_mut();
             state.keys.fill(0);
@@ -177,12 +320,47 @@ impl TouchInput {
         state.enabled && std::mem::take(&mut state.door_use_pending)
     }
 
+    pub(crate) fn set_preview_jump_ready(&self, ready: bool, viewport: [f64; 2]) -> bool {
+        self.0.preview_jump.as_ref().is_some_and(|jump| {
+            let visible = ready && {
+                let bounds = jump.button.get_bounding_client_rect();
+                jump.button.is_connected()
+                    && bounds.width() >= 40.0
+                    && bounds.height() >= 40.0
+                    && bounds.left() >= 0.0
+                    && bounds.top() >= 0.0
+                    && bounds.right() <= viewport[0]
+                    && bounds.bottom() <= viewport[1]
+            };
+            jump.set_ready(visible)
+        })
+    }
+
+    /// Consume a completed press/release edge, and discard any prior unlaunched
+    /// edge suspended in physics when a new real contact or cancellation began.
+    pub(crate) fn take_preview_jump(&self) -> (bool, bool) {
+        self.0.preview_jump.as_ref().map_or((false, false), |jump| {
+            let mut state = jump.state.borrow_mut();
+            let completed = std::mem::take(&mut state.completed);
+            let cancel_unlaunched = std::mem::take(&mut state.cancel_unlaunched);
+            (state.ready && completed, cancel_unlaunched)
+        })
+    }
+
+    pub(crate) fn retire_preview_jump(&self) {
+        if let Some(jump) = &self.0.preview_jump {
+            jump.state.borrow_mut().retired = true;
+            jump.invalidate(true);
+        }
+    }
+
     pub(crate) fn clear(&self) {
         self.0.clear();
     }
 
     pub(crate) fn disconnect(&self) {
         self.0.state.borrow_mut().enabled = false;
+        self.retire_preview_jump();
         self.clear();
         let _ = self.0.panel.set_attribute("data-state", "disconnected");
         for button in self.0.buttons.iter().flatten() {
@@ -195,12 +373,22 @@ struct Listener {
     target: EventTarget,
     name: &'static str,
     callback: Closure<dyn FnMut(JsValue)>,
+    capture: bool,
 }
 
 impl Listener {
     fn install<E: JsCast + 'static>(
         target: &EventTarget,
         name: &'static str,
+        f: impl FnMut(E) + 'static,
+    ) -> Result<Self, JsValue> {
+        Self::install_at(target, name, false, f)
+    }
+
+    fn install_at<E: JsCast + 'static>(
+        target: &EventTarget,
+        name: &'static str,
+        capture: bool,
         mut f: impl FnMut(E) + 'static,
     ) -> Result<Self, JsValue> {
         let callback = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
@@ -208,20 +396,27 @@ impl Listener {
                 f(event);
             }
         });
-        target.add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())?;
+        target.add_event_listener_with_callback_and_bool(
+            name,
+            callback.as_ref().unchecked_ref(),
+            capture,
+        )?;
         Ok(Self {
             target: target.clone(),
             name,
             callback,
+            capture,
         })
     }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = self
-            .target
-            .remove_event_listener_with_callback(self.name, self.callback.as_ref().unchecked_ref());
+        let _ = self.target.remove_event_listener_with_callback_and_bool(
+            self.name,
+            self.callback.as_ref().unchecked_ref(),
+            self.capture,
+        );
     }
 }
 
@@ -256,7 +451,7 @@ impl TouchControls {
         Self::mount_mode(parent, MountMode::Door)
     }
 
-    /// The Local Preview mount has no route or input beyond directional touch.
+    /// Read-only Local Preview has four held directions and an isolated jump tap.
     pub(crate) fn mount_readonly_preview(parent: &Element) -> Result<Self, JsValue> {
         Self::mount_mode(parent, MountMode::ReadonlyPreview)
     }
@@ -269,10 +464,14 @@ impl TouchControls {
         let window = document
             .default_view()
             .ok_or_else(|| JsValue::from_str("touch controls require a window"))?;
-        if touch_only && !document.get_element_by_id("local-preview-touch")
-            .is_some_and(|mount| mount.is_same_node(Some(parent.as_ref())))
+        if touch_only
+            && !document
+                .get_element_by_id("local-preview-touch")
+                .is_some_and(|mount| mount.is_same_node(Some(parent.as_ref())))
         {
-            return Err(JsValue::from_str("read-only touch controls require the Local Preview mount"));
+            return Err(JsValue::from_str(
+                "read-only touch controls require the Local Preview mount",
+            ));
         }
         if document.get_element_by_id(PANEL_ID).is_some() {
             return Err(JsValue::from_str(
@@ -321,6 +520,25 @@ impl TouchControls {
             buttons[action as usize] = Some(button);
         }
 
+        let preview_jump = if touch_only {
+            let button = document.create_element("button")?;
+            button.set_id("fixture-touch-jump");
+            button.set_attribute("type", "button")?;
+            button.set_attribute("data-action", "jump")?;
+            button.set_attribute("aria-label", "Jump")?;
+            button.set_attribute("tabindex", "-1")?;
+            button.set_attribute("disabled", "")?;
+            button.set_attribute("data-held", "false")?;
+            button.set_text_content(Some("Jump"));
+            panel.append_child(&button)?;
+            Some(PreviewJumpButton {
+                button,
+                state: RefCell::new(PreviewJumpInput::default()),
+            })
+        } else {
+            None
+        };
+
         let contents = Rc::new(Contents {
             state: RefCell::new(State {
                 enabled: true,
@@ -331,6 +549,7 @@ impl TouchControls {
             }),
             panel,
             buttons,
+            preview_jump,
         });
         contents.refresh();
         let mut control = Self {
@@ -345,6 +564,12 @@ impl TouchControls {
                     control.attach_button(action, &button, touch_only)?;
                 }
             }
+        }
+        if touch_only {
+            let canvas = document
+                .get_element_by_id("game")
+                .ok_or_else(|| JsValue::from_str("touch jump requires the Local Preview canvas"))?;
+            control.attach_preview_jump(&document, &window, &canvas)?;
         }
         for event in ["blur", "pagehide"] {
             let input = control.handle();
@@ -371,6 +596,132 @@ impl TouchControls {
 
     pub(crate) fn handle(&self) -> TouchInput {
         self.input.clone()
+    }
+
+    fn attach_preview_jump(
+        &mut self,
+        document: &Document,
+        window: &web_sys::Window,
+        canvas: &Element,
+    ) -> Result<(), JsValue> {
+        let button = self.input.0.preview_jump.as_ref().unwrap().button.clone();
+        // Capture before D-pad/canvas handlers can stop propagation. Any new
+        // trusted touch cancels a prior press or unlaunched edge. Never capture
+        // or suppress that event here; the Jump target separately owns only
+        // the primary contact of an otherwise empty touch sequence.
+        let input = self.handle();
+        self.listeners.push(Listener::install_at(
+            window.as_ref(),
+            "pointerdown",
+            true,
+            move |event: PointerEvent| {
+                if event.is_trusted() && event.pointer_type() == "touch" {
+                    input.0.preview_jump.as_ref().unwrap().invalidate(false);
+                }
+            },
+        )?);
+
+        let input = self.handle();
+        let doc = document.clone();
+        let checked_canvas = canvas.clone();
+        self.listeners.push(Listener::install(
+            button.as_ref(),
+            "pointerdown",
+            move |event: PointerEvent| {
+                let jump = input.0.preview_jump.as_ref().unwrap();
+                if event.is_trusted()
+                    && event.pointer_type() == "touch"
+                    && event.is_primary()
+                    && event.button() == 0
+                    && event.buttons() == 1
+                    && preview_focus(&doc, &checked_canvas)
+                    && hit_button(&doc, &jump.button, &event)
+                    && !input.sample().active
+                    && jump.begin(event.pointer_id(), [event.client_x(), event.client_y()])
+                {
+                    event.prevent_default();
+                    event.stop_propagation();
+                }
+            },
+        )?);
+
+        let input = self.handle();
+        let doc = document.clone();
+        let checked_canvas = canvas.clone();
+        self.listeners.push(Listener::install(
+            button.as_ref(),
+            "pointermove",
+            move |event: PointerEvent| {
+                let jump = input.0.preview_jump.as_ref().unwrap();
+                if event.is_trusted()
+                    && event.pointer_type() == "touch"
+                    && jump.owns(&event)
+                    && (!event.is_primary()
+                        || event.buttons() != 1
+                        || !jump.valid_contact(&doc, &checked_canvas, &event))
+                {
+                    jump.invalidate(false);
+                }
+            },
+        )?);
+
+        let input = self.handle();
+        let doc = document.clone();
+        let checked_canvas = canvas.clone();
+        self.listeners.push(Listener::install(
+            button.as_ref(),
+            "pointerup",
+            move |event: PointerEvent| {
+                let jump = input.0.preview_jump.as_ref().unwrap();
+                if !event.is_trusted() || event.pointer_type() != "touch" || !jump.owns(&event) {
+                    return;
+                }
+                let complete = event.is_primary()
+                    && event.button() == 0
+                    && event.buttons() == 0
+                    && jump.valid_contact(&doc, &checked_canvas, &event)
+                    && !input.sample().active;
+                jump.finish(complete);
+                event.prevent_default();
+                event.stop_propagation();
+            },
+        )?);
+
+        for name in ["pointercancel", "lostpointercapture"] {
+            let input = self.handle();
+            self.listeners.push(Listener::install(
+                button.as_ref(),
+                name,
+                move |event: PointerEvent| {
+                    let jump = input.0.preview_jump.as_ref().unwrap();
+                    if event.is_trusted() && event.pointer_type() == "touch" && jump.owns(&event) {
+                        jump.invalidate(false);
+                    }
+                },
+            )?);
+        }
+
+        let input = self.handle();
+        self.listeners.push(Listener::install(
+            canvas.as_ref(),
+            "blur",
+            move |event: Event| {
+                if event.is_trusted() {
+                    input.0.preview_jump.as_ref().unwrap().invalidate(true);
+                }
+            },
+        )?);
+        for name in ["click", "contextmenu"] {
+            self.listeners.push(Listener::install(
+                button.as_ref(),
+                name,
+                move |event: Event| {
+                    event.prevent_default();
+                    event.stop_propagation();
+                },
+            )?);
+        }
+        Ok(())
     }
 
     fn attach_door_button(&mut self, document: &Document, button: &Element) -> Result<(), JsValue> {
@@ -515,7 +866,8 @@ impl TouchControls {
             button.as_ref(),
             "pointerdown",
             move |event: PointerEvent| {
-                if !event.is_trusted() || event.button() != 0
+                if !event.is_trusted()
+                    || event.button() != 0
                     || (touch_only && (event.pointer_type() != "touch" || event.buttons() != 1))
                 {
                     return;
