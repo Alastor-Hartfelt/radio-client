@@ -577,6 +577,18 @@ impl Probe {
             .then_some(world.motion_epoch)
     }
 
+    fn check_extended_craft_lifetime(&self) -> Result<(), JsValue> {
+        let Some(lifetime) = self.craft_lifetime.as_ref().filter(|lifetime| lifetime.extended()) else {
+            return Ok(());
+        };
+        let now = self.window.performance().map_or(f64::NAN, |clock| clock.now());
+        if lifetime.allows_extended(now, self.craft_epoch(false)) {
+            Ok(())
+        } else {
+            Err(JsValue::from_str("Local Craft lifetime expired or lost its live world"))
+        }
+    }
+
     fn leave_preview(&mut self, owner: &Weak<RefCell<Self>>) {
         if self.done || self.direct_preview_leaving != Some(false) {
             return;
@@ -2256,6 +2268,7 @@ impl Probe {
         if !self.opened {
             return Err(JsValue::from_str("login fixture sent data before opening"));
         }
+        self.check_extended_craft_lifetime()?;
         let source = event
             .data()
             .dyn_into::<ArrayBuffer>()
@@ -2293,6 +2306,9 @@ impl Probe {
                 }
                 let heartbeat_sent = direct.take_play_keep_alive_reply();
                 self.update_live(probe)?;
+                // The authority just accepted may retire the world that earned
+                // extra time. Never carry that deadline to a replacement world.
+                self.check_extended_craft_lifetime()?;
                 if heartbeat_sent && self.direct_observation.is_some() {
                     let mark = self.direct_draw_mark();
                     if let Some(observation) = &mut self.direct_observation {
