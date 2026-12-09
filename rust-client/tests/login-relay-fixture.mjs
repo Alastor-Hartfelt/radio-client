@@ -206,6 +206,8 @@ try {
   for (let attempt = 0; attempt < 2; ++attempt) {
     const livePage = await browser.newPage();
     livePage.on('pageerror', error => pageErrors.push(error.message));
+    const offOrigin = [];
+    livePage.on('request', request => { if (!request.url().startsWith(origin + '/')) offOrigin.push(request.url()); });
     await livePage.goto(origin);
     await livePage.evaluate(async url => {
       const bindings = await import('/pkg/radio_rust_web.js');
@@ -217,6 +219,32 @@ try {
       null, { timeout: 4500 });
     const active = seen.get(livePath);
     const liveCanvas = livePage.locator('#game');
+    const hotbar = livePage.locator('#fixture-hotbar');
+    await livePage.waitForFunction(() => document.querySelector('#fixture-hotbar')?.textContent.includes('item 9 ×3'),
+      null, { timeout: 3500 });
+    await liveCanvas.focus();
+    await livePage.keyboard.press('2');
+    await livePage.waitForFunction(() => {
+      const bar = document.querySelector('#fixture-hotbar');
+      return bar?.dataset.selected === '2' && bar.textContent.includes('[2: item 9 ×2]');
+    }, null, { timeout: 3500 });
+    assert.deepEqual(active.peer.selections, [1]);
+    assert.equal(await hotbar.getAttribute('data-selected'), '2');
+    assert.equal(active.peer.packDeclines, 1);
+    assert.equal(active.peer.playTokenPongs, 1);
+    assert.deepEqual(offOrigin, [], 'pack decline must not fetch the offered URL');
+
+    const bright = PNG.sync.read(await liveCanvas.screenshot());
+    const lightRevision = Number(await liveCanvas.getAttribute('data-terrain-revision'));
+    active.peer.ambient(2);
+    await livePage.waitForFunction(revision => Number(document.querySelector('#game').dataset.terrainRevision) > revision,
+      lightRevision, { timeout: 3500 });
+    const dim = PNG.sync.read(await liveCanvas.screenshot());
+    let darker = 0;
+    for (let i = 0; i < bright.data.length; i += 4) {
+      if (bright.data[i] > dim.data[i] + 12 && bright.data[i + 1] > dim.data[i + 1] + 12) darker++;
+    }
+    assert.ok(darker > 100, 'server light delta must visibly darken rendered terrain');
     await liveCanvas.focus();
     await livePage.keyboard.down('w');
     try {
@@ -260,7 +288,7 @@ try {
     assert.deepEqual(peerErrors, []);
     await livePage.close();
   }
-  console.log('Chromium/WASM exchanged live loopback movement and keepalives, sent a block action, crossed the server-opened wall, acknowledged chunk batches, and reconnected.');
+  console.log('Chromium/WASM exchanged live loopback movement and keepalives, sent a block action, crossed the server-opened wall, acknowledged chunk batches, applied a light delta, verified hotbar and pack refusal, and reconnected.');
   assert.deepEqual(pageErrors, [], 'uncaught browser errors');
   console.log('Chromium/WASM passed synthetic protocol-776 login and configuration (compression, split/coalesced frames, and explicit failures).');
 } finally {

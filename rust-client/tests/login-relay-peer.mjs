@@ -140,6 +140,23 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
   let chunkAcks = 0;
   let gapOpened = false;
   let swung = 0;
+  let packDeclines = 0;
+  let playTokenPongs = 0;
+  const selections = [];
+  const packId = Buffer.alloc(16, 0x19);
+  const playPing = Buffer.from([0x3d, 0xff, 0x80, 0x12, 0x34]);
+  function hotbar() {
+    const items = Array.from({ length: 46 }, (_, i) =>
+      i === 36 ? Buffer.from([2, 1, 0, 0]) :
+      i === 37 ? Buffer.from([3, 9, 0, 0]) : Buffer.from([0]));
+    return Buffer.concat([Buffer.from([0x12, 0, 1, items.length]), ...items, Buffer.from([0])]);
+  }
+  function ambient(level) {
+    const withBlockSection = Buffer.from([1, 0, 0, 0, 0, 0, 0, 0, 2]);
+    const body = Buffer.concat([Buffer.from([0x30, 0, 0, 0]), withBlockSection,
+      Buffer.from([0, 0, 0, 1]), varint(2048), Buffer.alloc(2048, level * 17)]);
+    send(packet(body, threshold));
+  }
   const actions = [];
 
   const blockPos = (x, y, z) => {
@@ -172,7 +189,26 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
   }
 
   function handle(body) {
+    if (live && trace.at(-1) === 'client-info' && body[0] === 0x06) {
+      assert.deepEqual(body, Buffer.concat([Buffer.from([6]), packId, Buffer.from([1])]));
+      ++packDeclines;
+      return;
+    }
     if (live && trace.at(-1) === 'play-spawn-position') {
+      if (body[0] === 0x35) {
+        assert.deepEqual(body, Buffer.from([0x35, 0, 1]));
+        selections.push(1);
+        send(Buffer.concat([
+          packet(Buffer.from([0x69, 1]), threshold),
+          packet(Buffer.from([0x14, 0, 2, 0, 37, 2, 9, 0, 0]), threshold),
+        ]));
+        return;
+      }
+      if (body[0] === 0x2d) {
+        assert.deepEqual(body.subarray(1), playPing.subarray(1));
+        ++playTokenPongs;
+        return;
+      }
       if (body[0] === 0x0b) {
         assert.equal(body.length, 5);
         assert.equal(body.readFloatBE(1), 4);
@@ -253,6 +289,10 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
       case 3:
         assert.deepEqual(body, Buffer.from('0005656e5f75730800017f01000000', 'hex'), 'client preferences');
         trace.push('client-info');
+        if (live) {
+          const offer = Buffer.concat([Buffer.from([9]), packId, string('https://radio-fixture.invalid/test.zip'), Buffer.from([0, 0, 0])]);
+          send(packet(offer, threshold));
+        }
         // Three distinct configuration packets, coalesced over two WebSocket messages.
         // At threshold 8, the known packs and Keep Alive compress, but Ping does not.
         {
@@ -319,7 +359,8 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
           packet(Buffer.from([0x5f, 8]), threshold),
         ]));
         if (terrain) sendChunk();
-        if (live) send(packet(keepAlivePlay, threshold));
+        if (live) send(Buffer.concat([packet(keepAlivePlay, threshold), packet(playPing, threshold),
+          packet(hotbar(), threshold), packet(Buffer.from([0x69, 0]), threshold)]));
         break;
       default:
         assert.fail('unexpected packet after leaving configuration');
@@ -332,6 +373,10 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
     actions,
     get chunkAcks() { return chunkAcks; },
     get swung() { return swung; },
+    get packDeclines() { return packDeclines; },
+    get playTokenPongs() { return playTokenPongs; },
+    selections,
+    ambient,
     get playPongs() { return playPongs; },
     forget() { send(packet(Buffer.concat([Buffer.from([0x25]), Buffer.alloc(8)]), threshold)); },
     resend() { sendChunk(); },
