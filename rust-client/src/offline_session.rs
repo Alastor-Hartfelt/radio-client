@@ -856,10 +856,8 @@ impl OfflineSession {
         hit: BlockHit,
         raw_state: u32,
     ) -> Result<Vec<u8>, SessionError> {
-        // mc26-data v0.262.2 blocks.json: crafting_table has one state, 5310.
-        const CRAFTING_TABLE_STATE: u32 = 5310;
         if !self.fixture_table_can_request()
-            || raw_state != CRAFTING_TABLE_STATE
+            || raw_state != crate::block_registry::CRAFTING_TABLE_STATE
             || hit.inside_block
             || hit.world_border
         {
