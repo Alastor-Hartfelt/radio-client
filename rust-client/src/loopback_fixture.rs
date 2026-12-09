@@ -26,7 +26,11 @@ pub(crate) fn craft_target_from_href(href: &str) -> Option<String> {
     fixed_page_target(href, "/local-craft.html", "/local-direct-craft")
 }
 
-// Paths come only from the two wrappers above, never from browser input.
+pub(crate) fn door_target_from_href(href: &str) -> Option<String> {
+    fixed_page_target(href, "/local-door.html", "/local-direct-door")
+}
+
+// Fixed page and socket paths come only from wrappers, never from browser input.
 fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
     let raw_port = href.strip_prefix("http://127.0.0.1:")?.strip_suffix(page)?;
     let port = raw_port.parse::<u16>().ok()?;
@@ -84,6 +88,30 @@ mod tests {
             "http://127.0.0.1:41767/local-craft.html#other",
         ] {
             assert_eq!(craft_target_from_href(href), None, "{href}");
+        }
+    }
+
+    #[test]
+    fn door_page_routes_to_its_own_fixed_same_origin_peer() {
+        let exact = "http://127.0.0.1:41767/local-door.html";
+        assert_eq!(door_target_from_href(exact).as_deref(), Some("ws://127.0.0.1:41767/local-direct-door"));
+        assert_eq!(combined_target_from_href(exact), None);
+        assert_eq!(craft_target_from_href(exact), None);
+        for href in [
+            "http://127.0.0.1/local-door.html",
+            "http://127.0.0.1:0/local-door.html",
+            "http://127.0.0.1:+1/local-door.html",
+            "http://127.0.0.1:01/local-door.html",
+            "http://127.0.0.1:65536/local-door.html",
+            "http://localhost:41767/local-door.html",
+            "https://127.0.0.1:41767/local-door.html",
+            "http://127.0.0.1:41767/local-play.html",
+            "http://127.0.0.1:41767/local-craft.html",
+            "http://127.0.0.1:41767/x/local-door.html",
+            "http://127.0.0.1:41767/local-door.html?port=41768",
+            "http://127.0.0.1:41767/local-door.html#door",
+        ] {
+            assert_eq!(door_target_from_href(href), None, "{href}");
         }
     }
 
