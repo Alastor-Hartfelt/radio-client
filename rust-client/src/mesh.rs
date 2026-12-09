@@ -216,6 +216,20 @@ mod tests {
     use crate::geometry::triangles;
 
     #[test]
+    fn foliage_keeps_a_cross_chunk_opaque_background_and_merges_cutout_seams() {
+        let mut w = World::default();
+        w.set_block(15, 1, 2, 5);
+        w.set_block(16, 1, 2, 255);
+        w.set_block(17, 1, 2, 395);
+        let stone = mesh_section(&w, [0, 0, 0]);
+        assert!(stone.iter().any(|face| face.face.direction == 0));
+        let leaves = mesh_section(&w, [1, 0, 0]);
+        assert_eq!(leaves.len(), 9);
+        assert!(leaves.iter().all(|face| face.surface() == FaceSurface::LeafCutout));
+        assert!(!leaves.iter().any(|face| face.face.position[0] == 16 && face.face.direction <= 1));
+    }
+
+    #[test]
     fn framed_glass_keeps_opaque_wall_faces_and_culls_internal_glass_faces() {
         let mut w = World::default();
         w.set_block(15, 2, 2, 5);
