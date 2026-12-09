@@ -604,6 +604,23 @@ mod tests {
     }
 
     #[test]
+    fn frame_geometry_budget_uses_emitted_quads_not_solid_face_count() {
+        let mut world = World::default();
+        for y in 0..32 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    if (x + y + z) % 2 == 0 {
+                        world.set_block(x, y, z, 562);
+                    }
+                }
+            }
+        }
+        let one = network_vertices(&world, None, [0, 0], 0, 1).unwrap();
+        assert_eq!(one.len(), 2048 * 6 * 4 * 6 * 9);
+        assert!(network_vertices(&world, None, [0, 0], 0, 2).is_none());
+    }
+
+    #[test]
     fn network_vertex_stream_keeps_placeholder_identifiable_without_changing_palette() {
         let mut world = World::default();
         world.set_block(2, 0, 2, 2); // local soil, not raw 26.2 state 2

@@ -158,6 +158,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn see_through_glass_is_selected_at_the_outer_face_and_stops_a_walk() {
+        use crate::voxel_collision::{move_horizontal_loaded, EYE_HEIGHT};
+        let mut world = World::default();
+        for y in [0, 1] { world.set_block(0, y, 0, 562); }
+        world.set_block(0, 1, -1, 5);
+        let viewer = [0.5, EYE_HEIGHT, 2.5];
+        let before = target(&world, viewer, [0.0, 0.0, -1.0], 5.0).unwrap();
+        assert_eq!((before.block, before.face), ([0, 1, 0], Face::South));
+        assert_eq!(before.cursor[2], 1.0);
+        let hit = move_horizontal_loaded(&world, viewer, [0.0, -2.0], |_| true);
+        assert!(hit.horizontal_collision);
+        assert!((hit.eye[2] - 1.3).abs() < 0.002);
+        world.set_block(0, 1, 0, 0);
+        let after = target(&world, viewer, [0.0, 0.0, -1.0], 5.0).unwrap();
+        assert_eq!((after.block, after.face), ([0, 1, -1], Face::South));
+        assert!(move_horizontal_loaded(&world, viewer, [0.0, -2.0], |_| true).horizontal_collision);
+    }
+
+    #[test]
     fn hits_front_face_and_local_coordinates_at_negative_positions() {
         let mut world = World::default();
         world.set_block(-2, 0, -3, 1);
