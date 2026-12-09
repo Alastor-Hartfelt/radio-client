@@ -82,3 +82,5 @@ pub mod inventory_wire;
 pub mod client_inventory;
 
 pub mod play_liveness;
+
+pub mod entity_target;
