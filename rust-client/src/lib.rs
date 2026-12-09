@@ -43,3 +43,7 @@ pub mod chunk_sections;
 pub mod voxel_collision;
 
 pub mod block_registry;
+
+pub mod chunk_lighting;
+
+pub mod terrain_view;
