@@ -99,11 +99,17 @@ reasons still reject. These compatibility slices do not establish a real
 
 ## Initial entity tracking
 
-The strict preview validates and discards bounded Equipment packets with
-supported empty or component-free stacks, and Entity Data fields using
-verified simple serializers. Unsupported item components and serializers
-still fail explicitly. No incoming value changes appearance, invisibility,
-equipment, health, or entity identity in this receipt-only path.
+The strict preview validates and discards bounded Equipment packets and Entity
+Data fields using verified serializers. The stack receipt accepts a limited
+set of component additions (damage, unbreakable, custom name and lore) and
+known removal IDs. Unsupported component formats and serializers fail rather
+than stripping metadata. These receipts do not change appearance, equipment,
+invisibility, health, or entity identity.
+
+The editable inventory still requires component-free stacks. A separate
+Direct loopback read-only inventory can hold exact bytes for a bounded
+supported menu snapshot and show numeric counts. This is not an editable
+screen and cannot transmit inventory, use, or placement actions.
 
 ## Server presentation metadata
 
@@ -132,8 +138,13 @@ the next fixture starts with no inherited input or sidebar. Standalone demo
 and capture-only terrain keep their existing lifetime. The same-document
 test is synthetic Direct WebGL2, not hardware WebGPU or a live-server check.
 
-Validated animation and item-take notices are accepted through Play without
-predicting damage, causing an animation, or removing entities or items.
+The standard preview validates Rotate Head, Animate, and Take Item notices
+without applying their presentation. Explicit synthetic probes can render
+independent head turns for a known proxy and short visual travel of a known
+dropped item. These effects do not change authoritative pose or inventory, or
+remove any item without a separate server removal. The pickup regression
+checks both the WebGL framebuffer and exact restoration of a same-camera
+canvas baseline.
 
 ## Evidence to collect
 
