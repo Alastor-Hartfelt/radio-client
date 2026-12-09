@@ -202,7 +202,11 @@ try {
     assert.equal(await canvas.evaluate(el => el === globalThis.originalGameCanvas), true);
     assert.equal(await canvas.getAttribute('data-fixture-render-active'), 'true');
     assert.equal(await canvas.getAttribute('data-terrain-source'), 'synthetic-network');
-    assert.equal(await canvas.getAttribute('data-camera'), '8.000,1.000,12.000;180.000,0.000');
+    const pose = (await canvas.getAttribute('data-camera')).split(/[;,]/).map(Number);
+    const spawnCamera = [8, 2.62, 12, 2 * Math.PI, 0]; // Eye position and radians, not wire feet/degrees.
+    assert.ok(pose.length === spawnCamera.length &&
+      pose.every((value, i) => Math.abs(value - spawnCamera[i]) < 0.0006),
+    'new session should render from spawn, not the previous pose: ' + JSON.stringify(pose));
     assert.equal((await facts()).pending, 1, 'one active render loop');
     assert.equal((await facts()).keyboard.length, 2, 'one active owner of each movement listener');
     assert.equal(await panel.isVisible(), false);
