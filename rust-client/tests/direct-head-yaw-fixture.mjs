@@ -1,0 +1,231 @@
+// Rust/Wasm + real Chromium pixels for a synthetic protocol-776 head turn.
+// Verifies the pig proxy, not general animation, mob AI, or real servers.
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
+import { chromium } from 'playwright';
+import { PNG } from 'pngjs';
+import {
+  createDirectInteractivePeer, directInteractiveUsername, expectedDirectInteractiveTrace,
+} from './direct-interactive-peer.mjs';
+import { WebSocketServer } from 'ws';
+
+const host = '127.0.0.1';
+const path = '/fixture-head-yaw';
+const width = 640, height = 416;
+const target = 42, other = 43;
+const targetX = 7.25, otherX = 8.75;
+const files = new Map([
+  ['/pkg/radio_rust_web.js', 'text/javascript'],
+  ['/pkg/radio_rust_web_bg.wasm', 'application/wasm'],
+]);
+const site = createServer(async ({ url }, response) => {
+  if (url === '/') return response.writeHead(200, { 'Content-Type': 'text/html' }).end(
+    `<!doctype html><style>body{margin:0}#status{height:32px;margin:0}canvas{display:block;width:${width}px;height:${height}px}</style>` +
+    '<p id="status"></p><canvas id="game" tabindex="0"></canvas>',
+  );
+  if (!files.has(url)) return response.writeHead(404).end();
+  try {
+    const bytes = await readFile(new URL('../site' + url, import.meta.url));
+    response.writeHead(200, { 'Content-Type': files.get(url) }).end(bytes);
+  } catch { response.writeHead(500).end(); }
+});
+const relay = new WebSocketServer({ noServer: true, maxPayload: 4096 });
+const errors = [];
+let fixture;
+site.on('upgrade', (req, socket, head) => {
+  if (fixture || req.url !== path || req.headers.origin !== `http://${host}:${site.address().port}`) return socket.destroy();
+  relay.handleUpgrade(req, socket, head, ws => relay.emit('connection', ws));
+});
+relay.on('connection', socket => {
+  const peer = createDirectInteractivePeer({ send: body => socket.send(body) });
+  const closed = new Promise(resolve => socket.once('close', resolve));
+  const sent = [];
+  fixture = { peer, socket, closed, sent };
+  socket.on('error', error => errors.push(error.message));
+  socket.on('message', (body, binary) => {
+    try {
+      assert.ok(sent.length < 90, 'unexpected fixture sends');
+      sent.push(Buffer.from(body));
+      peer.receive(body, binary);
+    } catch (error) {
+      errors.push(error.message);
+      socket.close(1002, 'unexpected client packet');
+    }
+  });
+});
+
+function spawn(id, x, uuidByte) {
+  const position = Buffer.alloc(24);
+  [x, 1, 10.25].forEach((value, axis) => position.writeDoubleBE(value, axis * 8));
+  return Buffer.concat([
+    Buffer.from([1, id]), Buffer.alloc(16, uuidByte), Buffer.from([100]), position,
+    Buffer.alloc(5), // Zero velocity, pitch, yaw, head yaw and data.
+  ]);
+}
+const head = (id, angle) => Buffer.from([0x53, id, angle]);
+const remove = id => Buffer.from([0x4d, 1, id]);
+
+async function until(check, label, ms = 4000) {
+  const end = performance.now() + ms;
+  for (;;) {
+    assert.deepEqual(errors, []);
+    const value = await check();
+    if (value) return value;
+    if (performance.now() >= end) assert.fail(label);
+    await delay(10);
+  }
+}
+
+async function bounded(promise, label) {
+  const abort = new AbortController();
+  try {
+    return await Promise.race([promise, delay(5000, null, { signal: abort.signal }).then(() => assert.fail(label))]);
+  } finally { abort.abort(); }
+}
+
+function pinkMasks(image) {
+  const left = [], right = [];
+  for (let i = 0; i < image.data.length; i += 4) {
+    const r = image.data[i], g = image.data[i + 1], b = image.data[i + 2];
+    if (r > g + 26 && b > g + 20) ((i / 4) % image.width < image.width / 2 ? left : right).push(i);
+  }
+  return { left, right };
+}
+
+function compare(reference, newer, bodyStart) {
+  assert.deepEqual([newer.width, newer.height], [reference.width, reference.height]);
+  const difference = { targetHead: 0, targetLower: 0, otherHalf: 0 };
+  for (let i = 0; i < reference.data.length; i += 4) {
+    if (reference.data[i] === newer.data[i] && reference.data[i + 1] === newer.data[i + 1] &&
+        reference.data[i + 2] === newer.data[i + 2] && reference.data[i + 3] === newer.data[i + 3]) continue;
+    const x = (i / 4) % reference.width;
+    const y = Math.floor(i / 4 / reference.width);
+    const region = x >= reference.width / 2 ? 'otherHalf' : y >= bodyStart ? 'targetLower' : 'targetHead';
+    ++difference[region];
+  }
+  return difference;
+}
+
+await new Promise((resolve, reject) => { site.once('error', reject); site.listen(0, host, resolve); });
+const origin = `http://${host}:${site.address().port}`;
+const endpoint = origin.replace(/^http:/, 'ws:') + path;
+let browser;
+try {
+  browser = await chromium.launch({
+    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+  });
+  const page = await browser.newPage({ viewport: { width, height: height + 32 } });
+  const sockets = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('websocket', ws => sockets.push(ws.url()));
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if ((url.origin === origin && (url.pathname === '/' || files.has(url.pathname))) || url.href === endpoint)
+      return route.continue();
+    errors.push('unexpected non-fixture request');
+    return route.abort();
+  });
+  await page.goto(origin);
+  await page.evaluate(async ({ endpoint, username }) => {
+    const wasm = await import('/pkg/radio_rust_web.js');
+    await wasm.default();
+    globalThis.headYawDone = wasm.probe_eagler_local_head_yaw(endpoint, username)
+      .then(ok => ({ ok }), error => ({ error: String(error) }));
+  }, { endpoint, username: directInteractiveUsername });
+  await until(() => fixture?.peer.keepAliveReplies === 1, 'exact loopback Direct bootstrap missing');
+  const { peer, sent, socket, closed } = fixture;
+  assert.deepEqual(peer.trace, expectedDirectInteractiveTrace());
+  assert.equal(peer.chunkAcks, 1);
+  const canvas = page.locator('#game');
+  const image = async () => PNG.sync.read(await canvas.screenshot());
+  await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network', null,
+    { timeout: 4000 });
+  assert.equal(await page.locator('#status').getAttribute('data-renderer'), 'webgl2');
+  peer.sendTeleport({ position: [8, 1, 12], yaw: 180, pitch: 27 });
+  await until(() => peer.teleportAcks === 1, 'camera did not accept exact fixture pose');
+  peer.sendPlay(spawn(target, targetX, 0x44));
+  peer.sendPlay(spawn(other, otherX, 0x55));
+  await page.waitForFunction(() => document.querySelector('#game').dataset.entities === '2', null, { timeout: 4000 });
+  let actors;
+  const baseline = await until(async () => {
+    const current = await image();
+    actors = pinkMasks(current);
+    return actors.left.length > 200 && actors.right.length > 200 && current;
+  }, 'both control and target pigs must actually be visible');
+  const row = index => Math.floor(index / 4 / baseline.width);
+  const targetRows = actors.left.map(row);
+  const bounds = [Math.min(...targetRows), Math.max(...targetRows)];
+  const bodyStart = Math.round(bounds[0] + (bounds[1] - bounds[0]) * 0.77);
+  assert.ok(actors.left.filter(i => row(i) >= bodyStart).length > 150, 'lower-body control must include actual pig pixels');
+  const baselineView = await canvas.evaluate(el => {
+    const { camera, terrainColumnBuilds, terrainMeshBuilds, vertices, entityLeadX } = el.dataset;
+    return { camera, terrainColumnBuilds, terrainMeshBuilds, vertices, entityLeadX };
+  });
+  const headYaw = () => canvas.getAttribute('data-entity-head-yaw');
+
+  async function barrier(...packets) {
+    const mark = sent.length;
+    const next = peer.keepAliveReplies + 1;
+    for (const packet of packets) peer.sendPlay(packet);
+    peer.keepAlive();
+    await until(() => peer.keepAliveReplies === next, 'head metadata must leave signed heartbeat responsive');
+    assert.deepEqual(sent.slice(mark).map(packet => packet[0]), [0x1c], 'head update generates no outgoing gameplay packets');
+  }
+
+  assert.equal(await headYaw() ?? '', '');
+  await barrier(head(99, 0x40)); // Never-spawned actor is ignored.
+  assert.equal(await headYaw() ?? '', '');
+  assert.deepEqual(compare(baseline, await image(), bodyStart), { targetHead: 0, targetLower: 0, otherHalf: 0 });
+
+  await barrier(head(target, 0x40)); // Packed angle 0x40 = +90 degrees.
+  await until(async () => Number(await headYaw()) === 90, 'submitted +90 degree head diagnostic missing');
+  let diff;
+  const clockwise = await until(async () => {
+    const current = await image();
+    diff = compare(baseline, current, bodyStart);
+    return diff.targetHead > 120 && current;
+  }, 'the turned pig head must actually change canvas pixels');
+  assert.equal(diff.targetLower, 0, 'the turned head may not change the target lower-body pixels');
+  assert.equal(diff.otherHalf, 0, 'the untouched pig and terrain half must remain pixel-identical');
+
+  await barrier(head(target, 0xc0)); // Packed signed -90 is normalized to 270.
+  await until(async () => Number(await headYaw()) === 270, 'normalized 270 degree head diagnostic missing');
+  let reverseDiff;
+  await until(async () => {
+    reverseDiff = compare(clockwise, await image(), bodyStart);
+    return reverseDiff.targetHead > 120;
+  }, 'reverse swivel must actually change the head pixels again');
+  assert.equal(reverseDiff.targetLower, 0);
+  assert.equal(reverseDiff.otherHalf, 0);
+
+  await barrier(remove(target), spawn(target, targetX, 0x66));
+  await until(async () => (await headYaw() ?? '') === '' && (await canvas.getAttribute('data-entities')) === '2',
+    'new UUID on the reused ID must drop old head yaw');
+  await until(async () => {
+    const fresh = compare(baseline, await image(), bodyStart);
+    return fresh.targetHead === 0 && fresh.targetLower === 0 && fresh.otherHalf === 0;
+  }, 'new lifetime must return exactly to the ordinary head pose, not keep the old turn');
+  assert.deepEqual(await canvas.evaluate(el => {
+    const { camera, terrainColumnBuilds, terrainMeshBuilds, vertices, entityLeadX } = el.dataset;
+    return { camera, terrainColumnBuilds, terrainMeshBuilds, vertices, entityLeadX };
+  }), baselineView);
+
+  await canvas.focus();
+  await page.keyboard.down('w');
+  try { await until(() => peer.movement.length, 'game movement still uses the normal active canvas'); }
+  finally { await page.keyboard.up('w'); }
+  socket.close(1000, 'head fixture complete');
+  assert.equal(await bounded(closed, 'loopback failed to close'), 1000);
+  assert.deepEqual(await bounded(page.evaluate(() => globalThis.headYawDone), 'head probe failed to settle'),
+    { ok: 'Synthetic direct EaglerX interactive session completed' });
+  assert.deepEqual(sockets, [endpoint]);
+  assert.deepEqual(errors, []);
+  console.log('Chromium/WebGL2 Direct: independent pig head turn, unchanged lower body/control actor/camera/terrain and byte-identical new lifetime.', { clockwise: diff, reverse: reverseDiff });
+} finally {
+  await browser?.close();
+  for (const socket of relay.clients) socket.terminate();
+  await new Promise(resolve => relay.close(resolve));
+  await new Promise(resolve => site.close(resolve));
+}
