@@ -3300,6 +3300,153 @@ mod tests {
         assert!(!raw.fixture_door_use_ready());
     }
 
+
+    fn durability_mining_setup(tool: [u8; 2]) -> (OfflineSession, BlockHit) {
+        let (_, hit) = mining_fixture_setup();
+        let mut state = OfflineSession::default();
+        state.enable_fixture_mining_readonly().unwrap();
+        state.begin_direct_configuration().unwrap();
+        let mut state = respawn_test_configure(state);
+        direct_close_test_packet(&mut state, player_status::CLIENTBOUND_GAME_EVENT, &[3, 0, 0, 0, 0]);
+        direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+            &durability_mining_menu(1, tool, 0));
+        assert!(state.fixture_mining_hand().is_none()); // no explicit server-held-slot yet
+        direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_HELD_SLOT, &[0]);
+        (state, hit)
+    }
+
+    fn durability_mining_stack(tool: [u8; 2], wear: u8) -> Vec<u8> {
+        let mut stack = vec![1, tool[0], tool[1]];
+        if wear == 0 { stack.extend([0, 0]); }
+        else { stack.extend([1, 0, 3, wear]); } // one mutable Damage component, no removals.
+        stack
+    }
+
+    fn durability_mining_menu(revision: u8, tool: [u8; 2], wear: u8) -> Vec<u8> {
+        let mut body = vec![0, revision, 46];
+        body.extend([0; 36]);
+        body.extend(durability_mining_stack(tool, wear));
+        body.extend([0; 10]);
+        body
+    }
+
+    fn durability_mining_slot(revision: u8, slot: u8, tool: [u8; 2], wear: u8) -> Vec<u8> {
+        let mut body = vec![0, revision, 0, slot];
+        body.extend(durability_mining_stack(tool, wear));
+        body
+    }
+
+    #[test]
+    fn fixture_durability_mining_wear_fence_needs_exact_selected_fresh_slot_delta_and_press() {
+        for (wire, hand) in [
+            ([0xad, 7], FixtureMiningHand::WoodenPickaxe),
+            ([0xb7, 7], FixtureMiningHand::StonePickaxe),
+        ] {
+            let (mut state, hit) = durability_mining_setup(wire);
+            assert_eq!(state.fixture_mining_hand(), Some(hand));
+            assert!(state.select_hotbar(1).unwrap().is_empty());
+            assert!(state.encode_block_action(hit, false).unwrap().is_empty());
+            assert!(state.encode_entity_action(23, [0.0; 3], true).unwrap().is_empty());
+            assert_eq!(state.swap_fixture_hotbar(9, 0), Err(SessionError::FixtureInventoryReadonly));
+            assert_eq!(state.fill_fixture_recipe(), Err(SessionError::FixtureInventoryReadonly));
+
+            assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 1);
+            direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+            assert_eq!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap()[12], 2);
+            direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[2]);
+            assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+
+            for (packet, fields) in [
+                (inventory_wire::CLIENTBOUND_CONTAINER_SLOT, durability_mining_slot(1, 36, wire, 1)), // same revision
+                (inventory_wire::CLIENTBOUND_CONTAINER_SLOT, durability_mining_slot(2, 37, wire, 1)), // wrong slot
+                (inventory_wire::CLIENTBOUND_CONTAINER_CONTENT, durability_mining_menu(3, wire, 1)), // full not a wear receipt
+            ] {
+                assert!(direct_close_test_packet(&mut state, packet, &fields).is_empty());
+                assert!(state.fixture_mining_hand().is_none());
+                assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+            }
+            let valid = durability_mining_slot(4, 36, wire, 1);
+            assert!(direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &valid).is_empty());
+            assert_eq!(state.fixture_mining_hand(), Some(hand));
+            assert!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap().is_empty());
+            assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 3);
+            assert!(state.take_scene_updates().is_empty());
+            assert!(state.inventory.held().is_none(), "read-only evidence never populated editable inventory");
+        }
+    }
+
+    #[test]
+    fn fixture_durability_mining_wrong_wear_and_rollback_cannot_authorize_later_matching_echo() {
+        let wire = [0xad, 7];
+        for states in [[2, 1, 1], [1, 0, 1]] {
+            let (mut state, hit) = durability_mining_setup(wire);
+            state.encode_fixture_mining(hit, DigAction::Start).unwrap();
+            direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+            state.encode_fixture_mining(hit, DigAction::Finish).unwrap();
+            direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[2]);
+            direct_close_test_packet(&mut state, 0, &[]);
+            for (offset, damage) in states.into_iter().enumerate() {
+                direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT,
+                    &durability_mining_slot(2 + offset as u8, 36, wire, damage));
+            }
+            direct_close_test_packet(&mut state, 0, &[]);
+            assert!(state.fixture_mining_hand().is_none());
+            assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn fixture_durability_mining_sticks_on_same_class_damage_change_and_restore_inside_bundle() {
+        let wire = [0xb7, 7];
+        let (mut state, hit) = durability_mining_setup(wire);
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 1);
+        direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+        assert!(state.fixture_mining_continuation());
+        direct_close_test_packet(&mut state, 0, &[]);
+        direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT,
+            &durability_mining_slot(2, 36, wire, 1));
+        direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT,
+            &durability_mining_slot(3, 36, wire, 0));
+        assert!(!state.fixture_mining_interrupted()); // still buffered
+        assert!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap().is_empty());
+        direct_close_test_packet(&mut state, 0, &[]);
+        assert_eq!(state.fixture_mining_hand(), Some(FixtureMiningHand::StonePickaxe));
+        assert!(state.fixture_mining_interrupted());
+        assert!(!state.fixture_mining_continuation());
+        assert!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap().is_empty());
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Abort).unwrap()[12], 0);
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 2);
+    }
+
+    #[test]
+    fn fixture_durability_mining_ignores_aggregate_or_foreign_authority_and_allows_empty_hand() {
+        let wire = [0xad, 7];
+        let (mut state, hit) = durability_mining_setup(wire);
+        state.encode_fixture_mining(hit, DigAction::Start).unwrap();
+        direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+        state.encode_fixture_mining(hit, DigAction::Finish).unwrap();
+        direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[2]);
+
+        // No accepted receipt if a positive foreign menu id is observed.
+        let mut foreign = durability_mining_slot(2, 36, wire, 1);
+        foreign[0] = 2;
+        assert!(direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &foreign).is_empty());
+        assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+        // Re-established menu evidence is not a selected 0x14.
+        mining_inventory(&mut state, false);
+        direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_HELD_SLOT, &[0]);
+        assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+
+        let (mut empty, hit) = durability_mining_setup(wire);
+        mining_inventory(&mut empty, false);
+        assert_eq!(empty.fixture_mining_hand(), Some(FixtureMiningHand::Empty));
+        assert_eq!(empty.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 1);
+        direct_close_test_packet(&mut empty, BLOCK_CHANGED_ACK_ID, &[1]);
+        assert_eq!(empty.encode_fixture_mining(hit, DigAction::Finish).unwrap()[12], 2);
+        direct_close_test_packet(&mut empty, BLOCK_CHANGED_ACK_ID, &[2]);
+        assert_eq!(empty.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 3);
+    }
+
     fn respawn_test_teleport(flags: u32) -> Vec<u8> {
         let mut body = vec![0xac, 2]; // absolute teleport ID 300
         for value in [8.25f64, 64.0, -2.25, 0.25, 0.0, -0.25] {
