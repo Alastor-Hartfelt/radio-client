@@ -117,10 +117,14 @@ load and readiness limits](docs/dimension-load-protocol-26.2.md) and the
 An explicit local Direct survival test accepts a trusted held mouse press on
 plain dirt or stone only with a confirmed empty hand and grounded, dry input.
 Dirt can send STOP after the START acknowledgement and a 750 ms continued
-hold; stone exercises early cancellation only. Release or focus loss cancels
-the attempt, and restoring focus does not replay the held press. Neither
-request changes terrain or inventory without a server update. This does not
-implement full survival mining, tool modifiers, drops, or touch controls.
+hold; empty-hand stone exercises early cancellation only. Verified plain
+wooden and stone pickaxes can complete ordinary dry stone after 23 or 12
+continuation ticks, respectively, under the fixture's stable conditions. A
+selected-tool change ends the attempt even if the original tool is restored
+within one server bundle. Release or focus loss also cancels, and restoring
+focus does not replay the held press. The browser never removes blocks or
+changes inventory without a server update. This does not implement full
+survival mining, enchantments, durability, drops, or touch controls.
 
 ## References and license boundaries
 
