@@ -23,7 +23,7 @@
 //! No assets copied; no context-dependent collision or weather simulated.
 
 use crate::block_registry::{
-    glass_kind, preview_block, wool_carpet_color, CarpetColor, FullTerrainMaterial, GlassKind, PreviewBlock,
+    glass_kind, leaf_state, preview_block, wool_carpet_color, CarpetColor, FullTerrainMaterial, GlassKind, LeafKind, PreviewBlock,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,6 +74,7 @@ pub enum ShapeMaterial {
     SnowLayer,
     WoolCarpet(CarpetColor),
     Glass(GlassKind),
+    Leaves(LeafKind),
     SoulSand,
     OakSlab,
     StoneSlab,
@@ -126,6 +127,7 @@ impl BlockShape {
                     | ShapeMaterial::SnowLayer
                     | ShapeMaterial::WoolCarpet(_)
                     | ShapeMaterial::Glass(_)
+                    | ShapeMaterial::Leaves(_)
                     | ShapeMaterial::SoulSand
             )
     }
@@ -206,6 +208,16 @@ fn full_width_height(height: u8) -> Aabb {
 
 /// Resolve a raw Java 26.2 state ID, not the renderer's local material IDs.
 pub fn lookup_block_shape(state: u32) -> ShapeLookup {
+    if let Some(leaf) = leaf_state(state).filter(|leaf| !leaf.waterlogged) {
+        return ShapeLookup::Solid(BlockShape {
+            bounds: FULL,
+            collision: Some(FULL),
+            visual: FULL,
+            material: ShapeMaterial::Leaves(leaf.kind),
+            occlusion: SolidOcclusion::NonOpaque,
+            slab: None,
+        });
+    }
     if let Some(kind) = glass_kind(state) {
         // Pinned 26.2 behavior rows 1013, 1212–1227, 1938 verify full
         // outline and collision; client models independently inherit cube_all.
@@ -321,6 +333,29 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_ordinary_leaves_keep_full_collision_with_non_opaque_coverage() {
+        use crate::terrain_view::{network_preview_voxel, projected_state_blocks_motion};
+        for raw in 252..=503 {
+            let leaf = leaf_state(raw).unwrap();
+            if leaf.waterlogged {
+                assert_eq!(lookup_block_shape(raw), ShapeLookup::Unverified);
+                assert_eq!(network_preview_voxel(raw), None);
+            } else {
+                let ShapeLookup::Solid(shape) = lookup_block_shape(raw) else { panic!("missing {raw}"); };
+                assert_eq!(shape.material, ShapeMaterial::Leaves(leaf.kind));
+                assert_eq!((shape.bounds, shape.visual_bounds()), (FULL, FULL));
+                assert_eq!(shape.collision_bounds(), Some(FULL));
+                assert_eq!(shape.occlusion, SolidOcclusion::NonOpaque);
+                assert_eq!(network_preview_voxel(raw).unwrap().world_state(), raw);
+                assert!(projected_state_blocks_motion(raw));
+            }
+        }
+        for raw in [251, 505, 533, 86, 32_366] {
+            assert_eq!(network_preview_voxel(raw), None);
+        }
+    }
 
     #[test]
     fn all_glass_singletons_are_full_for_collision_and_target_but_non_opaque() {

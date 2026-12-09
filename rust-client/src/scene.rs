@@ -424,6 +424,21 @@ fn network_color(state: u32) -> [f32; 3] {
                     crate::block_registry::GlassKind::Stained(color) => color.preview_rgb(),
                 },
                 ShapeMaterial::WoolCarpet(color) => color.preview_rgb(),
+                ShapeMaterial::Leaves(kind) => {
+                    use crate::block_registry::LeafKind::*;
+                    // Original swatches, not biome tint or client textures.
+                    match kind {
+                        Oak => [0.32, 0.57, 0.19],
+                        Spruce => [0.17, 0.43, 0.36],
+                        Birch => [0.55, 0.69, 0.22],
+                        Jungle => [0.21, 0.64, 0.23],
+                        Acacia => [0.47, 0.58, 0.20],
+                        Cherry => [0.88, 0.48, 0.67],
+                        DarkOak => [0.20, 0.39, 0.14],
+                        PaleOak => [0.62, 0.67, 0.56],
+                        Mangrove => [0.28, 0.50, 0.32],
+                    }
+                }
                 ShapeMaterial::SoulSand => [0.47, 0.35, 0.30],
                 _ => [0.75, 0.36, 0.75],
             },

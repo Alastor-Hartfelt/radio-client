@@ -1,5 +1,5 @@
 use crate::{
-    block_registry::{full_terrain_material, glass_kind},
+    block_registry::{full_terrain_material, glass_kind, leaf_state},
     block_shapes::{lookup_block_shape, ShapeLookup},
     terrain_view::unverified_raw_state,
     world::{BlockState, World},
@@ -119,6 +119,8 @@ fn solid_span(state: BlockState) -> Option<[u8; 2]> {
 fn render_surface(state: BlockState) -> FaceSurface {
     if glass_kind(state).is_some() {
         FaceSurface::GlassFrame
+    } else if leaf_state(state).is_some_and(|leaf| !leaf.waterlogged) {
+        FaceSurface::LeafCutout
     } else {
         FaceSurface::Opaque
     }

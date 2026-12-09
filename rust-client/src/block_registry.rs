@@ -94,6 +94,40 @@ pub const fn glass_kind(raw: u32) -> Option<GlassKind> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafKind {
+    Oak, Spruce, Birch, Jungle, Acacia, Cherry, DarkOak, PaleOak, Mangrove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafState {
+    pub kind: LeafKind,
+    pub distance: u8,
+    pub persistent: bool,
+    pub waterlogged: bool,
+}
+
+/// Exact ordinary tree leaf ranges and property enumeration from
+/// mc26-data e8fe67509133c2999aaf40fa810f3b6a4a8c2a58 blocks.json.
+/// Behavior rows 1000–1008 establish unit-cube bounds, not liquid behavior.
+pub const fn leaf_state(raw: u32) -> Option<LeafState> {
+    use LeafKind::*;
+    const FIRST: u32 = 252;
+    const PER_KIND: u32 = 28;
+    const KINDS: [LeafKind; 9] = [Oak, Spruce, Birch, Jungle, Acacia, Cherry, DarkOak, PaleOak, Mangrove];
+    if raw < FIRST || raw >= FIRST + PER_KIND * KINDS.len() as u32 {
+        return None;
+    }
+    let index = raw - FIRST;
+    let offset = index % PER_KIND;
+    Some(LeafState {
+        kind: KINDS[(index / PER_KIND) as usize],
+        distance: (offset / 4) as u8 + 1,
+        persistent: offset & 2 == 0,
+        waterlogged: offset & 1 == 0,
+    })
+}
+
 impl CarpetColor {
     /// Original untextured proxy swatch, not the game's texture.
     pub const fn preview_rgb(self) -> [f32; 3] {
@@ -396,6 +430,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn leaf_state_order_is_exact_and_excludes_neighboring_types() {
+        use LeafKind::*;
+        for (first, kind) in [
+            (252, Oak), (280, Spruce), (308, Birch), (336, Jungle),
+            (364, Acacia), (392, Cherry), (420, DarkOak), (448, PaleOak), (476, Mangrove),
+        ] {
+            for distance in 1..=7 {
+                for persistent in [true, false] {
+                    for waterlogged in [true, false] {
+                        let raw = first + (distance as u32 - 1) * 4
+                            + 2 * u32::from(!persistent) + u32::from(!waterlogged);
+                        assert_eq!(leaf_state(raw), Some(LeafState { kind, distance, persistent, waterlogged }));
+                    }
+                }
+            }
+            assert_eq!(leaf_state(first + 27), Some(LeafState {
+                kind, distance: 7, persistent: false, waterlogged: false,
+            }));
+        }
+        for raw in [86, 251, 504, 505, 532, 533, 559, 562, u32::MAX] {
+            assert_eq!(leaf_state(raw), None);
+        }
+    }
+
+    #[test]
     fn bark_keeps_axis_state_on_the_wire_and_excludes_stripped_and_leaf_neighbors() {
         use FullTerrainMaterial::*;
         use crate::{block_shapes::{lookup_block_shape, ShapeLookup}, terrain_view::network_preview_voxel};
@@ -572,7 +631,7 @@ mod tests {
         assert_eq!(preview_block(7), Some(PreviewBlock::Other)); // polished andesite, not claimed
         // Other species, stripped logs, water, and leaves are not claimed.
         for raw in [
-            86, 192, 225, 252, 280, 308, 581, 6_927, 13_250, 13_482, 13_484,
+            86, 192, 225, 252, 280, 308, 505, 533, 581, 6_927, 13_250, 13_482, 13_484,
         ] {
             assert_eq!(preview_block(raw), Some(PreviewBlock::Other));
         }
