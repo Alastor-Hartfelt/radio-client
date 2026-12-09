@@ -42,6 +42,8 @@ mod login_web;
 #[cfg(target_arch = "wasm32")]
 mod browser_scoreboard;
 #[cfg(target_arch = "wasm32")]
+mod browser_preview_look;
+#[cfg(target_arch = "wasm32")]
 mod browser_system_chat;
 
 pub mod registry_catalog;
