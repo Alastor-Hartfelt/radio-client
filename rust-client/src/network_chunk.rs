@@ -346,6 +346,84 @@ mod tests {
     }
 
     #[test]
+    fn strict_thin_blocks_survive_every_authoritative_moisture_update() {
+        use crate::{
+            block_updates::{decode_block_update, BlockUpdateError},
+            protocol::encode_varint,
+            terrain_cache::{TerrainCache, TerrainCacheError},
+            terrain_view::UNVERIFIED_STATE_TAG,
+        };
+        let nbt = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(nbt).unwrap().0).unwrap();
+        let column = |raw: u32| {
+            let mut chunk = vec![0; 9];
+            let mut section = vec![0x10, 0, 0, 0, 0];
+            encode_varint(raw as i32, &mut section);
+            section.extend([0, 0]);
+            encode_varint(section.len() as i32, &mut chunk);
+            chunk.extend(section);
+            chunk.extend([0; 7]);
+            chunk
+        };
+        let update = |raw: u32| {
+            let mut bytes = vec![0, 0, 0, 0xc0, 0, 0, 0x50, 4]; // [3, 4, 5]
+            encode_varint(raw as i32, &mut bytes);
+            bytes
+        };
+        let mut cache = TerrainCache::new(1).unwrap();
+        cache
+            .insert(NetworkChunk::decode(&column(1), layout, 1).unwrap())
+            .unwrap();
+        let at = [3, 4, 5];
+        for raw in (5_319..=5_326).chain([14_815]) {
+            let mut chunk = NetworkChunk::decode(&column(raw), layout, 1).unwrap();
+            assert_eq!(chunk.world.block(3, 4, 5), raw);
+            let mutation = decode_block_update(&update(raw)).unwrap();
+            assert_eq!([mutation.x, mutation.y, mutation.z], at);
+            assert_eq!(mutation.state_id, raw);
+            assert_eq!(
+                cache
+                    .apply_blocks(&[(at, mutation.state_id)])
+                    .unwrap()
+                    .changed,
+                1
+            );
+            assert_eq!(cache.world().block(3, 4, 5), raw);
+            assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 4096);
+
+            let spoof = UNVERIFIED_STATE_TAG | raw;
+            assert_eq!(
+                decode_block_update(&update(spoof)),
+                Err(BlockUpdateError::InvalidBlockState(u64::from(spoof)))
+            );
+            chunk.world.set_block(3, 4, 5, spoof);
+            assert_eq!(
+                cache.insert_with_policy(chunk, ProjectionPolicy::IncludeUnverified),
+                Err(TerrainCacheError::InvalidProjectedBlockState {
+                    section: [0, 0, 0],
+                    state: spoof
+                })
+            );
+            assert_eq!(cache.world().block(3, 4, 5), raw);
+        }
+        for raw in (6_919..=6_927).chain([562, 5_318, 5_327, 14_814, 14_816]) {
+            assert!(matches!(
+                NetworkChunk::decode(&column(raw), layout, 1),
+                Err(NetworkChunkError::Projection(TerrainViewError::UnknownState { state, .. })) if state == raw
+            ));
+            let mutation = decode_block_update(&update(raw)).unwrap();
+            assert_eq!(
+                cache.apply_blocks(&[(at, mutation.state_id)]),
+                Err(TerrainCacheError::UnmappedBlockState {
+                    position: at,
+                    state: raw
+                })
+            );
+            assert_eq!(cache.world().block(3, 4, 5), 14_815);
+        }
+    }
+
+    #[test]
     fn authoritative_palette_and_neighbor_updates_keep_all_slab_properties() {
         use crate::{protocol::encode_varint, terrain_cache::TerrainCache};
         let wire = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";

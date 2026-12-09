@@ -66,7 +66,7 @@ impl PreviewVoxel {
 }
 
 /// Legacy fixture colors, reserved local tokens for verified natural full
-/// cubes, and exact raw IDs for the explicitly verified slab shapes. No
+/// cubes, and exact raw IDs for explicitly verified slabs and thin states. No
 /// claim about item behavior, textures, or physics is made by this mapping.
 pub fn network_preview_voxel(state: u32) -> Option<PreviewVoxel> {
     let material = match preview_block(state)? {
@@ -79,7 +79,7 @@ pub fn network_preview_voxel(state: u32) -> Option<PreviewVoxel> {
         }
         PreviewBlock::Other => {
             return match lookup_block_shape(state) {
-                ShapeLookup::Solid(shape) if shape.slab.is_some() => {
+                ShapeLookup::Solid(shape) if shape.preserves_raw_state() => {
                     PreviewVoxel::from_world_state(state)
                 }
                 _ => None,
@@ -251,6 +251,37 @@ mod tests {
         assert_eq!(network_preview_voxel(15_293).unwrap().world_state(), AIR);
         assert_eq!(network_preview_voxel(13_336), None);
         assert_eq!(network_preview_voxel(32_366), None);
+    }
+
+    #[test]
+    fn thin_terrain_keeps_exact_raw_values_and_never_accepts_forged_tags() {
+        for state in (5_319..=5_326).chain([14_815]) {
+            for policy in [
+                ProjectionPolicy::VerifiedOnly,
+                ProjectionPolicy::IncludeUnverified,
+            ] {
+                assert_eq!(
+                    network_preview_voxel_with_policy(state, policy).map(PreviewVoxel::world_state),
+                    Some(state)
+                );
+                assert_eq!(
+                    network_preview_voxel_with_policy(UNVERIFIED_STATE_TAG | state, policy),
+                    None
+                );
+            }
+            assert!(is_verified_projected_state(state));
+            assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | state), None);
+        }
+        // Snow layers, ice, glass, and adjacent nonterrain states stay unverified.
+        for state in (6_919..=6_927).chain([562, 5_318, 5_327, 14_814, 14_816]) {
+            assert_eq!(network_preview_voxel(state), None);
+            assert!(!is_verified_projected_state(state));
+            let tagged =
+                network_preview_voxel_with_policy(state, ProjectionPolicy::IncludeUnverified)
+                    .unwrap()
+                    .world_state();
+            assert_eq!(unverified_raw_state(tagged), Some(state));
+        }
     }
 
     #[test]
