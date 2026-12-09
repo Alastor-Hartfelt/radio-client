@@ -352,6 +352,22 @@ fn network_color(state: u32) -> [f32; 3] {
             OakBark => [0.40, 0.30, 0.19],
             SpruceBark => [0.29, 0.22, 0.16],
             BirchBark => [0.74, 0.73, 0.66],
+            CoalOre => [0.37, 0.39, 0.41],
+            DeepslateCoalOre => [0.23, 0.24, 0.27],
+            IronOre => [0.66, 0.50, 0.43],
+            DeepslateIronOre => [0.49, 0.36, 0.34],
+            CopperOre => [0.70, 0.48, 0.32],
+            DeepslateCopperOre => [0.53, 0.35, 0.26],
+            GoldOre => [0.75, 0.64, 0.35],
+            DeepslateGoldOre => [0.54, 0.47, 0.27],
+            LapisOre => [0.35, 0.44, 0.68],
+            DeepslateLapisOre => [0.26, 0.32, 0.53],
+            EmeraldOre => [0.38, 0.64, 0.49],
+            DeepslateEmeraldOre => [0.27, 0.47, 0.36],
+            DiamondOre => [0.37, 0.70, 0.73],
+            DeepslateDiamondOre => [0.27, 0.50, 0.56],
+            RedstoneOre => [0.65, 0.35, 0.37],
+            DeepslateRedstoneOre => [0.49, 0.27, 0.31],
         };
     }
 

@@ -59,6 +59,22 @@ pub enum FullTerrainMaterial {
     OakBark,
     SpruceBark,
     BirchBark,
+    CoalOre,
+    DeepslateCoalOre,
+    IronOre,
+    DeepslateIronOre,
+    CopperOre,
+    DeepslateCopperOre,
+    GoldOre,
+    DeepslateGoldOre,
+    LapisOre,
+    DeepslateLapisOre,
+    EmeraldOre,
+    DeepslateEmeraldOre,
+    DiamondOre,
+    DeepslateDiamondOre,
+    RedstoneOre,
+    DeepslateRedstoneOre,
 }
 
 impl FullTerrainMaterial {
@@ -67,7 +83,7 @@ impl FullTerrainMaterial {
     }
 }
 
-const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 22] = [
+const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 38] = [
     FullTerrainMaterial::Granite,
     FullTerrainMaterial::Diorite,
     FullTerrainMaterial::Andesite,
@@ -90,6 +106,22 @@ const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 22] = [
     FullTerrainMaterial::OakBark,
     FullTerrainMaterial::SpruceBark,
     FullTerrainMaterial::BirchBark,
+    FullTerrainMaterial::CoalOre,
+    FullTerrainMaterial::DeepslateCoalOre,
+    FullTerrainMaterial::IronOre,
+    FullTerrainMaterial::DeepslateIronOre,
+    FullTerrainMaterial::CopperOre,
+    FullTerrainMaterial::DeepslateCopperOre,
+    FullTerrainMaterial::GoldOre,
+    FullTerrainMaterial::DeepslateGoldOre,
+    FullTerrainMaterial::LapisOre,
+    FullTerrainMaterial::DeepslateLapisOre,
+    FullTerrainMaterial::EmeraldOre,
+    FullTerrainMaterial::DeepslateEmeraldOre,
+    FullTerrainMaterial::DiamondOre,
+    FullTerrainMaterial::DeepslateDiamondOre,
+    FullTerrainMaterial::RedstoneOre,
+    FullTerrainMaterial::DeepslateRedstoneOre,
 ];
 
 const _: () = {
@@ -160,6 +192,26 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
         // Axis has no effect on the solid shape or this neutral proxy color.
         30_416..=30_418 => Some(PreviewBlock::FullTerrain(Deepslate)),
         30_419 => Some(PreviewBlock::FullTerrain(CobbledDeepslate)),
+        // Pinned v0.262.2 block_behaviour.json verifies one opaque unit cube
+        // for collision and outline for all eighteen ore states. Redstone's
+        // raw lit IDs remain distinct in the wire cache; this flat preview
+        // does not simulate emission or relight neighboring blocks.
+        133 => Some(PreviewBlock::FullTerrain(CoalOre)),
+        134 => Some(PreviewBlock::FullTerrain(DeepslateCoalOre)),
+        131 => Some(PreviewBlock::FullTerrain(IronOre)),
+        132 => Some(PreviewBlock::FullTerrain(DeepslateIronOre)),
+        27_790 => Some(PreviewBlock::FullTerrain(CopperOre)),
+        27_791 => Some(PreviewBlock::FullTerrain(DeepslateCopperOre)),
+        129 => Some(PreviewBlock::FullTerrain(GoldOre)),
+        130 => Some(PreviewBlock::FullTerrain(DeepslateGoldOre)),
+        563 => Some(PreviewBlock::FullTerrain(LapisOre)),
+        564 => Some(PreviewBlock::FullTerrain(DeepslateLapisOre)),
+        9_573 => Some(PreviewBlock::FullTerrain(EmeraldOre)),
+        9_574 => Some(PreviewBlock::FullTerrain(DeepslateEmeraldOre)),
+        5_307 => Some(PreviewBlock::FullTerrain(DiamondOre)),
+        5_308 => Some(PreviewBlock::FullTerrain(DeepslateDiamondOre)),
+        6_881..=6_882 => Some(PreviewBlock::FullTerrain(RedstoneOre)),
+        6_883..=6_884 => Some(PreviewBlock::FullTerrain(DeepslateRedstoneOre)),
         id if is_valid_state_id(id) => Some(PreviewBlock::Other),
         _ => None,
     }
