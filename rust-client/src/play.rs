@@ -6,6 +6,7 @@ use crate::{
     boss_bar_wire::{self, BossBarError},
     command_tree_wire::{self, CommandTreeError},
     entity_metadata_wire::{self, EntityMetadataError},
+    entity_wire::{self, EntityWireError},
     equipment_wire::{self, EquipmentError},
     gameplay_notice_wire::{self, GameplayNoticeError},
     mob_effect_wire::{self, MobEffectWireError},
@@ -51,6 +52,7 @@ pub enum PlayError {
     Scoreboard(ScoreboardWireError),
     Team(TeamError),
     EntityMetadata(EntityMetadataError),
+    MotionNotice(EntityWireError),
     Equipment(EquipmentError),
     GameplayNotice(GameplayNoticeError),
     MobEffect(MobEffectWireError),
@@ -169,6 +171,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             gameplay_notice_wire::discard_gameplay_notice(id, payload).map_err(PlayError::GameplayNotice)?,
         mob_effect_wire::UPDATE_MOB_EFFECT_ID | mob_effect_wire::REMOVE_MOB_EFFECT_ID =>
             mob_effect_wire::discard_mob_effect(id, payload).map_err(PlayError::MobEffect)?,
+        entity_wire::CLIENTBOUND_ROTATE_HEAD | entity_wire::CLIENTBOUND_SET_MOTION =>
+            entity_wire::discard_motion_notice(id, payload).map_err(PlayError::MotionNotice)?,
         equipment_wire::PLAY_SET_EQUIPMENT_ID =>
             equipment_wire::validate_set_equipment(payload).map_err(PlayError::Equipment)?,
         boss_bar_wire::CLIENTBOUND_PLAY =>
@@ -609,6 +613,28 @@ mod mob_effect_receipts {
         assert_eq!(
             decode_clientbound_packet(0x84, &[42, 0, 1, 0xd8, 0x04, 16]),
             Err(PlayError::MobEffect(MobEffectWireError::InvalidFlags)),
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod motion_notices {
+    use super::*;
+
+    #[test]
+    fn receipts_motion_without_exporting_a_transform() {
+        assert_eq!(
+            decode_clientbound_packet(0x53, &[23, 0xc0]),
+            Ok(PlayPacket::IgnoredMetadata),
+        );
+        assert_eq!(
+            decode_clientbound_packet(0x65, &[23, 0xf1, 0xff, 0x3f, 0xfe, 0xff, 0xff]),
+            Ok(PlayPacket::IgnoredMetadata),
+        );
+        assert_eq!(
+            decode_clientbound_packet(0x65, &[23, 0xf1]),
+            Err(PlayError::MotionNotice(EntityWireError::Truncated)),
         );
     }
 }

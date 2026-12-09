@@ -13,6 +13,8 @@ pub const CLIENTBOUND_RELATIVE_POSITION: i32 = 0x35;
 pub const CLIENTBOUND_RELATIVE_POSITION_ROTATION: i32 = 0x36;
 pub const CLIENTBOUND_RELATIVE_ROTATION: i32 = 0x38;
 pub const CLIENTBOUND_REMOVE: i32 = 0x4d;
+pub const CLIENTBOUND_ROTATE_HEAD: i32 = 0x53;
+pub const CLIENTBOUND_SET_MOTION: i32 = 0x65;
 pub const CLIENTBOUND_TELEPORT: i32 = 0x7d;
 const MAX_REMOVALS: usize = 65_536;
 const GRID: f64 = 4096.0;
@@ -108,6 +110,27 @@ pub fn decode_relative_position(
         }
     }
     Ok(out)
+}
+
+/// Validates the 26.2 Rotate Head or Set Entity Motion payload without
+/// returning any movement pose or velocity. The caller enforces Play state.
+pub fn discard_motion_notice(id: i32, payload: &[u8]) -> Result<(), EntityWireError> {
+    let mut reader = Reader(payload);
+    match id {
+        CLIENTBOUND_ROTATE_HEAD => {
+            reader.identifier()?;
+            reader.angle()?;
+        }
+        CLIENTBOUND_SET_MOTION => {
+            reader.identifier()?;
+            reader.low_precision_vec3()?;
+        }
+        _ => return Err(EntityWireError::UnsupportedPacket(id)),
+    }
+    if !reader.0.is_empty() {
+        return Err(EntityWireError::TrailingBytes);
+    }
+    Ok(())
 }
 
 pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<EntityPacket, EntityWireError> {
@@ -279,6 +302,41 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_notices_consume_exact_packed_776_payloads() {
+        // Entity 300 and a signed angle (c0 = -90 degrees).
+        let head = [0xac, 2, 0xc0];
+        let zero_motion = [0xac, 2, 0];
+        let short_motion = [0xac, 2, 0xf1, 0xff, 0x3f, 0xfe, 0xff, 0xff];
+        let extended_motion = [0xac, 2, 0xf5, 0xff, 0x3f, 0xfe, 0xff, 0xff, 1];
+        for (id, raw) in [
+            (0x53, head.as_slice()),
+            (0x65, zero_motion.as_slice()),
+            (0x65, short_motion.as_slice()),
+            (0x65, extended_motion.as_slice()),
+        ] {
+            assert_eq!(discard_motion_notice(id, raw), Ok(()));
+            for end in 0..raw.len() {
+                assert_eq!(discard_motion_notice(id, &raw[..end]), Err(EntityWireError::Truncated));
+            }
+            let mut tail = raw.to_vec();
+            tail.push(0);
+            assert_eq!(discard_motion_notice(id, &tail), Err(EntityWireError::TrailingBytes));
+        }
+    }
+
+    #[test]
+    fn motion_notices_reject_bad_ids_and_overflowing_lp_scale() {
+        use EntityWireError::*;
+        assert_eq!(discard_motion_notice(0x52, &[]), Err(UnsupportedPacket(0x52)));
+        for id in [0x53, 0x65] {
+            assert_eq!(discard_motion_notice(id, &[0xff, 0xff, 0xff, 0xff, 0x0f, 0]), Err(InvalidIdentifier(-1)));
+            assert_eq!(discard_motion_notice(id, &[0xff, 0xff, 0xff, 0xff, 0x1f, 0]), Err(MalformedVarInt));
+        }
+        let overflow = [42, 0xf5, 0xff, 0x3f, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f];
+        assert_eq!(discard_motion_notice(0x65, &overflow), Err(MalformedVarInt));
+    }
 
     #[test]
     fn spawn_reads_mixed_endian_lp_velocity_then_pitch_yaw_head_yaw() {
