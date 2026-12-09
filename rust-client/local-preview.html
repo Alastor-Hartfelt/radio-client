@@ -25,6 +25,10 @@
     #status { display:none; }
     #local-preview-notices { margin-block-start:1rem; padding:.75rem 1rem 0; border:1px solid #304464; border-radius:.65rem; }
     #local-preview-notices h2 { font-size:1rem; margin:0; color:#b9ddd8; }
+    #local-preview-inventory { margin-block-start:1rem; padding:.65rem 1rem; border:1px solid #304464; border-radius:.65rem; }
+    #local-preview-inventory summary { min-block-size:2.75rem; align-content:center; cursor:pointer; font-weight:650; }
+    #local-preview-inventory summary:focus-visible { outline:3px solid #fbd788; outline-offset:3px; }
+    #local-preview-inventory-status { margin-block:.5rem; }
     kbd { border:1px solid #6b86a4; border-radius:.25rem; padding:0 .25em; color:#eef5ff; }
     @media (max-width:28rem) { .buttons > button { flex:1 1 8rem; } }
   </style>
@@ -46,6 +50,11 @@
       <canvas id="game" tabindex="0" aria-label="Radio local test world" aria-describedby="local-preview-controls">This preview needs a browser with WebGL2.</canvas>
       <div id="local-preview-touch" hidden aria-label="Local Preview movement controls"></div>
       <p class="detail" id="local-preview-controls">Focus the game and use <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> to move.</p>
+      <details id="local-preview-inventory" hidden>
+        <summary>Inventory (read-only)</summary>
+        <p id="local-preview-inventory-status" class="detail">Waiting for inventory from the server.</p>
+        <div id="local-preview-inventory-view"></div>
+      </details>
       <section id="local-preview-notices" hidden aria-labelledby="local-preview-notices-title">
         <h2 id="local-preview-notices-title">Server notices</h2>
       </section>
