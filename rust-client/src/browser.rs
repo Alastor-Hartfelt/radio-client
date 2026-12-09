@@ -422,14 +422,17 @@ fn attach_controls(
         let input_intent = input_intent.clone();
         listen(listeners, canvas, name, move |event: KeyboardEvent| {
             let code = event.code();
+            // A browser key repeat after a world reset is not a new press.
+            // Do not re-arm movement from a key that belonged to the old world.
+            if interactive && pressed && event.repeat() && FixtureInputIntent::supports(&code) {
+                event.prevent_default();
+                return;
+            }
             if let Some(intent) = input_intent.as_ref().filter(|_| FixtureInputIntent::supports(&code)) {
                 if !event.is_trusted() {
                     return;
                 }
                 event.prevent_default();
-                if pressed && event.repeat() {
-                    return;
-                }
                 let changed = {
                     let mut state = control.borrow_mut();
                     if matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
@@ -830,6 +833,9 @@ fn live_entity_vertices(
 }
 
 fn aim_target(world: &LiveTerrain, camera: Camera) -> Option<ActionTarget> {
+    if !world.connected || !world.motion_anchor_ready {
+        return None;
+    }
     let block = voxel_target::target(world.cache.world(), camera.position, camera.forward(), 5.0);
     let entity = entity_target::nearest(
         camera.position,
@@ -1244,31 +1250,61 @@ fn start(
         }) else {
             return;
         };
-        let elapsed_ms = last_time
+        let mut elapsed_ms = last_time
             .replace(timestamp)
             .map_or(0.0, |last| timestamp - last);
-        let dt = (elapsed_ms * 0.001).clamp(0.0, 0.05) as f32;
-        if crouch_enabled {
-            if let Some(TerrainPreview::Live { state, vertical, .. }) = &mut terrain {
-                let epoch = state.borrow().motion_epoch;
-                if epoch != last_motion_epoch {
-                    last_motion_epoch = epoch;
-                    stance = PlayerStance::Standing;
-                    grounded = None;
-                    blocked = false;
-                    if let Some(vertical) = vertical {
-                        vertical.reset();
-                    }
-                    let neutral = clear_fixture_controls(&controls);
-                    if let (Some(mask), Some(hook)) = (neutral, input_intent.as_ref()) {
-                        send_input_intent(&canvas, hook, mask);
-                        if !frame_is_current(&frame_owner) {
-                            return;
-                        }
+        let mut refreshed = false;
+        let mut motion_ready = true;
+        if let Some(TerrainPreview::Live { state, vertical, .. }) = &mut terrain {
+            let (epoch, ready, correction) = {
+                let mut world = state.borrow_mut();
+                (world.motion_epoch, world.connected && world.motion_anchor_ready, world.correction.take())
+            };
+            motion_ready = ready;
+            let reset = epoch != last_motion_epoch;
+            if reset {
+                last_motion_epoch = epoch;
+                stance = PlayerStance::Standing;
+                grounded = None;
+                blocked = false;
+                motion_was_held = false;
+                elapsed_ms = 0.0;
+                if let Some(vertical) = vertical.as_mut() {
+                    vertical.reset();
+                }
+                let _ = canvas.remove_attribute("data-grounded");
+            }
+            if reset || !motion_ready {
+                let pointer = controls.borrow().pointer.map(|(id, _, _)| id);
+                let neutral = clear_fixture_controls(&controls);
+                if let Some(pointer) = pointer {
+                    let _ = canvas.release_pointer_capture(pointer);
+                }
+                if let Some(input) = &touch_input {
+                    input.clear();
+                }
+                if let (Some(mask), Some(hook)) = (neutral, input_intent.as_ref()) {
+                    send_input_intent(&canvas, hook, mask);
+                    if !frame_is_current(&frame_owner) {
+                        return;
                     }
                 }
             }
+            if let Some(corrected) = correction {
+                if let Some(vertical) = vertical.as_mut() {
+                    vertical.reset();
+                    grounded = None;
+                }
+                if let Some(input) = &touch_input {
+                    // Apply an ordinary correction before sampling controls.
+                    // Desktop intent is retained until an actual world reset.
+                    input.clear();
+                }
+                camera = corrected;
+                refreshed = true;
+            }
         }
+        let dt = (elapsed_ms * 0.001).clamp(0.0, 0.05) as f32;
         let (dx, dy, side, forward, requested_action, selection, jump_held, sneak_held) = {
             let mut controls = controls.borrow_mut();
             let [dx, dy] = controls.input.take_mouse();
@@ -1291,17 +1327,15 @@ fn start(
                 crouch_enabled && controls.fixture_intent.sneak_held(),
             )
         };
-        if let (Some(slot), Some(TerrainPreview::Live { select, .. })) = (selection, &mut terrain) {
+        if let (Some(slot), Some(TerrainPreview::Live { select, .. })) =
+            (selection.filter(|_| motion_ready), &mut terrain)
+        {
             select(slot);
             if !frame_is_current(&frame_owner) {
                 return;
             }
         }
-        let mut refreshed = false;
-        if let Some(TerrainPreview::Live {
-            state, vertical, ..
-        }) = &mut terrain
-        {
+        if let Some(TerrainPreview::Live { state, .. }) = &mut terrain {
             let mut world = state.borrow_mut();
             if !world.connected {
                 if let Some(input) = touch_input.as_ref().filter(|input| input.enabled()) {
@@ -1397,17 +1431,6 @@ fn start(
                     last_hotbar = Some(snapshot);
                 }
             }
-            if let Some(corrected) = world.correction.take() {
-                if let Some(vertical) = vertical {
-                    vertical.reset();
-                    grounded = None;
-                }
-                if let Some(input) = &touch_input {
-                    input.clear();
-                }
-                camera = corrected;
-                refreshed = true;
-            }
             if revision != world.revision {
                 revision = world.revision;
                 refreshed = true;
@@ -1429,7 +1452,7 @@ fn start(
         }
         let released_touch_motion = touch_input.is_some() && motion_was_held && !motion_held;
         motion_was_held = motion_held;
-        let moved = (dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0;
+        let moved = motion_ready && ((dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0);
         if moved {
             camera.look(dx as f32, dy as f32);
             let mut target = camera;
@@ -1450,9 +1473,7 @@ fn start(
                     ..
                 }) => {
                     let world = state.borrow();
-                    if world.cache.columns().len() != 0
-                        && (!crouch_enabled || (world.connected && world.motion_anchor_ready))
-                    {
+                    if world.connected && world.motion_anchor_ready && world.cache.columns().len() != 0 {
                         if *touch_enabled || crouch_enabled {
                             let next = voxel_collision::move_horizontal_stance(
                                 world.cache.world(),
@@ -1498,9 +1519,7 @@ fn start(
         }) = &mut terrain
         {
             let world = state.borrow();
-            if world.connected && world.cache.columns().len() != 0
-                && (!crouch_enabled || world.motion_anchor_ready)
-            {
+            if world.connected && world.motion_anchor_ready && world.cache.columns().len() != 0 {
                 if let Some(vertical) = vertical {
                     let focused = document.has_focus().unwrap_or(false)
                         && (touch_input.as_ref().is_some_and(|input| input.enabled())
