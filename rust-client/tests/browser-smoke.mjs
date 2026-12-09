@@ -32,6 +32,16 @@ try {
   const page = await browser.newPage({ viewport: { width: 1000, height: 750 } });
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
+  // Register before navigation; this measures the browser's first observed
+  // ready state, rather than including Playwright's polling and PNG readback.
+  await page.addInitScript(() => {
+    const observer = new MutationObserver(() => {
+      if (document.querySelector('#status')?.dataset.state !== 'ready') return;
+      performance.mark('radio-fixture-ready');
+      observer.disconnect();
+    });
+    observer.observe(document, { subtree: true, attributes: true, attributeFilter: ['data-state'] });
+  });
   if (mode === 'unavailable') {
     await page.addInitScript(() => Object.defineProperty(navigator, 'gpu', { value: undefined }));
   }
@@ -63,6 +73,9 @@ try {
   const status = page.locator('#status');
   await page.waitForFunction(() => ['ready','error'].includes(document.querySelector('#status')?.dataset.state), null, { timeout: 15000 });
   assert.equal(await status.getAttribute('data-state'), 'ready', await status.textContent());
+  const readyMs = await page.evaluate(() => performance.getEntriesByName('radio-fixture-ready')[0]?.startTime);
+  assert.ok(Number.isFinite(readyMs) && readyMs >= 0, 'browser never observed fixture readiness');
+  console.log('Chromium ' + mode + ': isolated first ready at ' + readyMs.toFixed(1) + ' ms (loopback, one sample).');
   assert.equal(await status.getAttribute('data-renderer'), mode === 'webgpu' ? 'webgpu' : 'webgl2');
   if (mode === 'unavailable') assert.match(await status.getAttribute('data-fallback'), /unavailable/i);
   if (mode === 'context-failed') {
