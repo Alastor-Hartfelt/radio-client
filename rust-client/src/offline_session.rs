@@ -323,6 +323,54 @@ enum FixtureTableAcquisition {
     Terminal,
 }
 
+/// The single-writer local fixture is the only place where an ACK and this
+/// exact scoped server update can witness acceptance together. Neither signal
+/// attributes a world mutation to this client on a real multiplayer server.
+#[derive(Default)]
+enum FixtureDoorUse {
+    #[default]
+    Disabled,
+    Available,
+    Pending(DoorUseAttempt),
+    Terminal,
+}
+
+struct DoorUseAttempt {
+    lower: BlockPosition,
+    sequence: u32,
+    acknowledged: bool,
+    open: [bool; 2],
+}
+
+impl DoorUseAttempt {
+    fn column(&self) -> [i32; 2] {
+        [self.lower.x.div_euclid(16), self.lower.z.div_euclid(16)]
+    }
+
+    fn observe_blocks(&mut self, changes: &[BlockMutation]) -> bool {
+        let x = self.lower.x;
+        let y = self.lower.y;
+        let z = self.lower.z;
+        for (half, closed, open) in [
+            (0, OAK_DOOR_LOWER_CLOSED, OAK_DOOR_LOWER_OPEN),
+            (1, OAK_DOOR_UPPER_CLOSED, OAK_DOOR_UPPER_OPEN),
+        ] {
+            // The cache applies a whole packet; a repeated position's final
+            // value wins, not a transient matching value in the same packet.
+            if let Some(change) = changes.iter().rev().find(|change| {
+                (change.x, change.y, change.z) == (x, y + half as i32, z)
+            }) {
+                if change.state_id == open {
+                    self.open[half] = true;
+                } else if change.state_id != closed || self.open[half] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 pub struct OfflineSession {
     pub phase: Phase,
@@ -345,6 +393,7 @@ pub struct OfflineSession {
     inventory_swap: InventorySwap,
     fixture_craft: FixtureCraft,
     fixture_table: FixtureTableAcquisition,
+    fixture_door: FixtureDoorUse,
     fixture_sidebar: Option<FixtureSidebar>,
     fixture_system_chat: Option<FixtureSystemChat>,
     fixture_pickup: bool,
@@ -648,6 +697,18 @@ impl OfflineSession {
         {
             return Err(SessionError::SceneUpdateLimit);
         }
+        if let FixtureDoorUse::Pending(attempt) = &mut self.fixture_door {
+            let still_scoped = match &update {
+                SceneUpdate::Blocks(changes) => attempt.observe_blocks(changes),
+                SceneUpdate::Column(chunk, _) => attempt.column() != chunk.column,
+                SceneUpdate::Unload(column) => attempt.column() != *column,
+                SceneUpdate::Reset => false,
+                SceneUpdate::Light(_) => true,
+            };
+            if !still_scoped {
+                self.fixture_door = FixtureDoorUse::Terminal;
+            }
+        }
         self.scene_updates.push(update);
         Ok(())
     }
@@ -882,6 +943,80 @@ impl OfflineSession {
         ) {
             self.fixture_table = FixtureTableAcquisition::Terminal;
             self.fixture_craft.invalidate();
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_door_use(&mut self) -> Result<(), SessionError> {
+        self.require_editable_inventory()?;
+        if self.phase != Phase::Fresh || !matches!(self.fixture_door, FixtureDoorUse::Disabled) {
+            return Err(SessionError::WrongPhase);
+        }
+        self.fixture_door = FixtureDoorUse::Available;
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn fixture_door_use_ready(&self) -> bool {
+        self.phase == Phase::Play
+            && matches!(self.fixture_door, FixtureDoorUse::Available)
+            && !self.bundle_open()
+            && self.player_load.anchor.is_some()
+            && self.scene_updates.is_empty()
+            && self.readonly_inventory.is_none()
+            && !self.fixture_menu_unsafe
+            && self.fixture_mining.menu_snapshot_seen
+            && self.inventory.held().is_none()
+            && self.interactions.idle()
+    }
+
+    /// A fresh trusted Direct fixture click supplies the verified resident pair
+    /// through the scene's current checked lookup, not through guessed state.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn encode_fixture_door_use(
+        &mut self,
+        hit: BlockHit,
+        pair: crate::block_registry::ClosedOakDoorPair,
+    ) -> Result<Vec<u8>, SessionError> {
+        let lower = pair.lower();
+        let upper = pair.upper();
+        if !self.fixture_door_use_ready()
+            || [hit.position.x, hit.position.y, hit.position.z] != pair.clicked()
+            || !self.play_entry().is_some_and(|entry| {
+                entry.layout.section_index(lower[1]).is_some()
+                    && entry.layout.section_index(upper[1]).is_some()
+            })
+            || hit.inside_block
+            || hit.world_border
+        {
+            return Ok(Vec::new());
+        }
+        let (id, mut payload) = interactions::encode_use_on_block(Hand::Main, hit, 0)
+            .map_err(SessionError::Interaction)?;
+        let Some(sequence) = self.interactions.issue().map_err(SessionError::ActionAck)? else {
+            return Ok(Vec::new());
+        };
+        payload.pop(); // exact zero placeholder width
+        crate::protocol::encode_varint(sequence as i32, &mut payload);
+        let bytes = self.framing.encode(id, &payload).map_err(SessionError::Framing)?;
+        self.fixture_door = FixtureDoorUse::Pending(DoorUseAttempt {
+            lower: BlockPosition { x: lower[0], y: lower[1], z: lower[2] },
+            sequence,
+            acknowledged: false,
+            open: [false, false],
+        });
+        Ok(bytes)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn fixture_door_open_proof(&self) -> Option<BlockPosition> {
+        if self.phase != Phase::Play || self.bundle_open() {
+            return None;
+        }
+        match &self.fixture_door {
+            FixtureDoorUse::Pending(attempt) if attempt.acknowledged && attempt.open == [true, true] =>
+                Some(attempt.lower),
+            _ => None,
         }
     }
 
@@ -1307,6 +1442,7 @@ impl OfflineSession {
         self.disconnect_fixture_pickup();
         self.disconnect_fixture_head_yaw();
         self.fixture_mining = FixtureMining::default();
+        self.fixture_door = FixtureDoorUse::Disabled;
         if self.fixture_table != FixtureTableAcquisition::Disabled {
             self.fixture_table = FixtureTableAcquisition::Disabled;
             self.fixture_craft = FixtureCraft::default();
@@ -1330,6 +1466,7 @@ impl OfflineSession {
         if result.is_err() {
             self.phase = Phase::Stopped;
             self.fixture_mining = FixtureMining::default();
+            self.fixture_door = FixtureDoorUse::Disabled;
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
             self.disconnect_fixture_system_chat();
@@ -1381,6 +1518,7 @@ impl OfflineSession {
         if result.is_err() {
             self.phase = Phase::Stopped;
             self.fixture_mining = FixtureMining::default();
+            self.fixture_door = FixtureDoorUse::Disabled;
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
             self.disconnect_fixture_system_chat();
@@ -1424,6 +1562,7 @@ impl OfflineSession {
         self.respawn_correction = None;
         self.player_load = PlayerLoad::default();
         self.fixture_mining = FixtureMining::default();
+        self.fixture_door = FixtureDoorUse::Disabled;
         self.disconnect_fixture_readonly_inventory();
         self.discard_combat_observations();
         self.disconnect_fixture_sidebar();
@@ -1883,6 +2022,11 @@ impl OfflineSession {
                 self.interactions
                     .observe(&packet.payload)
                     .map_err(SessionError::ActionAck)?;
+                if let FixtureDoorUse::Pending(attempt) = &mut self.fixture_door {
+                    // observe() already verified exact width and signed bounds.
+                    attempt.acknowledged |= decode_varint(&packet.payload)
+                        .is_ok_and(|(ack, _)| ack == attempt.sequence as i32);
+                }
                 return Ok(Vec::new());
             }
             block_updates::CLIENTBOUND_BLOCK_UPDATE if self.phase == Phase::Play => {
@@ -2055,6 +2199,9 @@ impl OfflineSession {
                 self.disconnect_fixture_readonly_inventory();
                 self.invalidate_fixture_table_wait();
                 self.fixture_craft.invalidate();
+                if !matches!(self.fixture_door, FixtureDoorUse::Disabled) {
+                    self.fixture_door = FixtureDoorUse::Terminal;
+                }
                 self.entities.clear();
                 self.discard_combat_observations();
                 self.entity_snaps.clear();
