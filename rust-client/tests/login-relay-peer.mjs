@@ -126,14 +126,39 @@ export function expectedTrace(mode, spawn = false) {
   return config;
 }
 
-export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false, terrain = false) {
+export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false, terrain = false, live = false) {
   assert.ok(Object.hasOwn(modes, mode));
   const options = modes[mode];
   const trace = [];
   let threshold = null;
   let pending = Buffer.alloc(0);
+  const keepAlivePlay = Buffer.alloc(9);
+  keepAlivePlay[0] = 0x2c;
+  keepAlivePlay.writeBigInt64BE(-0x4312ab1098765432n, 1);
+  const movement = [];
+  let playPongs = 0;
+
+  function sendChunk() {
+    const chunk = packet(fixtureChunk(), threshold);
+    send(chunk.subarray(0, 13));
+    send(chunk.subarray(13));
+  }
 
   function handle(body) {
+    if (live && trace.at(-1) === 'play-spawn-position') {
+      if (body[0] === 0x1c) {
+        assert.deepEqual(body.subarray(1), keepAlivePlay.subarray(1));
+        ++playPongs;
+        return;
+      }
+      assert.equal(body[0], 0x1f, 'interactive movement is a position+rotation packet');
+      assert.equal(body.length, 34);
+      const [x, y, z] = [1, 9, 17].map(i => body.readDoubleBE(i));
+      assert.ok(Math.abs(x - 8) < 0.01 && Math.abs(y - 1) < 0.001 && z >= 8.29 && z < 12.01,
+        'reported position must track the player without crossing the wall');
+      movement.push({ x, y, z, collided: Boolean(body[33] & 2) });
+      return;
+    }
     switch (trace.length) {
       case 0:
         assert.deepEqual(body, handshake(port, host), 'handshake enters login on protocol 776');
@@ -239,11 +264,8 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
         assert.deepEqual([1, 9, 17].map(offset => body.readDoubleBE(offset)), expectedPosition);
         assert.equal(body.readFloatBE(25), terrain ? terrainYaw : 90);
         trace.push('play-spawn-position');
-        if (terrain) {
-          const chunk = packet(fixtureChunk(), threshold);
-          send(chunk.subarray(0, 13));
-          send(chunk.subarray(13));
-        }
+        if (terrain) sendChunk();
+        if (live) send(packet(keepAlivePlay, threshold));
         break;
       default:
         assert.fail('unexpected packet after leaving configuration');
@@ -252,6 +274,10 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
 
   return {
     trace,
+    movement,
+    get playPongs() { return playPongs; },
+    forget() { send(packet(Buffer.concat([Buffer.from([0x25]), Buffer.alloc(8)]), threshold)); },
+    resend() { sendChunk(); },
     receive(chunk, binary) {
       assert.ok(binary, 'only binary messages are accepted');
       assert.ok(pending.length + chunk.length <= fixtureLimit, 'fixture input cap');

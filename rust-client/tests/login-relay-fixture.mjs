@@ -32,10 +32,11 @@ const server = http.createServer(async (req, res) => {
 const wispPath = '/synthetic-wisp-v1/';
 const spawnPath = '/synthetic-wisp-v1-spawn/';
 const terrainPath = '/synthetic-wisp-v1-terrain/';
+const livePath = '/synthetic-wisp-v1-interactive/';
 const relay = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 server.on('upgrade', (req, socket, head) => {
   const { port } = server.address();
-  if ((!loginModes.includes(req.url) && req.url !== wispPath && req.url !== spawnPath && req.url !== terrainPath) || req.headers.origin !== `http://127.0.0.1:${port}`) {
+  if ((!loginModes.includes(req.url) && req.url !== wispPath && req.url !== spawnPath && req.url !== terrainPath && req.url !== livePath) || req.headers.origin !== `http://127.0.0.1:${port}`) {
     socket.destroy();
     return;
   }
@@ -45,20 +46,25 @@ server.on('upgrade', (req, socket, head) => {
 const seen = new Map();
 const peerErrors = [];
 relay.on('connection', (ws, req) => {
-  const terrain = req.url === terrainPath;
+  const live = req.url === livePath;
+  const terrain = live || req.url === terrainPath;
   const spawn = terrain || req.url === spawnPath;
   const wisp = spawn || req.url === wispPath;
   const dataHeader = Buffer.from([2, 1, 0, 0, 0]);
   const peer = createLoginPeer(wisp ? '/compression-mixed' : req.url,
     wisp ? 25565 : server.address().port,
     packet => ws.send(wisp ? Buffer.concat([dataHeader, packet]) : packet),
-    wisp ? 'radio-fixture.invalid' : undefined, spawn, terrain);
+    wisp ? 'radio-fixture.invalid' : undefined, spawn, terrain, live);
   let connected = false;
   let ended = false;
   if (wisp) ws.send(Buffer.from([3, 0, 0, 0, 0, 0, 0, 0, 0]));
   let closed;
   const completion = new Promise(resolve => { closed = resolve; });
-  seen.set(req.url, { trace: peer.trace, completion, ended: () => ended });
+  const grant = () => ws.send(Buffer.from([3, 1, 0, 0, 0, 1, 0, 0, 0]));
+  seen.set(req.url, {
+    peer, trace: peer.trace, completion, ended: () => ended,
+    finish() { ws.send(Buffer.from([4, 1, 0, 0, 0, 2])); },
+  });
   ws.on('error', error => peerErrors.push(error));
   ws.on('close', closed);
   ws.on('message', (data, binary) => {
@@ -74,9 +80,10 @@ relay.on('connection', (ws, req) => {
           Buffer.from([1, 1, 0, 0, 0, 1, 0xdd, 0x63]), Buffer.from('radio-fixture.invalid'),
         ]));
         connected = true;
-        ws.send(Buffer.from([3, 1, 0, 0, 0, 16, 0, 0, 0]));
+        grant();
       } else if (data[0] === 2 && !ended) {
         peer.receive(data.subarray(5), true);
+        grant();
       } else {
         assert.deepEqual(data, Buffer.from([4, 1, 0, 0, 0, 2]));
         ended = true;
@@ -195,6 +202,50 @@ try {
   const after = PNG.sync.read(await canvas.screenshot());
   assert.ok(!after.data.equals(before.data), 'W should move toward the wall and change the rendered image');
   console.log('Chromium/WASM rendered the loopback server’s terrain; W moved and stopped at its stone wall.');
+  const liveUrl = origin.replace(/^http:/, 'ws:') + livePath;
+  for (let attempt = 0; attempt < 2; ++attempt) {
+    const livePage = await browser.newPage();
+    livePage.on('pageerror', error => pageErrors.push(error.message));
+    await livePage.goto(origin);
+    await livePage.evaluate(async url => {
+      const bindings = await import('/pkg/radio_rust_web.js');
+      await bindings.default();
+      globalThis.interactive = bindings.probe_wisp_local_interactive(url, 'RadioFixture')
+        .then(value => ({ value }), error => ({ error: String(error) }));
+    }, liveUrl);
+    await livePage.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
+      null, { timeout: 4500 });
+    const active = seen.get(livePath);
+    const liveCanvas = livePage.locator('#game');
+    await liveCanvas.focus();
+    await livePage.keyboard.down('w');
+    try {
+      await livePage.waitForFunction(() => document.querySelector('#game').dataset.collision === 'blocked',
+        null, { timeout: 4500 });
+      const start = Date.now();
+      while (!active.peer.movement.some(move => move.collided) && Date.now() - start < 1800) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+    } finally {
+      await livePage.keyboard.up('w');
+    }
+    assert.deepEqual(peerErrors, [], "relay rejected interactive data");
+    assert.ok(active.peer.movement.length >= 2 && active.peer.movement.some(move => move.collided));
+    assert.ok(active.peer.playPongs >= 1, 'server should receive a live Play keepalive response');
+    active.peer.forget();
+    await livePage.waitForFunction(() => Number(document.querySelector('#game').dataset.vertices) === 0,
+      null, { timeout: 3000 });
+    active.peer.resend();
+    await livePage.waitForFunction(() => Number(document.querySelector('#game').dataset.vertices) > 0,
+      null, { timeout: 3000 });
+    active.finish();
+    assert.deepEqual(await timeout(livePage.evaluate(() => globalThis.interactive),
+      4500, 'interactive session did not settle'), { value: 'Synthetic interactive session completed' });
+    await timeout(active.completion, 3500, 'interactive relay socket did not close');
+    assert.deepEqual(peerErrors, []);
+    await livePage.close();
+  }
+  console.log('Chromium/WASM exchanged live loopback movement and keepalives, unloaded and reloaded terrain, and repeated on a fresh connection.');
   assert.deepEqual(pageErrors, [], 'uncaught browser errors');
   console.log('Chromium/WASM passed synthetic protocol-776 login and configuration (compression, split/coalesced frames, and explicit failures).');
 } finally {
