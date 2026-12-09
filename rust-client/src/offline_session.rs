@@ -245,12 +245,14 @@ struct FixtureSidebar {
 #[derive(Default)]
 struct FixtureMining {
     enabled: bool,
+    readonly_authority: bool,
     menu_snapshot_seen: bool,
     active: Option<MiningAttempt>,
+    wear_fence: Option<MiningWearFence>,
 }
 
-/// Main-hand evidence from the explicitly enabled fixture's component-free
-/// player inventory decoder. Item IDs are from mc26-data v0.262.2 registries.json.
+/// Hold timing uses tool class only; slot and wear are private authority
+/// evidence, never editable stacks or preview durability predictions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FixtureMiningHand {
     Empty,
@@ -258,11 +260,37 @@ pub(crate) enum FixtureMiningHand {
     StonePickaxe,
 }
 
-struct MiningAttempt {
-    target: BlockPosition,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MiningHandEvidence {
     slot: usize,
     hand: FixtureMiningHand,
+    damage: u32,
+}
+
+impl From<inventory_wire::VerifiedMiningHand> for MiningHandEvidence {
+    fn from(proof: inventory_wire::VerifiedMiningHand) -> Self {
+        use inventory_wire::VerifiedMiningTool;
+        Self {
+            slot: usize::from(proof.selected),
+            hand: match proof.tool {
+                VerifiedMiningTool::Empty => FixtureMiningHand::Empty,
+                VerifiedMiningTool::WoodenPickaxe => FixtureMiningHand::WoodenPickaxe,
+                VerifiedMiningTool::StonePickaxe => FixtureMiningHand::StonePickaxe,
+            },
+            damage: proof.damage,
+        }
+    }
+}
+
+struct MiningAttempt {
+    target: BlockPosition,
+    evidence: MiningHandEvidence,
     interrupted: bool,
+}
+
+struct MiningWearFence {
+    before: MiningHandEvidence,
+    updated: Option<MiningHandEvidence>,
 }
 
 pub(crate) const FIXTURE_CHAT_MAX_LINES: usize = 8;
@@ -1227,7 +1255,28 @@ impl OfflineSession {
 
     fn apply_inventory_packet(&mut self, id: i32, bytes: &[u8]) -> Result<(), SessionError> {
         if let Some(inventory) = self.readonly_inventory.as_mut() {
-            return inventory.observe(id, bytes).map_err(SessionError::ReadonlyInventory);
+            if !self.fixture_mining.readonly_authority {
+                return inventory.observe(id, bytes).map_err(SessionError::ReadonlyInventory);
+            }
+            let receipt = inventory.observe_for_mining(id, bytes)
+                .map_err(SessionError::ReadonlyInventory)?
+                .map(|receipt| MiningHandEvidence::from(receipt.hand));
+            let current = self.fixture_mining_observed_hand();
+            if let Some(fence) = self.fixture_mining.wear_fence.as_mut() {
+                if fence.updated != current {
+                    fence.updated = None;
+                }
+                if let Some(receipt) = receipt.filter(|receipt| {
+                    Some(*receipt) == current
+                        && receipt.slot == fence.before.slot
+                        && receipt.hand == fence.before.hand
+                        && Some(receipt.damage) == fence.before.damage.checked_add(1)
+                }) {
+                    fence.updated = Some(receipt);
+                }
+            }
+            self.interrupt_fixture_mining_if_ineligible();
+            return Ok(());
         }
         let packet = inventory_wire::decode_clientbound(id, bytes).map_err(|error| {
             self.disable_fixture_inventory_swaps();
@@ -1296,25 +1345,64 @@ impl OfflineSession {
         Ok(())
     }
 
+    /// Dedicated read-only Direct mining profile. All ordinary editable
+    /// inventory writes remain blocked; only the existing scoped dig intent
+    /// path can consume this raw, explicitly selected hand authority.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn enable_fixture_mining_readonly(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh
+            || self.fixture_mining.enabled
+            || !matches!(self.fixture_door, FixtureDoorUse::Disabled)
+        {
+            return Err(SessionError::WrongPhase);
+        }
+        self.arm_fixture_readonly_inventory()?;
+        self.fixture_mining.enabled = true;
+        self.fixture_mining.readonly_authority = true;
+        Ok(())
+    }
+
     fn clear_fixture_mining_world(&mut self) {
         self.fixture_mining.active = None;
         self.fixture_mining.menu_snapshot_seen = false;
+        self.fixture_mining.wear_fence = None;
         // Do not touch connection-wide interaction sequences or pending ACKs.
     }
 
-    pub(crate) fn fixture_mining_hand(&self) -> Option<FixtureMiningHand> {
-        if !self.fixture_mining.enabled
-            || !self.fixture_mining.menu_snapshot_seen
-            || self.readonly_inventory.is_some()
-        {
+    fn fixture_mining_observed_hand(&self) -> Option<MiningHandEvidence> {
+        if !self.fixture_mining.enabled {
             return None;
         }
-        match self.inventory.held() {
-            None => Some(FixtureMiningHand::Empty),
-            Some(ItemStack { item_id: 941, count: 1 }) => Some(FixtureMiningHand::WoodenPickaxe),
-            Some(ItemStack { item_id: 951, count: 1 }) => Some(FixtureMiningHand::StonePickaxe),
-            Some(_) => None,
+        if self.fixture_mining.readonly_authority {
+            return self.readonly_inventory.as_ref()?.verified_mining_hand().map(Into::into);
         }
+        if !self.fixture_mining.menu_snapshot_seen || self.readonly_inventory.is_some() {
+            return None;
+        }
+        // Legacy editable fixture supports only its original component-free stacks.
+        let hand = match self.inventory.held() {
+            None => FixtureMiningHand::Empty,
+            Some(ItemStack { item_id: 941, count: 1 }) => FixtureMiningHand::WoodenPickaxe,
+            Some(ItemStack { item_id: 951, count: 1 }) => FixtureMiningHand::StonePickaxe,
+            Some(_) => return None,
+        };
+        Some(MiningHandEvidence { slot: self.inventory.selected_slot(), hand, damage: 0 })
+    }
+
+    fn fixture_mining_eligible_hand(&self) -> Option<MiningHandEvidence> {
+        let current = self.fixture_mining_observed_hand()?;
+        if let Some(fence) = &self.fixture_mining.wear_fence {
+            // A post-STOP ACK, full-menu replacement, other-slot update or
+            // unchanged echo cannot unlock another pickaxe use.
+            if fence.updated != Some(current) {
+                return None;
+            }
+        }
+        Some(current)
+    }
+
+    pub(crate) fn fixture_mining_hand(&self) -> Option<FixtureMiningHand> {
+        self.fixture_mining_eligible_hand().map(|evidence| evidence.hand)
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
@@ -1330,12 +1418,10 @@ impl OfflineSession {
     }
 
     fn interrupt_fixture_mining_if_ineligible(&mut self) {
-        let hand = self.fixture_mining_hand();
+        let evidence = self.fixture_mining_observed_hand();
         let survival = self.player_status.mode == Some(GameMode::Survival);
         if let Some(active) = self.fixture_mining.active.as_mut() {
-            active.interrupted |= !survival
-                || hand != Some(active.hand)
-                || active.slot != self.inventory.selected_slot();
+            active.interrupted |= !survival || evidence != Some(active.evidence);
         }
     }
 
@@ -1356,8 +1442,8 @@ impl OfflineSession {
             return Ok(Vec::new());
         }
 
-        let hand = self.fixture_mining_hand();
-        let eligible = hand.is_some() && self.player_status.mode == Some(GameMode::Survival);
+        let evidence = self.fixture_mining_eligible_hand();
+        let eligible = evidence.is_some() && self.player_status.mode == Some(GameMode::Survival);
         let active = self.fixture_mining.active.as_ref();
         match action {
             DigAction::Start if !eligible || active.is_some() => return Ok(Vec::new()),
@@ -1365,8 +1451,7 @@ impl OfflineSession {
                 if !eligible || !active.is_some_and(|attempt| {
                     !attempt.interrupted
                         && attempt.target == hit.position
-                        && attempt.slot == self.inventory.selected_slot()
-                        && hand == Some(attempt.hand)
+                        && evidence == Some(attempt.evidence)
                 }) => return Ok(Vec::new()),
             DigAction::Abort
                 if !active.is_some_and(|attempt| attempt.target == hit.position) =>
@@ -1396,14 +1481,19 @@ impl OfflineSession {
         }
         let mut bytes = self.framing.encode(id, &payload).map_err(SessionError::Framing)?;
         bytes.extend(swing);
-        self.fixture_mining.active = hand
+        if let Some(evidence) = evidence {
+            if action == DigAction::Start {
+                self.fixture_mining.wear_fence = None;
+            } else if action == DigAction::Finish
+                && self.fixture_mining.readonly_authority
+                && evidence.hand != FixtureMiningHand::Empty
+            {
+                self.fixture_mining.wear_fence = Some(MiningWearFence { before: evidence, updated: None });
+            }
+        }
+        self.fixture_mining.active = evidence
             .filter(|_| action == DigAction::Start)
-            .map(|hand| MiningAttempt {
-                target: hit.position,
-                slot: self.inventory.selected_slot(),
-                hand,
-                interrupted: false,
-            });
+            .map(|evidence| MiningAttempt { target: hit.position, evidence, interrupted: false });
         Ok(bytes)
     }
 
@@ -1906,8 +1996,12 @@ impl OfflineSession {
                             .is_ok_and(|(id, width)| id >= 0 && width == packet.payload.len()),
                         _ => false,
                     };
-                    if clears {
+                    if clears || self.fixture_mining.readonly_authority {
                         inventory.clear();
+                        if let Some(fence) = self.fixture_mining.wear_fence.as_mut() {
+                            fence.updated = None;
+                        }
+                        self.interrupt_fixture_mining_if_ineligible();
                     }
                     return Ok(Vec::new());
                 }
