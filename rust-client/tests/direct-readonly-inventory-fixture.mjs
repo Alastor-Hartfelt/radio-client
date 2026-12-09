@@ -56,6 +56,7 @@ const full = (state, first, second = empty, carried = empty) => Buffer.concat([
 ]);
 const slot = (state, value) => Buffer.concat([Buffer.from([0x14, 0, state, 0, 36]), value]);
 const cursor = value => Buffer.concat([Buffer.from([0x60]), value]);
+const playerSlot = (index, stack) => Buffer.concat([Buffer.from([0x6c, index]), stack]);
 
 async function until(check, label) {
   const end = performance.now() + 4500;
@@ -121,6 +122,10 @@ try {
     assert.equal(await row(1).textContent(), 'Slot 1: 1 item, with components');
     assert.equal(await row(9).textContent(), 'Slot 9: empty');
     assert.equal(await row(1).getAttribute('aria-current'), 'true');
+    const equipment = panel.getByRole('list', { name: 'Armor and offhand' });
+    const gear = label => equipment.getByRole('listitem').filter({ hasText: new RegExp(`^${label}:`) });
+    assert.equal(await equipment.getByRole('listitem').count(), 5);
+    assert.equal(await gear('Offhand').textContent(), 'Offhand: empty');
 
     if (route === routes[1]) {
       const beforeInvalid = received.length;
@@ -165,6 +170,32 @@ try {
       assert.equal(await panel.locator('output').textContent(), aggregate);
       assert.deepEqual(received.slice(known).map(body => body[0]), [0x1c, 0x1c, 0x1c, 0x1c]);
       assert.doesNotMatch(await panel.textContent(), /X|959/, 'wire names and item IDs never surface in the report');
+      // Exact raw player inventory indices (not equipment packet ordinals):
+      // main inventory 35, head 39, offhand 40, and internal-only body 41.
+      const helmet = Buffer.from('01e20701000307', 'hex'); // iron helmet with DAMAGE 7
+      const beforeGear = received.length;
+      peer.sendPlay(playerSlot(39, helmet));
+      peer.sendPlay(playerSlot(40, sword));
+      peer.sendPlay(playerSlot(35, Buffer.from([5, 1, 0, 0])));
+      peer.sendPlay(playerSlot(41, helmet));
+      peer.keepAlive();
+      await until(() => peer.keepAliveReplies === 6, 'dedicated corrections did not reach heartbeat');
+      assert.deepEqual(received.slice(beforeGear).map(body => body[0]), [0x1c]);
+      assert.equal(await gear('Head').textContent(), 'Head: 1 item, with components');
+      assert.equal(await gear('Chest').textContent(), 'Chest: empty');
+      assert.equal(await gear('Offhand').textContent(), 'Offhand: 1 item, with components');
+      assert.equal(await row(1).textContent(), 'Slot 1: 3 items');
+      assert.equal(await row(1).getAttribute('aria-current'), 'true');
+      assert.match(await panel.locator('output').textContent(),
+        /revision 3 · 5 occupied slots · 3 with components · 12 items · cursor 1/);
+      peer.sendPlay(playerSlot(40, empty));
+      peer.keepAlive();
+      await until(() => peer.keepAliveReplies === 7, 'authoritative offhand clear did not reach heartbeat');
+      assert.equal(await gear('Offhand').textContent(), 'Offhand: empty');
+      assert.match(await panel.locator('output').textContent(),
+        /revision 3 · 4 occupied slots · 2 with components · 11 items · cursor 1/);
+      assert.doesNotMatch(await panel.textContent(), /994|959|X/);
+      assert.deepEqual(received.slice(beforeGear).map(body => body[0]), [0x1c, 0x1c]);
       await page.keyboard.down('w');
       try { await until(() => peer.movement.length, 'read-only mode must preserve movement'); }
       finally { await page.keyboard.up('w'); }
@@ -175,7 +206,7 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, and rejects malformed snapshots.');
+  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, shows authoritative armor/offhand corrections, and rejects malformed snapshots.');
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
