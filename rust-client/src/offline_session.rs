@@ -758,6 +758,12 @@ impl OfflineSession {
         Ok(())
     }
 
+    /// A scoped bridge must first own the one exact action it issued.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn fixture_block_action_acknowledged(&self) -> bool {
+        self.interactions.idle()
+    }
+
     pub fn position_revision(&self) -> u64 {
         self.position_revision
     }
