@@ -143,6 +143,7 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
   const movement = [];
   let playPongs = 0;
   let chunkAcks = 0;
+  let playerLoadedAcks = 0;
   let gapOpened = false;
   let swung = 0;
   let entityAttacks = 0;
@@ -240,9 +241,10 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
       return;
     }
     if (live && trace.at(-1) === 'play-spawn-position') {
-      if (onPlayerLoaded && body[0] === 0x2c) {
+      if (body[0] === 0x2c) {
         assert.deepEqual(body, Buffer.from([0x2c]), 'Player Loaded has an empty Java payload');
-        onPlayerLoaded();
+        assert.equal(++playerLoadedAcks, 1, 'one Player Loaded per synthetic join');
+        onPlayerLoaded?.();
         return;
       }
       if (body[0] === 0x01) {
@@ -438,6 +440,7 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
     movement,
     actions,
     get chunkAcks() { return chunkAcks; },
+    get playerLoadedAcks() { return playerLoadedAcks; },
     get swung() { return swung; },
     get entityAttacks() { return entityAttacks; },
     get entitySwings() { return entitySwings; },

@@ -334,6 +334,7 @@ test('actual Wisp reconnect renegotiates independent threshold-zero and raw Java
 // than at its section-local index (which would misplace the world by 64).
 function assertStockWall(peer) {
   assert.equal(peer.chunkAcks, 1, 'each stock-height column batch must be acknowledged');
+  assert.equal(peer.playerLoadedAcks, 1, 'each fresh stock-height join reports Player Loaded once');
   const first = peer.movement[0];
   const hit = peer.movement.find(({ collided }) => collided);
   assert.ok(first && first.z > 9, 'first move precedes the controlled stone wall');
@@ -366,6 +367,7 @@ test('explicit read-only wall probe confirms y=1 footing and blocking on both st
       assertStockWall(peer);
       const result = report.observations[i];
       assert.ok(result.wallCollision.horizontalCollisionReports >= 1 && result.voluntaryClose && result.orderlyTcp);
+      assert.equal(result.playerLoadedAcks, 1, 'actual Wisp stream observed one empty Player Loaded');
       assert.deepEqual(peer.actions, []);
       assert.deepEqual(peer.selections, []);
       assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0, 'no mutation packets');

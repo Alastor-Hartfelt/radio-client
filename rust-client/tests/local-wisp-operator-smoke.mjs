@@ -189,14 +189,17 @@ function observationWire(evidence) {
   let loginPending = Buffer.alloc(0);
   let clientPending = Buffer.alloc(0);
   let negotiated = null;
+  let clientFrames = 0;
+  let sawInitialPose = false;
   let armed = false;
   let lastPosition;
   const counts = {
     movement: 0, horizontalCollisions: 0, keepAlive: 0, teleports: 0,
-    voluntaryClose: 0, writePending: false, anomaly: false,
+    playerLoaded: 0, voluntaryClose: 0, writePending: false, anomaly: false,
   };
   function handle(body) {
-    if (!armed) return;
+    // Handshake and Login Start are always sent before server compression.
+    if (clientFrames++ < 2) return;
     if (negotiated?.mode === 'threshold') {
       const expanded = readVarInt(body);
       if (!expanded || expanded[0] < 0 || expanded[0] > FRAME_LIMIT) throw new Error('invalid Java compression length');
@@ -204,6 +207,16 @@ function observationWire(evidence) {
       body = expanded[0] ? inflateSync(data, { maxOutputLength: expanded[0] }) : data;
       if (expanded[0] && body.length !== expanded[0]) throw new Error('invalid expanded length');
     }
+    // The single-world observer accepts and counts the readiness signal even
+    // if it arrives before pixels are sampled to arm movement observation.
+    // Unlike the dedicated synthetic test, this does not infer dimension epochs.
+    if (body[0] === 0x1f && body.length === 34 && !(body[33] & ~3)) sawInitialPose = true;
+    if (body[0] === 0x2c) {
+      if (body.length !== 1 || !sawInitialPose || ++counts.playerLoaded !== 1)
+        throw new Error('invalid or repeated Player Loaded');
+      return;
+    }
+    if (!armed) return;
     // Explicit non-mutating Play sends supported by the observer. No action,
     // item selection, container, resource, chat, or transfer writes.
     switch (body[0]) {
@@ -461,6 +474,7 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
       observations.push({
         stage: index ? 'fresh-reconnect' : 'sustained-play',
         observedMs: elapsed, movementReports: wire.counts.movement, heartbeatReplies: wire.counts.keepAlive,
+        playerLoadedAcks: wire.counts.playerLoaded,
         voluntaryClose: true, orderlyTcp: true, javaCompression: wire.javaCompression,
         cachedMesh: { distinctColumns: finalState.distinctMeshedColumns, countCapped: finalState.meshCountCapped },
         ...(wallCollision ? { wallCollision } : {}),
