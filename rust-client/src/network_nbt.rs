@@ -13,6 +13,33 @@ impl<'a> NetworkNbt<'a> {
     pub fn as_bytes(&self) -> &'a [u8] {
         self.0
     }
+
+    /// Walk the top-level compound without allocating or visiting nested fields.
+    /// Names remain Java modified UTF-8; payloads exclude the tag ID and name.
+    pub fn visit_compound(
+        &self,
+        mut visitor: impl FnMut(&'a [u8], u8, &'a [u8]),
+    ) -> Result<(), NbtError> {
+        let mut reader = Reader {
+            input: self.0,
+            cursor: 0,
+            tags: 1,
+        };
+        let root = reader.byte()?;
+        if root != 10 {
+            return Err(NbtError::InvalidTag(root));
+        }
+        loop {
+            let tag = reader.byte()?;
+            if tag == 0 {
+                return Ok(());
+            }
+            let name = reader.string()?;
+            let start = reader.cursor;
+            reader.payload(tag, 1)?;
+            visitor(name, tag, &self.0[start..reader.cursor]);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,7 +56,11 @@ pub enum NbtError {
 /// Validate one complete tag prefix. Returns the borrowed tag and bytes consumed.
 /// Rejects TAG_End as a root: optional registry data uses a separate presence flag.
 pub fn decode_prefix(input: &[u8]) -> Result<(NetworkNbt<'_>, usize), NbtError> {
-    let mut reader = Reader { input, cursor: 0, tags: 0 };
+    let mut reader = Reader {
+        input,
+        cursor: 0,
+        tags: 0,
+    };
     let tag = reader.byte()?;
     reader.payload(tag, 0)?;
     let used = reader.cursor;
@@ -48,7 +79,10 @@ impl<'a> Reader<'a> {
         if end > MAX_BYTES {
             return Err(NbtError::ByteLimit);
         }
-        let result = self.input.get(self.cursor..end).ok_or(NbtError::Incomplete)?;
+        let result = self
+            .input
+            .get(self.cursor..end)
+            .ok_or(NbtError::Incomplete)?;
         self.cursor = end;
         Ok(result)
     }
@@ -69,7 +103,7 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn string(&mut self) -> Result<(), NbtError> {
+    fn string(&mut self) -> Result<&'a [u8], NbtError> {
         let length = self.take(2)?;
         let length = usize::from(u16::from_be_bytes([length[0], length[1]]));
         let bytes = self.take(length)?;
@@ -84,14 +118,15 @@ impl<'a> Reader<'a> {
                 _ => return Err(NbtError::InvalidModifiedUtf8),
             };
             offset += 1;
-            let suffix = bytes.get(offset..offset + continuations)
+            let suffix = bytes
+                .get(offset..offset + continuations)
                 .ok_or(NbtError::InvalidModifiedUtf8)?;
             if suffix.iter().any(|b| b & 0xc0 != 0x80) {
                 return Err(NbtError::InvalidModifiedUtf8);
             }
             offset += continuations;
         }
-        Ok(())
+        Ok(bytes)
     }
 
     fn payload(&mut self, tag: u8, depth: usize) -> Result<(), NbtError> {
@@ -103,15 +138,26 @@ impl<'a> Reader<'a> {
         }
         self.tags += 1;
         match tag {
-            1 => { self.take(1)?; }
-            2 => { self.take(2)?; }
-            3 | 5 => { self.take(4)?; }
-            4 | 6 => { self.take(8)?; }
+            1 => {
+                self.take(1)?;
+            }
+            2 => {
+                self.take(2)?;
+            }
+            3 | 5 => {
+                self.take(4)?;
+            }
+            4 | 6 => {
+                self.take(8)?;
+            }
             7 => self.array(1)?,
-            8 => self.string()?,
+            8 => {
+                self.string()?;
+            }
             9 => {
                 let item_tag = self.byte()?;
-                let length = usize::try_from(self.length()?).map_err(|_| NbtError::InvalidLength)?;
+                let length =
+                    usize::try_from(self.length()?).map_err(|_| NbtError::InvalidLength)?;
                 if item_tag > 12 || (item_tag == 0 && length != 0) {
                     return Err(NbtError::InvalidTag(item_tag));
                 }
@@ -146,10 +192,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn top_level_visitor_skips_nested_fields_and_borrows_exact_payloads() {
+        let wire = b"
+
+\x00\x01c\x01\x00\x01x\x01\x00\x03\x00\x01y\x00\x00\x01\x80\x00";
+        let (tag, _) = decode_prefix(wire).unwrap();
+        let mut visited = Vec::new();
+        tag.visit_compound(|name, tag, value| visited.push((name, tag, value)))
+            .unwrap();
+        assert_eq!(
+            visited,
+            [
+                (&b"c"[..], 10, &b"\x01\x00\x01x\x01\x00"[..]),
+                (&b"y"[..], 3, &b"\x00\x00\x01\x80"[..]),
+            ]
+        );
+        let (number, _) = decode_prefix(b"\x01\x00").unwrap();
+        assert_eq!(
+            number.visit_compound(|_, _, _| unreachable!()),
+            Err(NbtError::InvalidTag(1))
+        );
+    }
+
+    #[test]
     fn anonymous_compound_list_and_java_utf_are_scanned_without_overread() {
         let bytes = [
-            10, 8, 0, 1, b's', 0, 8, 0xc0, 0x80, 0xed, 0xa0, 0xbd, 0xed, 0xb2, 0x9c,
-            9, 0, 1, b'l', 3, 0, 0, 0, 1, 0, 0, 0, 5, 0, 99,
+            10, 8, 0, 1, b's', 0, 8, 0xc0, 0x80, 0xed, 0xa0, 0xbd, 0xed, 0xb2, 0x9c, 9, 0, 1, b'l',
+            3, 0, 0, 0, 1, 0, 0, 0, 5, 0, 99,
         ];
         let (tag, used) = decode_prefix(&bytes).unwrap();
         assert_eq!(tag.as_bytes(), &bytes[..bytes.len() - 1]);
@@ -196,6 +265,9 @@ mod tests {
         }
         assert_eq!(decode_prefix(&nested), Err(NbtError::DepthLimit));
         assert_eq!(decode_prefix(&[9, 1, 0, 1, 0, 0]), Err(NbtError::TagLimit));
-        assert_eq!(decode_prefix(&[12, 127, 255, 255, 255]), Err(NbtError::ByteLimit));
+        assert_eq!(
+            decode_prefix(&[12, 127, 255, 255, 255]),
+            Err(NbtError::ByteLimit)
+        );
     }
 }
