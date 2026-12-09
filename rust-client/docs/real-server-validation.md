@@ -86,6 +86,18 @@ Start with a configuration or first-column smoke test through the selected trans
 
 A pass through Wisp does not verify Direct EaglerX. Keep the two results separate and record the first unsupported packet or block state by numeric ID if a check stops. Never relax the normal protocol checks just to make a smoke result pass. A placeholder-render test, if explicitly requested, is separate from block-for-block accuracy.
 
+## Same-socket dimension change
+
+After the first route passes, test a normal dimension transfer only in a
+disposable world prepared by its operator. Keep the socket open: verify the
+destination camera and terrain, movement and server agreement once a new
+input is made, and a return to the first dimension. Stale terrain, entities,
+light, or held input surviving the transfer is a failure. Record any relative
+first correction or readiness blocker separately rather than masking it as a
+network drop. The synthetic Direct fixture uses an absolute correction and
+distinct chunk layouts; the native tests cover stock layout decoding. Neither
+path tests portals, vanilla load completion, or actual server agreement.
+
 ## Terrain scope
 
 The strict preview recognizes dry and moist farmland states 5319–5326 and

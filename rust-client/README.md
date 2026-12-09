@@ -98,7 +98,15 @@ The Chromium smoke prints one navigation-to-ready sample for the isolated softwa
 4. **Radio parity:** use independently owned or licensed assets and restore Radio branding/layout, settings, modules and keybinds. Verify on desktop, Chromebook and Android with representative controls and worlds; measure startup, transfer size, frame times and memory.
 5. **Release gate:** compare behavior side by side against original Radio. Keep the original branch and deployment intact. Only replace production after verification and Christopher’s approval.
 
-[Controlled real-server acceptance checklist](docs/real-server-validation.md)
+Packaged Chromium supplies a synthetic Direct Respawn on the same socket,
+clears the first world's pixels and controls, acknowledges the fresh absolute
+pose, and draws the new terrain at reused chunk coordinates. A trusted held
+key (including a browser repeat) does not resume movement until released and
+pressed again. The separate native fixtures verify the stock Overworld and
+Nether layouts and fresh lighting. These tests do not verify that a real
+server transfers a player or that its movement remains in sync. See [dimension
+load and readiness limits](docs/dimension-load-protocol-26.2.md) and the
+[controlled real-server acceptance checklist](docs/real-server-validation.md).
 
 ## References and license boundaries
 
