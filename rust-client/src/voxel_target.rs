@@ -303,4 +303,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn oak_door_rays_follow_the_exact_closed_and_open_panels() {
+        let mut world = World::default();
+        let x = -2;
+        let z = -1;
+        for (y, closed, opened) in [(0, 5_666, 5_664), (1, 5_658, 5_656)] {
+            let eye_y = y as f32 + 0.5;
+            world.set_block(x, y, z - 1, 1);
+            world.set_block(x, y, z, closed);
+            let hit = target(&world, [-1.5, eye_y, 1.5], [0.0, 0.0, -1.0], 4.0).unwrap();
+            assert_eq!((hit.block, hit.face, hit.cursor), ([x, y, z], Face::South, [0.5, 0.5, 1.0]));
+            world.set_block(x, y, z, opened);
+            let center = target(&world, [-1.5, eye_y, 1.5], [0.0, 0.0, -1.0], 4.0).unwrap();
+            assert_eq!(center.block, [x, y, z - 1]);
+            let side = target(&world, [-1.5, eye_y, -0.5], [-1.0, 0.0, 0.0], 1.0).unwrap();
+            assert_eq!((side.block, side.face, side.cursor), ([x, y, z], Face::East, [3.0/16.0, 0.5, 0.5]));
+        }
+    }
+
 }
