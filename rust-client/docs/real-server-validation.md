@@ -187,6 +187,24 @@ and wood also use full-cube flat proxies; log and wood axes share one bark
 color per species, not vanilla texture or rotation behavior. Ice, glass,
 stripped logs, leaves and fluids remain outside this slice. Soul sand keeps its full outline and mesh but its separate collision box is 14/16 high. Slowdown, Soul Speed, soul fire and textures are not simulated.
 
+## Passive oak-door boundary
+
+The passive preview recognizes four Java 26.2 oak-door states: north
+facing, left hinge, and unpowered, with closed lower/upper states
+5666/5658 and open lower/upper states 5664/5656. The [pinned shape extraction](https://github.com/mj41/mc26-data/blob/e8fe67509133c2999aaf40fa810f3b6a4a8c2a58/block_behaviour.json)
+gives each half a full-block height and a 3/16-thick panel. Closed occupies
+the south edge of its cell; open occupies the west edge. The original
+flat preview color does not reproduce Minecraft’s door textures.
+
+A retained closed lower or upper panel still blocks ordinary centered
+movement. Once the server updates both halves, the center path is
+passable on the same connection while the open side remains solid.
+The browser does not toggle the door or infer movement from an
+acknowledgment, and its generic block actions cannot operate on these
+verified panels or break their immediate lower support. Other orientations,
+hinges, powered states and door families are outside this fixture. This
+is not a test of redstone, vanilla textures, or a live server.
+
 ## Survival dig acceptance boundary
 
 The desktop-only Direct fixture checks Java 26.2 Player Action (`0x29`):
