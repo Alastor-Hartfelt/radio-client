@@ -828,7 +828,7 @@ impl OfflineSession {
     /// Enable the one-shot aimed-table path, not the legacy unsolicited menu path.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn arm_fixture_table_acquisition(&mut self) -> Result<(), SessionError> {
-        self.arm_fixture_craft_pickup()?;
+        self.arm_craft(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithPickup)?;
         self.fixture_table = FixtureTableAcquisition::Available;
         Ok(())
     }
@@ -1751,9 +1751,9 @@ impl OfflineSession {
                                 }
                                 FixtureTableAcquisition::Pending => {
                                     self.fixture_table = FixtureTableAcquisition::Terminal;
-                                    // The reducer also checks the exact fixture container
-                                    // and crafting menu type. ACK alone never reaches here.
-                                    let _ = self.fixture_craft.observe_open(&open);
+                                    // Only the pending aimed path may bind a stock
+                                    // ServerPlayer menu ID, never an ACK or a reopen.
+                                    let _ = self.fixture_craft.observe_aimed_open(&open);
                                 }
                                 FixtureTableAcquisition::Available => {
                                     self.invalidate_fixture_table_wait();
