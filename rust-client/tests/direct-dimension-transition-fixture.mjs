@@ -1,0 +1,252 @@
+// Real Chromium and packaged Rust/Wasm, on one synthetic Direct 26.2 socket.
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
+import { chromium } from 'playwright';
+import { PNG } from 'pngjs';
+import { WebSocketServer } from 'ws';
+import {
+  createDirectInteractivePeer, directInteractiveUsername, expectedDirectInteractiveTrace,
+} from './direct-interactive-peer.mjs';
+import { fixtureRegistries } from './network-terrain-peer.mjs';
+
+const host = '127.0.0.1';
+const path = '/fixture-dimension-transition';
+const mime = new Map([
+  ['/pkg/radio_rust_web.js', 'text/javascript'],
+  ['/pkg/radio_rust_web_bg.wasm', 'application/wasm'],
+]);
+const identifier = value => Buffer.concat([Buffer.from([value.length]), Buffer.from(value)]);
+const alternate = identifier('radio:transition');
+const prior = identifier('minecraft:overworld');
+const dimensionRegistry = identifier('minecraft:dimension_type');
+const originalRegistry = fixtureRegistries()[0];
+const height = Buffer.from([3, 0, 6, ...Buffer.from('height'), 0, 0, 0, 32]);
+const nextRegistry = Buffer.concat([
+  Buffer.from([7]), dimensionRegistry, Buffer.from([2]),
+  originalRegistry.subarray(2 + dimensionRegistry.length),
+  alternate, Buffer.from([1, 10, 3, 0, 5, ...Buffer.from('min_y'), 0, 0, 0, 0]),
+  height, Buffer.from([1, 0, 12, ...Buffer.from('has_skylight'), 1, 0]),
+]);
+const respawn = Buffer.concat([
+  Buffer.from([0x52, 1]), alternate, Buffer.alloc(8),
+  Buffer.from([1, 0xff, 0, 1, 0, 0, 0, 0]),
+]);
+
+function replacementColumn() {
+  // Stone floor at Y=3 in a differently sized, exactly two-section column.
+  // Y index is the high nibble of all 4096 X-fastest block positions.
+  const counts = Buffer.alloc(4);
+  counts.writeUInt16BE(256);
+  const packed = Buffer.alloc(2048);
+  for (let z = 0; z < 16; ++z) packed.writeBigUInt64BE(0x1111111111111111n, (3 * 16 + z) * 8);
+  const lower = Buffer.concat([counts, Buffer.from([4, 2, 0, 1]), packed, Buffer.alloc(2)]);
+  const upper = Buffer.alloc(8); // zero counters; air and biome 0 singletons
+  const size = lower.length + upper.length;
+  return Buffer.concat([
+    Buffer.from([0x2d]), Buffer.alloc(9), Buffer.from([(size & 127) | 128, size >> 7]),
+    lower, upper, Buffer.alloc(7),
+  ]);
+}
+
+const errors = [];
+const server = createServer(async ({ url }, response) => {
+  if (url === '/') return response.writeHead(200, { 'Content-Type': 'text/html' }).end(
+    '<!doctype html><p id="status"></p><canvas id="game" tabindex="0" style="display:block;width:640px;height:400px"></canvas>',
+  );
+  if (!mime.has(url)) return response.writeHead(404).end();
+  try {
+    const body = await readFile(new URL('../site' + url, import.meta.url));
+    response.writeHead(200, { 'Content-Type': mime.get(url) }).end(body);
+  } catch { response.writeHead(500).end(); }
+});
+const relay = new WebSocketServer({ noServer: true, maxPayload: 4096 });
+let session;
+server.on('upgrade', (request, socket, head) => {
+  if (session || request.url !== path || request.headers.origin !== `http://${host}:${server.address().port}`) {
+    socket.destroy();
+    return;
+  }
+  relay.handleUpgrade(request, socket, head, ws => relay.emit('connection', ws));
+});
+relay.on('connection', socket => {
+  let phase = 'first';
+  let nextBatch = false;
+  let previousWorldFenced = false;
+  let nextAck = 0;
+  let sentRegistry = false;
+  let sentLogin = false;
+  const peer = createDirectInteractivePeer({
+    send(bytes) {
+      if (bytes.equals(originalRegistry)) {
+        assert.equal(sentRegistry, false);
+        sentRegistry = true;
+        bytes = nextRegistry;
+      }
+      if (!sentLogin && bytes[0] === 0x31) {
+        assert.equal(bytes[6], 1);
+        assert.ok(bytes.subarray(7, 7 + prior.length).equals(prior));
+        sentLogin = true;
+        bytes = Buffer.concat([bytes.subarray(0, 6), Buffer.from([2]), prior, alternate, bytes.subarray(7 + prior.length)]);
+      }
+      socket.send(bytes);
+    },
+    validateMovement({ x, y, z, onGround }) {
+      // An already-sent old-world sample can be in flight until the ordered
+      // first post-respawn heartbeat response reaches the peer.
+      const oldWorld = phase === 'first' ||
+        (phase === 'between' && !previousWorldFenced && Math.abs(y - 1) < 0.001);
+      assert.ok(oldWorld || phase === 'second', 'held W leaked into the new dimension without a fresh trusted press');
+      return Math.abs(x - 8) < 0.015 && Math.abs(y - (oldWorld ? 1 : 4)) < 0.001 &&
+        onGround && z > 8.29 && z < 12.01;
+    },
+  });
+  session = {
+    peer, socket,
+    get nextAck() { return nextAck; },
+    transition() {
+      assert.equal(phase, 'first');
+      assert.ok(sentRegistry && sentLogin);
+      phase = 'between';
+      peer.sendPlay(respawn);
+    },
+    column() {
+      assert.equal(phase, 'between');
+      assert.equal(nextBatch, false);
+      nextBatch = true;
+      peer.sendPlay(Buffer.from([0x0c]));
+      peer.sendPlay(replacementColumn());
+      peer.sendPlay(Buffer.from([0x0b, 1]));
+    },
+    fencePreviousWorld() { previousWorldFenced = true; },
+    rearm() { phase = 'second'; },
+  };
+  socket.on('error', error => errors.push(error.message));
+  socket.on('message', (data, binary) => {
+    try {
+      if (nextBatch && data[0] === 0x0b) {
+        assert.equal(binary, true);
+        assert.equal(nextAck, 0);
+        assert.deepEqual(data, Buffer.from([0x0b, 0x40, 0x80, 0, 0]), 'exact second batch receipt');
+        ++nextAck;
+      } else peer.receive(data, binary);
+    } catch (error) { errors.push(error.message); socket.close(1002, 'unexpected transition traffic'); }
+  });
+  socket.once('close', (code, reason) => {
+    try { peer.observeClose(code, reason); }
+    catch (error) { errors.push(error.message); }
+  });
+});
+
+async function until(check, label) {
+  const end = performance.now() + 4800;
+  do {
+    assert.deepEqual(errors, [], label);
+    if (await check()) return;
+    await delay(10);
+  } while (performance.now() < end);
+  assert.deepEqual(errors, [], label);
+  assert.fail(label);
+}
+async function pixels(canvas) {
+  const image = PNG.sync.read(await canvas.screenshot({ timeout: 3500, animations: 'disabled' }));
+  const hue = { grass: 0, stone: 0, sky: 0 };
+  for (let i = 0; i < image.data.length; i += 4) {
+    const [r, g, b] = image.data.subarray(i, i + 3);
+    if (g > r + 15 && g > b + 22) ++hue.grass;
+    if (Math.max(r, g, b) - Math.min(r, g, b) < 9 && r > 35 && r < 200) ++hue.stone;
+    if (b > r + 18 && b > g + 6) ++hue.sky;
+  }
+  return hue;
+}
+
+await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, host, resolve); });
+const origin = `http://${host}:${server.address().port}`;
+let browser;
+try {
+  browser = await chromium.launch({
+    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+  });
+  const page = await browser.newPage({ viewport: { width: 760, height: 530 } });
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin === origin && (url.pathname === '/' || mime.has(url.pathname))) return route.continue();
+    errors.push('unexpected non-fixture HTTP request');
+    return route.abort();
+  });
+  await page.goto(origin);
+  await page.evaluate(async ({ ws, username }) => {
+    const mod = await import('/pkg/radio_rust_web.js');
+    await mod.default();
+    globalThis.transitionDone = mod.probe_eagler_local_interactive(ws, username)
+      .then(ok => ({ ok }), error => ({ error: String(error) }));
+  }, { ws: origin.replace(/^http:/, 'ws:') + path, username: directInteractiveUsername });
+  const canvas = page.locator('#game');
+  const number = async key => Number(await canvas.getAttribute('data-' + key));
+  const pose = async () => (await canvas.getAttribute('data-camera'))?.split(';')[0].split(',').map(Number) ?? [];
+  await until(async () => session?.peer.chunkAcks === 1 && session.peer.keepAliveReplies === 1 &&
+    await canvas.getAttribute('data-terrain-remeshed-columns') === '0,0' &&
+    (await pixels(canvas)).grass > 1000, 'original grass column not rendered');
+  assert.deepEqual(session.peer.trace, expectedDirectInteractiveTrace());
+
+  await canvas.focus();
+  await page.keyboard.down('w');
+  await until(() => session.peer.movement.some(sample => sample.z < 11.98), 'trusted W never reached original world');
+  const firstRemesh = await number('terrain-remesh-serial');
+  session.transition(); // Deliberately leave the physical W down across reset.
+  const heartbeat = async count => {
+    session.peer.keepAlive();
+    await until(() => session.peer.keepAliveReplies === count, 'missing exact heartbeat response');
+  };
+  await heartbeat(2);
+  session.fencePreviousWorld();
+  const oldPoseCount = session.peer.movement.length;
+  await until(async () => {
+    if (await number('terrain-remesh-serial') <= firstRemesh || await number('vertices') !== 0) return false;
+    const colors = await pixels(canvas);
+    return colors.grass === 0 && colors.stone === 0 && colors.sky > 1000;
+  }, 'old terrain must actually disappear before the new absolute anchor');
+  assert.equal(await canvas.getAttribute('data-terrain-remeshed-columns'), '');
+
+  session.peer.sendTeleport({ position: [8, 4, 12] });
+  await until(() => session.peer.teleportAcks === 1, 'exact fresh teleport ACK and pose echo missing');
+  await heartbeat(3);
+  session.column();
+  await until(async () => session.nextAck === 1 &&
+    await canvas.getAttribute('data-terrain-remeshed-columns') === '0,0' &&
+    (await pose())[1] === 5.62 && (await pixels(canvas)).stone > 1000,
+  'replacement stone column did not render at new feet anchor');
+  assert.equal((await pixels(canvas)).grass, 0, 'old grass must not reappear over replacement stone');
+  const anchorFrame = await number('frame');
+  await heartbeat(4);
+  await until(async () => await number('frame') >= anchorFrame + 4, 'no live rendered frames after new anchor');
+  assert.equal(session.peer.movement.length, oldPoseCount, 'held W must not replay across respawn');
+
+  await page.keyboard.up('w');
+  session.rearm();
+  await page.keyboard.down('w');
+  try {
+    await until(() => session.peer.movement.slice(oldPoseCount).some(sample =>
+      sample.z < 11.98 && sample.onGround && !sample.collided), 'fresh trusted W did not move in replacement world');
+  } finally { await page.keyboard.up('w'); }
+  await heartbeat(5);
+  session.socket.close(1000, 'dimension transition complete');
+  const abort = new AbortController();
+  try {
+    assert.deepEqual(await Promise.race([
+      page.evaluate(() => globalThis.transitionDone),
+      delay(5000, null, { signal: abort.signal }).then(() => assert.fail('transition probe did not retire')),
+    ]), { ok: 'Synthetic direct EaglerX interactive session completed' });
+  } finally { abort.abort(); }
+  await until(() => session.peer.closed?.code === 1000, 'normal same-socket close not observed');
+  assert.deepEqual(errors, []);
+  assert.equal(await canvas.getAttribute('data-fixture-render-active'), 'false');
+  console.log('Chromium Direct respawn clears old pixels, accepts new layout/pose, then resumes only fresh trusted W on the same socket.');
+} finally {
+  await browser?.close();
+  for (const socket of relay.clients) socket.terminate();
+  await new Promise(resolve => relay.close(resolve));
+  await new Promise(resolve => server.close(resolve));
+}
