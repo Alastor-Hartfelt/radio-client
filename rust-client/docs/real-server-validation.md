@@ -11,6 +11,12 @@ If the only available backend is Serverplex, identify and get authorization for 
 
 ## Local Wisp adapter
 
+The default browser suite exercises the packaged Rust/Wasm probe through this
+actual relay to a separate synthetic Java 776 TCP server on loopback. It
+checks configuration, spawn acknowledgement, first-column pixels and clean
+teardown. That covers the adapter end to end without starting Minecraft;
+the synthetic peer does not establish real-world compatibility.
+
 For an independently authorized disposable Java backend, install the existing test dependencies with `npm ci` from this directory. If it is already listening on `127.0.0.1:25565` and the test page is served on `http://127.0.0.1:8080`, start the relay separately:
 
 ```sh
