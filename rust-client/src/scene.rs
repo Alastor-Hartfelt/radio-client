@@ -90,11 +90,13 @@ fn network_vertices_with_light(
     let mut data = Vec::new();
     for layer in 0..section_count {
         let faces = mesh::mesh_section(world, [column[0], base_y + layer as i32, column[1]]);
-        if faces.len() > MAX_PREVIEW_FACES - data.len() / 54 {
+        let expanded_quads = faces.iter().try_fold(0_usize, |sum, face| {
+            sum.checked_add(geometry::quad_count(face))
+        })?;
+        if expanded_quads > MAX_PREVIEW_FACES - data.len() / 54 {
             return None;
         }
-        let triangles = geometry::triangles(&faces);
-        for (surface, vertices) in faces.iter().zip(triangles.chunks_exact(6)) {
+        for surface in &faces {
             let color = network_color(surface.face.state);
             let position = surface.light_position();
             let light = face_light(lighting, position);
@@ -103,11 +105,11 @@ fn network_vertices_with_light(
             }
             // Face-level preview only. No smooth lighting, occlusion, or time-of-day shaping yet.
             let shade = light.map_or(1.0, |level| 0.32 + 0.68 * f32::from(level) / 15.0);
-            for vertex in vertices {
+            geometry::visit_quad_vertices(surface, |vertex| {
                 data.extend_from_slice(&vertex.position);
                 data.extend_from_slice(&vertex.normal);
                 data.extend(color.iter().map(|value| value * shade));
-            }
+            });
         }
     }
     Some(data)
@@ -416,6 +418,11 @@ fn network_color(state: u32) -> [f32; 3] {
                 [0.86, 0.92, 0.95]
             }
             ShapeLookup::Solid(shape) => match shape.material {
+                ShapeMaterial::Glass(kind) => match kind {
+                    crate::block_registry::GlassKind::Clear => [0.66, 0.87, 0.95],
+                    crate::block_registry::GlassKind::Tinted => [0.43, 0.36, 0.56],
+                    crate::block_registry::GlassKind::Stained(color) => color.preview_rgb(),
+                },
                 ShapeMaterial::WoolCarpet(color) => color.preview_rgb(),
                 ShapeMaterial::SoulSand => [0.47, 0.35, 0.30],
                 _ => [0.75, 0.36, 0.75],
