@@ -205,6 +205,23 @@ verified panels or break their immediate lower support. Other orientations,
 hinges, powered states and door families are outside this fixture. This
 is not a test of redstone, vanilla textures, or a live server.
 
+## One opt-in door request
+
+The separate `local-door.html` test page can ask its exact same-origin
+loopback peer to open the verified oak door. An ordinary preview retains
+the passive door guard. The one-shot test requires a trusted desktop
+right-click on a matching resident closed lower/upper pair, a prepared
+Play position, and an authoritative empty selected hand. It sends one
+main-hand Use Item On (`0x42`), with no swing or local toggle.
+
+The acknowledgment accounts for the request, not the door state. The
+preview can count passage only after both exact server block updates
+have been accepted and the open pair was drawn. The earlier held
+movement does not qualify: crossing requires new movement through the
+center of that doorway on the same socket. Closing the socket cleanly
+without those checks is incomplete. The test does not validate other
+door variants, actual vanilla login, redstone, touch, or live servers.
+
 ## Survival dig acceptance boundary
 
 The desktop-only Direct fixture checks Java 26.2 Player Action (`0x29`):
