@@ -14,6 +14,101 @@ const MAX_MOVE: f32 = 4.0;
 const EDGE_EPSILON: f32 = 0.001;
 const SAFE_COORDINATE: f32 = 1_000_000.0;
 
+/// Default unscaled 26.2 avatar stances. Mojang 26.2 client SHA-1
+/// 2dc72797acbc1b63fc16a11c4ac393605f453754, Avatar.<clinit>:
+/// STANDING_DIMENSIONS and Pose.CROUCHING in the POSES map.
+/// This is not a pose selector or a movement implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerStance {
+    Standing,
+    Crouching,
+}
+
+impl PlayerStance {
+    pub const fn body_height(self) -> f32 {
+        match self {
+            Self::Standing => 1.8,
+            Self::Crouching => 1.5,
+        }
+    }
+
+    pub const fn eye_height(self) -> f32 {
+        match self {
+            Self::Standing => 1.62,
+            Self::Crouching => 1.27,
+        }
+    }
+
+    /// Convert an authoritative, unchanged feet anchor for rendering only.
+    /// Callers must not use the returned eye as a server feet coordinate.
+    pub fn eye_from_feet(self, mut feet: [f64; 3]) -> Option<[f64; 3]> {
+        if !valid_feet(feet) {
+            return None;
+        }
+        feet[1] += f64::from(self.eye_height());
+        Some(feet)
+    }
+}
+
+fn valid_feet(feet: [f64; 3]) -> bool {
+    feet.into_iter().all(|v| v.is_finite() && v.abs() <= f64::from(SAFE_COORDINATE))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StanceClearance {
+    Fits,
+    Obstructed,
+    Unknown,
+    Invalid,
+}
+
+/// Test only this stance at an authoritative feet anchor in the projected
+/// world. Exact touching is not penetration. Never certify a stance through
+/// unloaded cells or states whose collision has not been verified. Body
+/// movement, pose requests, world transitions and scaling are separate.
+pub fn stance_clearance(
+    world: &World,
+    feet: [f64; 3],
+    stance: PlayerStance,
+    mut loaded: impl FnMut([i32; 3]) -> bool,
+) -> StanceClearance {
+    use StanceClearance::*;
+    if !valid_feet(feet) {
+        return Invalid;
+    }
+    let [x, y, z] = feet;
+    let half_width = f64::from(0.6_f32) * 0.5;
+    let min = [x - half_width, y, z - half_width];
+    let max = [x + half_width, y + f64::from(stance.body_height()), z + half_width];
+    let Some(body) = Aabb::new(min, max) else { return Invalid; };
+    let lo = min.map(|v| v.floor() as i32);
+    // Upper bound is exclusive so unknown neighbors that only touch a face
+    // cannot block this query. At most two cells per X/Z axis and three Y.
+    let hi = max.map(|v| v.ceil() as i32 - 1);
+    let mut unknown = false;
+    for y in lo[1]..=hi[1] {
+        for z in lo[2]..=hi[2] {
+            for x in lo[0]..=hi[0] {
+                let cell = [x, y, z];
+                if !loaded(cell) {
+                    unknown = true;
+                    continue;
+                }
+                let state = world.block(x, y, z);
+                if !crate::terrain_view::is_verified_projected_state(state) {
+                    unknown = true;
+                    continue;
+                }
+                if solid_bounds(state, cell).is_some_and(|shape| body.overlaps(shape)) {
+                    return Obstructed;
+                }
+            }
+        }
+    }
+    if unknown { Unknown } else { Fits }
+}
+
+
 pub fn move_horizontal(world: &World, eye: [f32; 3], delta: [f32; 2]) -> ([f32; 3], bool) {
     if eye
         .into_iter()
@@ -402,6 +497,40 @@ pub fn move_vertical(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_low_ceiling_prevents_standing_but_crouch_fits_without_moving_feet() {
+        let mut world = World::default();
+        world.set_block(0, 1, 0, 13_331);
+        world.set_block(0, -1, 0, 5);
+        let feet = [0.5, 0.0, 0.5];
+        let loaded_above_floor = |[_, y, _]| y >= 0;
+        assert_eq!(stance_clearance(&world, feet, PlayerStance::Crouching, loaded_above_floor), StanceClearance::Fits);
+        assert_eq!(stance_clearance(&world, feet, PlayerStance::Standing, loaded_above_floor), StanceClearance::Obstructed);
+        assert_eq!(PlayerStance::Standing.eye_from_feet(feet), Some([0.5, f64::from(1.62_f32), 0.5]));
+        assert_eq!(PlayerStance::Crouching.eye_from_feet(feet), Some([0.5, f64::from(1.27_f32), 0.5]));
+        assert_eq!(stance_clearance(&world, [0.5, 0.001, 0.5], PlayerStance::Crouching, |_| true), StanceClearance::Obstructed);
+        world.set_block(0, 1, 0, 0);
+        assert_eq!(stance_clearance(&world, feet, PlayerStance::Standing, loaded_above_floor), StanceClearance::Fits);
+        let server_feet = [-2.5, -17.25, 3.75];
+        for stance in [PlayerStance::Standing, PlayerStance::Crouching] {
+            let eye = stance.eye_from_feet(server_feet).unwrap();
+            assert_eq!([eye[0], eye[1] - f64::from(stance.eye_height()), eye[2]], server_feet);
+        }
+    }
+
+    #[test]
+    fn stance_clearance_never_certifies_unknown_coverage_or_unverified_blocks() {
+        let mut world = World::default();
+        let feet = [0.1, 0.0, 0.5];
+        assert_eq!(stance_clearance(&world, feet, PlayerStance::Crouching, |[x, _, _]| x >= 0), StanceClearance::Unknown);
+        assert_eq!(stance_clearance(&world, feet, PlayerStance::Crouching, |_| true), StanceClearance::Fits);
+        world.set_block(-1, 1, 0, 0x8000 | 86);
+        assert_eq!(stance_clearance(&world, feet, PlayerStance::Standing, |_| true), StanceClearance::Unknown);
+        assert_eq!(stance_clearance(&world, [0.0, f64::NAN, 0.0], PlayerStance::Standing, |_| panic!("invalid pose reads no world")), StanceClearance::Invalid);
+        assert_eq!(PlayerStance::Standing.eye_from_feet([0.0, f64::INFINITY, 0.0]), None);
+    }
+
 
     #[test]
     fn refuses_tunneling_and_slides_along_the_wall() {
