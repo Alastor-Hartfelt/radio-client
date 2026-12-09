@@ -198,6 +198,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             player_info_wire::validate_player_info_update(payload).map_err(PlayError::PlayerInfo)?,
         player_info_wire::PLAY_PLAYER_INFO_REMOVE_ID =>
             player_info_wire::validate_player_info_remove(payload).map_err(PlayError::PlayerInfo)?,
+        recipe_sync_wire::RECIPE_BOOK_ADD_ID =>
+            recipe_sync_wire::discard_recipe_book_add(payload).map_err(PlayError::RecipeSync)?,
         recipe_sync_wire::CLIENTBOUND_PLAY =>
             recipe_sync_wire::validate_update_recipes(payload).map_err(PlayError::RecipeSync)?,
         _ => return decode_player_packet(id, payload),

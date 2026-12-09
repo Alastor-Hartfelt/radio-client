@@ -1,10 +1,14 @@
-//! Receipt-only Java 26.2 (protocol 776) Update Recipes validation.
+//! Receipt-only Java 26.2 (protocol 776) Update Recipes and Recipe Book Add.
+//! Official 26.2 artifact SHA-1 2dc72797acbc1b63fc16a11c4ac393605f453754
+//! confirms PlayerList.placeNewPlayer -> ServerRecipeBook.sendInitialRecipeBook
+//! -> ClientboundRecipeBookAddPacket and the notification/highlight flag bits.
 //! Wire layout: mc26-data v0.262.2 packet_schema.json and registries.json.
 //! No recipe data is retained or used to advertise crafting support.
 use crate::protocol::{decode_varint, DecodeError};
 use std::collections::BTreeSet;
 
 pub const CLIENTBOUND_PLAY: i32 = 0x85;
+pub const RECIPE_BOOK_ADD_ID: i32 = 0x4a;
 // Local resource limits, not protocol claims.
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_ITEM_SETS: usize = 64;
@@ -17,6 +21,9 @@ const MAX_COMPOSITE_CHILDREN: usize = 256;
 const MAX_STACK_COUNT: i32 = 99;
 const MAX_ITEM_ID: i32 = 1_536;
 const MAX_COMPONENT_ID: i32 = 110;
+const MAX_RECIPE_GRID_SIDE: usize = 16;
+const MAX_INGREDIENTS: usize = MAX_RECIPE_GRID_SIDE * MAX_RECIPE_GRID_SIDE;
+const RECIPE_CATEGORY_COUNT: i32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecipeSyncError {
@@ -33,6 +40,13 @@ pub enum RecipeSyncError {
     DisplayLimit,
     UnsupportedDisplay(i32),
     UnsupportedComponentAdditions,
+    InvalidRecipeId,
+    DuplicateRecipeId,
+    InvalidRecipeGrid,
+    UnsupportedRecipeDisplay,
+    UnknownRecipeCategory,
+    InvalidRecipeFlags,
+    InvalidFurnaceFields,
     TrailingBytes,
 }
 
@@ -74,11 +88,116 @@ pub fn validate_update_recipes(payload: &[u8]) -> Result<(), RecipeSyncError> {
     Ok(())
 }
 
+/// Validates a full unlocked Recipe Book Add packet, including its replace
+/// flag. No saved recipe progress, toast, highlight, or craft result is kept.
+/// SlotDisplay support is shared with Update Recipes: unknown unframed
+/// component additions and smithing-trim displays remain fail-closed.
+pub fn discard_recipe_book_add(payload: &[u8]) -> Result<(), RecipeSyncError> {
+    use RecipeSyncError::*;
+    if payload.len() > MAX_BYTES {
+        return Err(PacketTooLarge);
+    }
+    let mut reader = Reader {
+        bytes: payload,
+        nodes: MAX_DISPLAY_NODES,
+    };
+    let count = reader.count(MAX_RECIPES)?;
+    let mut seen = BTreeSet::new();
+    for _ in 0..count {
+        let id = reader.varint()?;
+        if id < 0 {
+            return Err(InvalidRecipeId);
+        }
+        if !seen.insert(id) {
+            return Err(DuplicateRecipeId);
+        }
+        reader.recipe_display()?;
+        if reader.varint()? < 0 {
+            // optional group: 0 absent; positive value is group+1
+            return Err(InvalidRecipeId);
+        }
+        if !(0..RECIPE_CATEGORY_COUNT).contains(&reader.varint()?) {
+            return Err(UnknownRecipeCategory);
+        }
+        // Optional list of Ingredient holder sets.
+        if reader.byte()? != 0 {
+            for _ in 0..reader.count(MAX_INGREDIENTS)? {
+                reader.item_holder_set()?;
+            }
+        }
+        if reader.byte()? & !0x03 != 0 {
+            // notification and highlight
+            return Err(InvalidRecipeFlags);
+        }
+    }
+    reader.byte()?; // BOOL replace, nonzero is true in Minecraft.
+    if !reader.bytes.is_empty() {
+        return Err(TrailingBytes);
+    }
+    Ok(())
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     nodes: usize,
 }
 impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], RecipeSyncError> {
+        let (bytes, rest) = self
+            .bytes
+            .split_at_checked(n)
+            .ok_or(RecipeSyncError::Truncated)?;
+        self.bytes = rest;
+        Ok(bytes)
+    }
+    fn byte(&mut self) -> Result<u8, RecipeSyncError> {
+        Ok(self.take(1)?[0])
+    }
+    fn item_holder_set(&mut self) -> Result<(), RecipeSyncError> {
+        // Zero is a tag; an explicit list encodes the count plus one.
+        let count = self.count(MAX_ITEMS_PER_SET + 1)?;
+        if count == 0 {
+            self.identifier()?;
+        } else {
+            self.items(count - 1)?;
+        }
+        Ok(())
+    }
+    fn recipe_display(&mut self) -> Result<(), RecipeSyncError> {
+        use RecipeSyncError::*;
+        let slots = match self.varint()? {
+            0 => self.count(MAX_INGREDIENTS)? + 2, // shapeless: ingredients, result, station
+            1 => {
+                let width = self.count(MAX_RECIPE_GRID_SIDE)?;
+                let height = self.count(MAX_RECIPE_GRID_SIDE)?;
+                let count = self.count(MAX_INGREDIENTS)?;
+                if width == 0 || height == 0 || width * height != count {
+                    return Err(InvalidRecipeGrid);
+                }
+                count + 2
+            }
+            2 => {
+                for _ in 0..4 {
+                    // ingredient, fuel, result, station
+                    self.display(1)?;
+                }
+                let duration = self.varint()?;
+                let raw: [u8; 4] = self.take(4)?.try_into().map_err(|_| Truncated)?;
+                let experience = f32::from_be_bytes(raw);
+                if duration < 0 || !experience.is_finite() || experience < 0.0 {
+                    return Err(InvalidFurnaceFields);
+                }
+                return Ok(());
+            }
+            3 => 3, // stonecutter: input, result, station
+            4 => 5, // smithing: template, base, addition, result, station
+            _ => return Err(UnsupportedRecipeDisplay),
+        };
+        for _ in 0..slots {
+            self.display(1)?;
+        }
+        Ok(())
+    }
     fn varint(&mut self) -> Result<i32, RecipeSyncError> {
         let (value, used) = decode_varint(self.bytes).map_err(|err| match err {
             DecodeError::Incomplete => RecipeSyncError::Truncated,
@@ -325,5 +444,92 @@ mod tests {
             packet.extend(std::iter::repeat_n(0, MAX_COMPOSITE_CHILDREN));
         }
         assert_eq!(validate_update_recipes(&packet), Err(DisplayLimit));
+    }
+}
+
+#[cfg(test)]
+mod recipe_book_add_tests {
+    use super::*;
+
+    // One unlocked oak log -> four planks display, with a crafting station
+    // and one explicit item holder set for the input. Replace=true.
+    const SIMPLE: &[u8] = &[
+        1, 7, 0, 1, 4, 0xa1, 1, 5, 63, 4, 0, 0, 4, 0xe8, 2, 0, 0, 1, 1, 2, 0xa1, 1, 2, 1,
+    ];
+
+    #[test]
+    fn verifies_nonempty_exact_startup_recipe_through_play() {
+        assert_eq!(RECIPE_BOOK_ADD_ID, 0x4a);
+        assert_eq!(discard_recipe_book_add(SIMPLE), Ok(()));
+        assert_eq!(discard_recipe_book_add(&[0, 1]), Ok(()));
+        assert_eq!(
+            crate::play::decode_clientbound_packet(0x4a, SIMPLE),
+            Ok(crate::play::PlayPacket::IgnoredMetadata),
+        );
+        for cut in 0..SIMPLE.len() {
+            assert_eq!(
+                discard_recipe_book_add(&SIMPLE[..cut]),
+                Err(RecipeSyncError::Truncated),
+                "cut at {cut}",
+            );
+        }
+        let mut trailing = SIMPLE.to_vec();
+        trailing.push(0);
+        assert_eq!(
+            discard_recipe_book_add(&trailing),
+            Err(RecipeSyncError::TrailingBytes)
+        );
+    }
+
+    fn packet_with_display(display: &[u8]) -> Vec<u8> {
+        let mut body = vec![1, 3];
+        body.extend_from_slice(display);
+        body.extend([0, 0, 0, 0, 1]); // group/category/requirements/flags/replace
+        body
+    }
+
+    #[test]
+    fn validates_each_remaining_exact_recipe_display_envelope() {
+        let displays = [
+            [1, 2, 1, 2, 4, 1, 0, 4, 2, 4, 3].as_slice(), // shaped 2x1
+            &[2, 4, 1, 1, 4, 2, 4, 3, 0xc8, 1, 0x3f, 0, 0, 0], // furnace, 200 ticks, xp 0.5
+            &[3, 4, 1, 4, 2, 4, 3],                       // stonecutter
+            &[4, 4, 1, 4, 2, 4, 3, 4, 4, 4, 5],           // ordinary smithing
+        ];
+        for display in displays {
+            assert_eq!(
+                discard_recipe_book_add(&packet_with_display(display)),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn fails_closed_for_unverified_or_malformed_data() {
+        use RecipeSyncError::*;
+        for (display, error) in [
+            ([5].as_slice(), UnsupportedRecipeDisplay),
+            (&[1, 2, 2, 3], InvalidRecipeGrid),
+            (&[4, 8], UnsupportedDisplay(8)),
+            (&[3, 5, 1, 1, 1, 0], UnsupportedComponentAdditions),
+            (&[2, 0, 0, 0, 0, 1, 0x7f, 0xc0, 0, 0], InvalidFurnaceFields),
+        ] {
+            assert_eq!(
+                discard_recipe_book_add(&packet_with_display(display)),
+                Err(error)
+            );
+        }
+        let mut bad = SIMPLE.to_vec();
+        bad[16] = 13;
+        assert_eq!(discard_recipe_book_add(&bad), Err(UnknownRecipeCategory));
+        bad[16] = 0;
+        bad[22] = 0x80;
+        assert_eq!(discard_recipe_book_add(&bad), Err(InvalidRecipeFlags));
+
+        let mut duplicate = vec![2];
+        duplicate.extend_from_slice(&SIMPLE[1..SIMPLE.len() - 1]);
+        duplicate.extend_from_slice(&SIMPLE[1..]);
+        assert_eq!(discard_recipe_book_add(&duplicate), Err(DuplicateRecipeId));
+        assert_eq!(discard_recipe_book_add(&[0x81, 0x20]), Err(InvalidLength)); // 4097 entries
     }
 }
