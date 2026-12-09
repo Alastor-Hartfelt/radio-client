@@ -340,9 +340,28 @@ export async function runCreativeBreakSmoke(options) {
     assert.equal(await canvas.getAttribute('data-collision'), 'blocked');
     assert.equal(counts.dig + counts.air + counts.ack, 0);
     stage = 'fresh-trusted-aim';
-    await hold('s', (moves, pose) => pose?.[2] > 11.35 && pose[2] < 11.83 &&
-      moves.some(move => move.z >= 11.30 && move.z <= 11.83 && !move.collided && move.ground));
+    // Stop continuous backing early. A narrow RAF pose interval and
+    // throttled wire interval need not overlap in the same poll.
+    const backingStart = audit.moves.length;
+    await hold('s', (_moves, pose) => pose?.[2] >= 10.90);
     await tick();
+    const motionSeen = () => audit.moves.slice(backingStart).some(move =>
+      move.z >= 11.30 && move.z <= 11.83 && !move.collided && move.ground);
+    for (let pulse = 0; pulse < 8; ++pulse) {
+      const settled = await camera();
+      assert.ok(settled && settled[2] < 12 && !failure, 'backing must stop safely inside the aim corridor');
+      if (settled[2] >= 11.30 && motionSeen()) break;
+      assert.ok(settled[2] <= 11.65, 'do not back farther without a qualifying wire witness');
+      await delay(105); // Let the existing motion-send throttle expire.
+      await page.keyboard.down('s');
+      try {
+        await within(page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve))), 700);
+      } finally {
+        await page.keyboard.up('s');
+      }
+      await tick();
+    }
+    await until(() => motionSeen());
     const aim = await camera();
     assert.ok(aim?.[2] >= 11.30 && aim[2] <= 12 && near(aim[0], 8.5));
     const before = await snapshot(), beforeRevision = await revision();
