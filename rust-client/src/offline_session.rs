@@ -1363,10 +1363,20 @@ impl OfflineSession {
             .map_err(SessionError::Framing)
     }
 
-    fn apply_inventory_packet(&mut self, id: i32, bytes: &[u8]) -> Result<(), SessionError> {
+    fn apply_inventory_packet(&mut self, id: i32, bytes: &[u8], direct: bool) -> Result<(), SessionError> {
         if let Some(inventory) = self.readonly_inventory.as_mut() {
             if !self.fixture_mining.readonly_authority {
-                return inventory.observe(id, bytes).map_err(SessionError::ReadonlyInventory);
+                let result = inventory.observe(id, bytes);
+                if result.is_err() && self.local_preview_inventory_optional && direct
+                    // These recognized inventory packets have one-byte IDs.
+                    // The transport has already enforced the frame boundary;
+                    // never turn its limits or an unrelated packet into an optional error.
+                    && bytes.len() < crate::direct_transport::MAX_MESSAGE_BYTES
+                {
+                    inventory.clear();
+                    return Ok(());
+                }
+                return result.map_err(SessionError::ReadonlyInventory);
             }
             let receipt = inventory.observe_for_mining(id, bytes)
                 .map_err(SessionError::ReadonlyInventory)?
