@@ -51,6 +51,10 @@ pub(crate) fn wisp_creative_target_matches(href: &str, endpoint: &str) -> bool {
         && port(endpoint).is_some_and(|port| endpoint == format!("ws://127.0.0.1:{port}/local-wisp-v1/"))
 }
 
+pub(crate) fn preview_target_from_href(href: &str) -> Option<String> {
+    fixed_page_target(href, "/local-preview.html", "/local-direct-preview")
+}
+
 pub(crate) fn direct_observer_target_from_href(href: &str, proxy_port: u16) -> Option<String> {
     fixed_direct_operator_target(href, "/local-direct-observe.html", proxy_port)
 }
@@ -81,6 +85,18 @@ fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_preview_is_same_exact_loopback_origin_and_fixed_path() {
+        let good = "http://127.0.0.1:43000/local-preview.html";
+        assert_eq!(preview_target_from_href(good).as_deref(), Some("ws://127.0.0.1:43000/local-direct-preview"));
+        for href in ["http://localhost:43000/local-preview.html", "http://127.0.0.1:43000/local-preview.html?proxy=30267",
+            "http://127.0.0.1:43000/local-preview.html#join", "http://127.0.0.1:043000/local-preview.html",
+            "http://127.0.0.1:43000/local-play.html", "https://127.0.0.1:43000/local-preview.html",
+            "http://127.0.0.1:0/local-preview.html"] {
+            assert!(preview_target_from_href(href).is_none());
+        }
+    }
 
     #[test]
     fn direct_creative_requires_a_separate_exact_operator_page() {
