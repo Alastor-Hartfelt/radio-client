@@ -13,8 +13,13 @@ const html = '/local-door.html';
 const path = '/local-direct-door';
 const halfOnly = process.argv.includes('--half-only');
 const noPassage = process.argv.includes('--no-passage');
-assert.ok(!halfOnly || !noPassage, 'choose one independent incomplete scenario');
-const completes = !halfOnly && !noPassage;
+const noChat = process.argv.includes('--missing-chat');
+const noHotbar = process.argv.includes('--missing-hotbar');
+const clearChat = process.argv.includes('--clear-chat');
+const resetScene = process.argv.includes('--respawn-clears');
+const incomplete = [halfOnly, noPassage, noChat, noHotbar, clearChat, resetScene];
+assert.ok(incomplete.filter(Boolean).length <= 1, 'choose one independent incomplete scenario');
+const completes = !incomplete.some(Boolean);
 const center = 8.5, startZ = 11.5;
 const closedLower = 5666, closedUpper = 5658, openLower = 5664, openUpper = 5656;
 const mime = new Map([
@@ -32,6 +37,23 @@ function pos([x, y, z]) {
   const bytes = Buffer.alloc(8);
   bytes.writeBigUInt64BE((BigInt(x) << 38n) | (BigInt(z) << 12n) | BigInt(y));
   return bytes;
+}
+function literal(id, text, suffix = []) {
+  const value = Buffer.from(text, 'ascii');
+  const length = Buffer.alloc(2);
+  length.writeUInt16BE(value.length);
+  return Buffer.concat([Buffer.from([id, 8]), length, value, Buffer.from(suffix)]);
+}
+function playerContents(populated) {
+  const slots = Array.from({ length: 46 }, (_, index) =>
+    populated && index === 36 ? Buffer.from([2, 1, 0, 0]) :
+      populated && index === 37 ? Buffer.from([3, 9, 0, 0]) : Buffer.from([0]));
+  return Buffer.concat([Buffer.from([0x12, 0, 1, slots.length]), ...slots, Buffer.from([0])]);
+}
+function respawnSameWorld() {
+  const name = Buffer.from('minecraft:overworld');
+  return Buffer.concat([Buffer.from([0x52, 0, name.length]), name, Buffer.alloc(8),
+    Buffer.from([1, 0xff, 0, 1, 0, 0, 0, 0])]);
 }
 function column() {
   const packed = Buffer.alloc(2048);
@@ -161,6 +183,12 @@ try {
   const join = page.locator('#local-join');
   const status = page.locator('#local-session-status');
   const canvas = page.locator('#game');
+  const chat = page.locator('#fixture-system-chat');
+  const line = chat.locator(':scope > li');
+  const bar = page.locator('#fixture-action-bar');
+  const readonly = page.locator('#fixture-readonly-inventory');
+  const selected = () => readonly.locator('[aria-current="true"]');
+  const hotbarSlot = id => readonly.locator(`.fixture-readonly-hotbar-slot[data-slot="${id}"]`);
   await until(async () => await status.getAttribute('data-state') === 'idle' && await join.isEnabled(), 'local door page not ready');
   await join.dispatchEvent('click');
   assert.deepEqual(sockets, []);
@@ -221,8 +249,57 @@ try {
   session.loadStart();
   await until(() => session.loaded === 1, 'exact Player Loaded missing after compiled spawn');
   await noAction('right'); // Player Loaded alone does not prove empty main hand.
-  session.peer.sendPlay(Buffer.concat([Buffer.from([0x12, 0, 1, 46]), Buffer.alloc(47)]));
+  if (!noChat) {
+    if (!clearChat) session.peer.sendPlay(literal(0x79, 'Door room <b>literal</b>', [0]));
+    session.peer.sendPlay(literal(0x57, 'Door room overlay'));
+  }
+  session.peer.sendPlay(playerContents(!noHotbar));
+  session.peer.sendPlay(Buffer.from([0x69, 0]));
   await fence();
+
+  async function paneProofs() {
+    if (noChat) {
+      assert.equal(await line.count(), 0);
+      assert.equal(await bar.isHidden(), true);
+    } else {
+      await until(async () => await bar.isVisible() && (await bar.textContent()) === 'Door room overlay',
+        'actual literal door overlay did not render');
+      if (clearChat) assert.equal(await line.count(), 0, 'clear case has no alternate chat proof');
+      else {
+        await until(async () => await line.count() === 1 && await line.textContent() === 'Door room <b>literal</b>',
+          'literal door room chat did not render concurrently with the overlay');
+        assert.equal(await chat.locator('b,a,img').count(), 0, 'literal chat cannot create DOM markup or links');
+      }
+    }
+    const expectedSlot = noHotbar ? 1 : 3;
+    await until(async () => await readonly.isVisible() && await selected().count() === 1 &&
+      await selected().getAttribute('data-slot') === String(expectedSlot) &&
+      (await selected().textContent())?.endsWith('empty'),
+    'numeric server-confirmed selected empty slot not visible');
+    if (noHotbar) {
+      assert.equal((await readonly.locator('.fixture-readonly-hotbar-slot').allTextContents())
+        .every(text => text.endsWith('empty')), true, 'no unrelated occupied hotbar slot');
+    } else {
+      assert.match(await hotbarSlot(1).textContent(), /2 items/);
+      assert.match(await hotbarSlot(2).textContent(), /3 items/);
+    }
+  }
+  if (!noHotbar) {
+    await until(async () => await selected().count() === 1 && await selected().getAttribute('data-slot') === '1' &&
+      (await selected().textContent())?.includes('2 items'), 'occupied selected slot not visibly authoritative');
+    await noAction('right'); // An unselected empty slot cannot authorize use.
+    session.peer.sendPlay(Buffer.from([0x69, 2])); // Same snapshot, different verified empty selection.
+    await fence();
+  }
+  await paneProofs();
+  await canvas.focus();
+  await page.keyboard.press('1'); // Cannot select occupied slot locally or send change.
+  await page.keyboard.press('t');
+  await page.keyboard.press('Enter');
+  await frames();
+  await fence();
+  assert.equal(session.actions.length, 0);
+  await paneProofs();
 
   await aim(10.5);
   await noAction('right'); // Exact ordinary stone lane, never a door request.
@@ -242,6 +319,7 @@ try {
   session.update(2, closedUpper);
   await until(async () => await woodPixels() > closedPixels * 0.90, 'server-restored closed pair not visible');
 
+  await paneProofs();
   session.expectUse();
   await canvas.click({ button: 'right' });
   await until(() => session.actions.length === 1, 'one exact trusted right-click did not reach the server');
@@ -285,16 +363,37 @@ try {
     }
   }
   assert.equal(session.actions.length, 1);
+  await paneProofs();
+  if (clearChat) {
+    session.peer.sendPlay(literal(0x57, ''));
+    await fence();
+    await until(async () => await line.count() === 0 && await bar.isHidden(),
+      'authoritative overlay clear left stale visible chat');
+  }
+  if (resetScene) {
+    session.peer.sendPlay(respawnSameWorld());
+    await fence();
+    await until(async () => await line.count() === 0 && await bar.isHidden() && await readonly.isHidden(),
+      'same-socket Respawn did not clear both old visible HUD owners');
+    assert.equal(await canvas.getAttribute('data-fixture-render-active'), 'true', 'Respawn retires proof without reopening socket');
+  }
   session.socket.close(1000, 'local door fixture complete');
   await until(async () => session.peer.closed?.code === 1000 && await join.isEnabled() &&
     await status.getAttribute('data-state') === (completes ? 'closed' : 'error'),
   'transport closure misclassified the passage proof');
   assert.equal(await canvas.getAttribute('data-fixture-render-active'), 'false');
+  assert.equal(await chat.count(), 0);
+  assert.equal(await bar.count(), 0);
+  assert.equal(await readonly.count(), 0);
   assert.deepEqual(sockets, [endpoint]);
   assert.deepEqual(errors, []);
   console.log(`Packaged Local Door: ${halfOnly ? 'one half and ACK remain incomplete'
     : noPassage ? 'open pair without fresh passage remains incomplete'
-    : 'one trusted native use, rendered pair after authority, and fresh center passage'}.`);
+    : noChat ? 'passage and hotbar without visible chat remain incomplete'
+    : noHotbar ? 'passage and chat without unrelated hotbar item remain incomplete'
+    : clearChat ? 'authoritatively cleared overlay invalidates earlier HUD proof'
+    : resetScene ? 'Respawn clears old HUD and passage proof on the same socket'
+    : 'one trusted native use, rendered pair and fresh passage with both authoritative HUD panes'}.`);
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
