@@ -11,11 +11,25 @@ pub const MAX_PENDING_MESSAGES: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WispOutboxFull;
 
+#[derive(Debug)]
+enum PendingWrite {
+    Tcp(Vec<u8>),
+    PlayerLoaded(Vec<u8>),
+}
+
+impl PendingWrite {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Tcp(bytes) | Self::PlayerLoaded(bytes) => bytes,
+        }
+    }
+}
+
 /// Stores TCP data, not pre-encoded Wisp messages. Credits are spent only when
 /// the caller pulls a packet for a WebSocket send.
 #[derive(Debug, Default)]
 pub struct WispOutbox {
-    pending: VecDeque<Vec<u8>>,
+    pending: VecDeque<PendingWrite>,
     bytes: usize,
 }
 
@@ -39,22 +53,58 @@ impl WispOutbox {
     /// Number of TCP payload bytes at the head, excluding Wisp's wire header.
     /// Use this to check the WebSocket's buffered-amount budget before pulling.
     pub fn next_payload_len(&self) -> Option<usize> {
-        self.pending.front().map(Vec::len)
+        self.pending.front().map(|write| write.bytes().len())
     }
 
     /// Append one TCP write, splitting before any Wisp encoding. Rejection
     /// leaves existing queue contents and accounting unchanged. An empty TCP
     /// write is a no-op and needs no credit or queue capacity.
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), WispOutboxFull> {
-        let needed = bytes.len().div_ceil(MAX_DATA_BYTES);
-        if bytes.len() > MAX_PENDING_BYTES - self.bytes
-            || needed > MAX_PENDING_MESSAGES - self.pending.len()
+        self.check_capacity(bytes.len(), bytes.len().div_ceil(MAX_DATA_BYTES))?;
+        self.pending.extend(
+            bytes
+                .chunks(MAX_DATA_BYTES)
+                .map(|chunk| PendingWrite::Tcp(chunk.to_vec())),
+        );
+        self.bytes += bytes.len();
+        Ok(())
+    }
+
+    /// Keep the framed readiness acknowledgement in one cancellable DATA
+    /// payload. Its caller has already validated the render proof.
+    pub fn push_player_loaded(&mut self, bytes: Vec<u8>) -> Result<(), WispOutboxFull> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() > MAX_DATA_BYTES {
+            return Err(WispOutboxFull);
+        }
+        self.check_capacity(bytes.len(), 1)?;
+        self.bytes += bytes.len();
+        self.pending.push_back(PendingWrite::PlayerLoaded(bytes));
+        Ok(())
+    }
+
+    /// A committed scene reset invalidates readiness that has not been
+    /// pulled for send. Ordinary writes retain their position and contents.
+    pub fn discard_player_loaded(&mut self) {
+        let mut discarded = 0;
+        self.pending.retain(|write| match write {
+            PendingWrite::Tcp(_) => true,
+            PendingWrite::PlayerLoaded(bytes) => {
+                discarded += bytes.len();
+                false
+            }
+        });
+        self.bytes -= discarded;
+    }
+
+    fn check_capacity(&self, incoming: usize, messages: usize) -> Result<(), WispOutboxFull> {
+        if incoming > MAX_PENDING_BYTES - self.bytes
+            || messages > MAX_PENDING_MESSAGES - self.pending.len()
         {
             return Err(WispOutboxFull);
         }
-        self.pending
-            .extend(bytes.chunks(MAX_DATA_BYTES).map(<[u8]>::to_vec));
-        self.bytes += bytes.len();
         Ok(())
     }
 
@@ -66,7 +116,7 @@ impl WispOutbox {
         &mut self,
         stream: &mut WispTcpStream,
     ) -> Result<Option<Vec<u8>>, WispError> {
-        let Some(payload) = self.pending.front() else {
+        let Some(payload) = self.pending.front().map(PendingWrite::bytes) else {
             return Ok(None);
         };
         match stream.send(payload) {
@@ -213,6 +263,67 @@ mod tests {
         expect_message(&mut queue, &mut stream, &[200]);
         expect_message(&mut queue, &mut stream, &[202]);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn scene_reset_discards_only_unsent_readiness_without_debit_and_allows_fresh() {
+        let mut queue = WispOutbox::new();
+        let mut stream = stream(1);
+        let loaded = [1, 0x2c];
+        queue.push_player_loaded(loaded.to_vec()).unwrap();
+        expect_message(&mut queue, &mut stream, &loaded);
+        queue.push(&loaded).unwrap(); // Same bytes through the ordinary path.
+        queue.push_player_loaded(loaded.to_vec()).unwrap();
+        queue.push(b"ordinary-tail").unwrap();
+
+        assert_eq!(queue.next_message(&mut stream), Ok(None));
+        queue.discard_player_loaded();
+        queue.discard_player_loaded();
+        assert_eq!(stream.credits(), 0);
+        assert_eq!(queue.pending_messages(), 2);
+        assert_eq!(queue.pending_bytes(), loaded.len() + b"ordinary-tail".len());
+
+        queue.push_player_loaded(loaded.to_vec()).unwrap();
+        resume(&mut stream, 4);
+        expect_message(&mut queue, &mut stream, &loaded);
+        expect_message(&mut queue, &mut stream, b"ordinary-tail");
+        expect_message(&mut queue, &mut stream, &loaded);
+        assert_eq!(stream.credits(), 1);
+        assert_eq!(queue.pending_bytes(), 0);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn readiness_shares_both_limits_and_is_never_split() {
+        let mut queue = WispOutbox::new();
+        let loaded = [1, 0x2c];
+        assert_eq!(
+            queue.push_player_loaded(vec![0; MAX_DATA_BYTES + 1]),
+            Err(WispOutboxFull)
+        );
+        assert!(queue.is_empty());
+        queue.push(&vec![0; MAX_PENDING_BYTES - 1]).unwrap();
+        assert_eq!(
+            queue.push_player_loaded(loaded.to_vec()),
+            Err(WispOutboxFull)
+        );
+        assert_eq!(queue.pending_bytes(), MAX_PENDING_BYTES - 1);
+
+        let mut queue = WispOutbox::new();
+        queue.push_player_loaded(loaded.to_vec()).unwrap();
+        for _ in 1..MAX_PENDING_MESSAGES {
+            queue.push(&[0]).unwrap();
+        }
+        assert_eq!(
+            queue.push_player_loaded(loaded.to_vec()),
+            Err(WispOutboxFull)
+        );
+        queue.discard_player_loaded();
+        assert_eq!(queue.next_payload_len(), Some(1));
+        assert_eq!(queue.pending_messages(), MAX_PENDING_MESSAGES - 1);
+        queue.push_player_loaded(loaded.to_vec()).unwrap();
+        assert_eq!(queue.pending_messages(), MAX_PENDING_MESSAGES);
+        assert_eq!(queue.pending_bytes(), MAX_PENDING_MESSAGES + 1);
     }
 
     #[test]
