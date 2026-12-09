@@ -122,6 +122,22 @@ function stopForWebGpuLoss(current) {
   current.gpuAbort.abort();
 }
 
+function ownedGpuHook(current, gpu, name) {
+  return (...args) => {
+    try {
+      return gpu[name](...args);
+    } catch (error) {
+      // Rust may be borrowing the live probe while calling this hook.
+      // Its abort listener queues settlement; do not call native Leave here.
+      try {
+        if (current.gpu === gpu) stopForWebGpuLoss(current);
+      } finally {
+        throw error;
+      }
+    }
+  };
+}
+
 function inspectFrame(current) {
   if (attempt !== current || current.leaveRequested || !current.session) return;
   if (renderer.dataset.state === "error") {
@@ -251,7 +267,9 @@ async function start(current) {
       current.gpuAbort = new AbortController();
       current.dialStarted = true;
       current.session = wasm.probe_eagler_local_preview_webgpu(
-        current.gpu.draw, current.gpu.replaceMesh, current.gpuAbort.signal);
+        ownedGpuHook(current, current.gpu, "draw"),
+        ownedGpuHook(current, current.gpu, "replaceMesh"),
+        current.gpuAbort.signal);
     } else {
       current.dialStarted = true;
       current.session = wasm.probe_eagler_local_preview();
