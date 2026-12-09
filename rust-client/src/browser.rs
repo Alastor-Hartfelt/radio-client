@@ -27,7 +27,7 @@ use crate::{
     entity_visual::EntityVisual,
     fixture_mining_timing::{mining_supported, MiningHold, MAX_MINING_FRAME_GAP_MS},
     fixture_placement::preflight_placement,
-    fixture_vertical::{DesktopPreviewJump, FixtureVertical, VerticalInput},
+    fixture_vertical::{ScopedPreviewJump, FixtureVertical, VerticalInput},
     input::{FixtureInputIntent, Input},
     interactions::{BlockFace, BlockHit, BlockPosition, DigAction},
     light_cache::LightCache,
@@ -350,7 +350,7 @@ struct Controls {
     action: Option<FixtureAction>,
     selection: Option<u8>,
     jump_held: bool,
-    desktop_jump: DesktopPreviewJump,
+    desktop_jump: ScopedPreviewJump,
     mining_contact: Option<u64>,
     mining_serial: u64,
 }

@@ -234,7 +234,7 @@ impl FixtureVertical {
 
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Debug, Default)]
-pub(crate) struct DesktopPreviewJump {
+pub(crate) struct ScopedPreviewJump {
     ready: bool,
     grounded: bool,
     held: bool,
@@ -245,7 +245,7 @@ pub(crate) struct DesktopPreviewJump {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
-impl DesktopPreviewJump {
+impl ScopedPreviewJump {
     pub(crate) fn set_ready(&mut self, ready: bool, grounded: bool) -> bool {
         let ready = ready && !self.retired;
         if !ready {
@@ -328,7 +328,7 @@ mod tests {
     use crate::voxel_collision::EYE_HEIGHT;
 
     fn desktop_frame(
-        input: &mut DesktopPreviewJump, physics: &mut FixtureVertical,
+        input: &mut ScopedPreviewJump, physics: &mut FixtureVertical,
         world: &World, position: [f32; 3], on_ground: Option<bool>, elapsed: f64,
     ) -> (VerticalFrame, bool) {
         let held = input.sample(physics);
@@ -345,7 +345,7 @@ mod tests {
         world.set_block(0, 0, 0, 1);
         let anchor = [0.5, EYE_HEIGHT + 1.0, 0.5];
         let mut physics = FixtureVertical::default();
-        let mut jump = DesktopPreviewJump::default();
+        let mut jump = ScopedPreviewJump::default();
         jump.set_ready(true, false);
         let (mut frame, idle) = desktop_frame(&mut jump, &mut physics, &world, anchor, None, TICK_MS);
         assert!(frame.on_ground && !idle);
@@ -392,7 +392,7 @@ mod tests {
         world.set_block(0, 0, 0, 1);
         let anchor = [0.5, EYE_HEIGHT + 1.0, 0.5];
         let mut physics = FixtureVertical::default();
-        let mut jump = DesktopPreviewJump::default();
+        let mut jump = ScopedPreviewJump::default();
         jump.set_ready(true, false);
         let (at_rest, _) = desktop_frame(&mut jump, &mut physics, &world, anchor, None, TICK_MS);
         assert!(at_rest.on_ground);
@@ -419,7 +419,7 @@ mod tests {
         world.set_block(0, 3, 0, 1);
         let anchor = [0.5, EYE_HEIGHT + 1.0, 0.5];
         let mut physics = FixtureVertical::default();
-        let mut jump = DesktopPreviewJump::default();
+        let mut jump = ScopedPreviewJump::default();
         jump.set_ready(true, true);
         let (rest, _) = desktop_frame(&mut jump, &mut physics, &world, anchor, None, TICK_MS);
         assert!(rest.on_ground);
