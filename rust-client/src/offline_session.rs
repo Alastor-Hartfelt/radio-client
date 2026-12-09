@@ -59,6 +59,7 @@ pub enum SessionError {
     UnknownDimension(i32),
     MissingBiomeRegistry,
     NetworkChunk(NetworkChunkError),
+    SceneUpdateLimit,
     BlockUpdate(BlockUpdateError),
     Interaction(InteractionError),
     ActionAck(AckError),
@@ -101,6 +102,19 @@ pub struct HotbarSnapshot {
     pub slots: [Option<ItemStack>; 9],
 }
 
+// Cap projected storage separately from wire size: a highly compressible
+// flat column may still expand to many loaded voxel sections.
+const MAX_PENDING_SCENE_EVENTS: usize = 32;
+const MAX_PENDING_SCENE_COLUMNS: usize = 4;
+
+pub enum SceneUpdate {
+    Column(NetworkChunk, NetworkLight),
+    Light(NetworkLight),
+    Unload([i32; 2]),
+    Blocks(Vec<BlockMutation>),
+    Reset,
+}
+
 #[derive(Default)]
 pub struct OfflineSession {
     pub phase: Phase,
@@ -109,12 +123,8 @@ pub struct OfflineSession {
     catalog: RegistryCatalog,
     dimensions: Vec<Option<DimensionLayout>>,
     play_entry: Option<PlayEntry>,
-    terrain: Option<NetworkChunk>,
-    lighting: Option<NetworkLight>,
-    unloaded_column: Option<[i32; 2]>,
-    dimension_reset: bool,
+    scene_updates: Vec<SceneUpdate>,
     position_revision: u64,
-    block_changes: Vec<BlockMutation>,
     interactions: InteractionAck,
     chunk_pacer: Option<ChunkPacer>,
     inventory: ClientInventory,
@@ -151,21 +161,24 @@ impl OfflineSession {
         self.play_entry.as_ref()
     }
 
-    /// The latest bounded preview column received by this fixture session.
-    pub fn take_terrain(&mut self) -> Option<NetworkChunk> {
-        self.terrain.take()
+    pub fn take_scene_updates(&mut self) -> Vec<SceneUpdate> {
+        std::mem::take(&mut self.scene_updates)
     }
 
-    pub fn take_lighting(&mut self) -> Option<NetworkLight> {
-        self.lighting.take()
-    }
-
-    pub fn take_unloaded_column(&mut self) -> Option<[i32; 2]> {
-        self.unloaded_column.take()
-    }
-
-    pub fn take_dimension_reset(&mut self) -> bool {
-        std::mem::take(&mut self.dimension_reset)
+    fn queue_scene(&mut self, update: SceneUpdate) -> Result<(), SessionError> {
+        if self.scene_updates.len() >= MAX_PENDING_SCENE_EVENTS
+            || (matches!(update, SceneUpdate::Column(..))
+                && self
+                    .scene_updates
+                    .iter()
+                    .filter(|e| matches!(e, SceneUpdate::Column(..)))
+                    .count()
+                    >= MAX_PENDING_SCENE_COLUMNS)
+        {
+            return Err(SessionError::SceneUpdateLimit);
+        }
+        self.scene_updates.push(update);
+        Ok(())
     }
 
     pub fn position_revision(&self) -> u64 {
@@ -193,10 +206,6 @@ impl OfflineSession {
             }
         }
         Ok(bytes)
-    }
-
-    pub fn take_block_changes(&mut self) -> Vec<BlockMutation> {
-        std::mem::take(&mut self.block_changes)
     }
 
     pub fn entities(&self) -> &EntityCache {
@@ -700,13 +709,17 @@ impl OfflineSession {
                 return Ok(Vec::new());
             }
             block_updates::CLIENTBOUND_BLOCK_UPDATE if self.phase == Phase::Play => {
-                self.block_changes = vec![block_updates::decode_block_update(&packet.payload)
-                    .map_err(SessionError::BlockUpdate)?];
+                self.queue_scene(SceneUpdate::Blocks(vec![
+                    block_updates::decode_block_update(&packet.payload)
+                        .map_err(SessionError::BlockUpdate)?,
+                ]))?;
                 return Ok(Vec::new());
             }
             block_updates::CLIENTBOUND_SECTION_BLOCKS_UPDATE if self.phase == Phase::Play => {
-                self.block_changes = block_updates::decode_section_blocks_update(&packet.payload)
-                    .map_err(SessionError::BlockUpdate)?;
+                self.queue_scene(SceneUpdate::Blocks(
+                    block_updates::decode_section_blocks_update(&packet.payload)
+                        .map_err(SessionError::BlockUpdate)?,
+                ))?;
                 return Ok(Vec::new());
             }
             chunk_flow::CHUNK_BATCH_START_ID
@@ -738,7 +751,7 @@ impl OfflineSession {
             play_updates::CLIENTBOUND_FORGET_CHUNK if self.phase == Phase::Play => {
                 let coords = play_updates::decode_forget_chunk(&packet.payload)
                     .map_err(SessionError::PlayUpdate)?;
-                self.unloaded_column = Some([coords.x, coords.z]);
+                self.queue_scene(SceneUpdate::Unload([coords.x, coords.z]))?;
                 return Ok(Vec::new());
             }
             play_updates::CLIENTBOUND_PLAYER_ROTATION if self.phase == Phase::Play => {
@@ -762,10 +775,10 @@ impl OfflineSession {
         }
         if packet.id == CLIENTBOUND_LIGHT_UPDATE && self.phase == Phase::Play {
             let entry = self.play_entry().ok_or(SessionError::WrongPhase)?;
-            self.lighting = Some(
+            self.queue_scene(SceneUpdate::Light(
                 NetworkLight::decode_standalone(&packet.payload, entry.layout)
                     .map_err(SessionError::NetworkChunk)?,
-            );
+            ))?;
             return Ok(Vec::new());
         }
         if packet.id == CLIENTBOUND_CHUNK_WITH_LIGHT {
@@ -791,8 +804,7 @@ impl OfflineSession {
             {
                 pacer.accepted_chunk().map_err(SessionError::ChunkFlow)?;
             }
-            self.terrain = Some(terrain);
-            self.lighting = Some(lighting);
+            self.queue_scene(SceneUpdate::Column(terrain, lighting))?;
             return Ok(Vec::new());
         }
         let event = play::decode_clientbound_packet(packet.id, &packet.payload)
@@ -819,9 +831,7 @@ impl OfflineSession {
                 entry.dimension = respawn.spawn.dimension.to_owned();
                 entry.layout = layout;
                 entry.position = None;
-                self.terrain = None;
-                self.lighting = None;
-                self.dimension_reset = true;
+                self.queue_scene(SceneUpdate::Reset)?;
                 self.entities.clear();
                 self.velocity.clear();
                 self.entity_revision = self.entity_revision.wrapping_add(1);
@@ -1043,7 +1053,10 @@ mod tests {
             )
             .unwrap();
         state.step(&forget).unwrap();
-        assert_eq!(state.take_unloaded_column(), Some([-5, 4]));
+        assert!(matches!(
+            &state.take_scene_updates()[..],
+            [SceneUpdate::Unload([-5, 4])]
+        ));
     }
 
     #[test]

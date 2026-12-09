@@ -14,7 +14,7 @@ use crate::{
     interactions::{BlockFace, BlockHit, BlockPosition},
     light_cache::LightCache,
     loopback_fixture::{port as fixture_port, HOST},
-    offline_session::{OfflineSession, Phase},
+    offline_session::{OfflineSession, Phase, SceneUpdate},
     play::{Movement, MovementChange, Rotation},
     protocol::MAX_FRAME_BYTES,
     terrain_cache::TerrainCache,
@@ -294,62 +294,65 @@ impl Probe {
                 live.entities_revision = entity_revision;
             }
         }
-        let next = self.session.take_terrain();
-        let lighting = self.session.take_lighting();
-        let forget = self.session.take_unloaded_column();
-        let reset = self.session.take_dimension_reset();
-        let changes = self.session.take_block_changes();
-        if next.is_some() || lighting.is_some() || forget.is_some() || reset || !changes.is_empty()
-        {
+        let updates = self.session.take_scene_updates();
+        if !updates.is_empty() {
             let mut state = live.terrain.borrow_mut();
-            if reset {
-                state.cache =
-                    TerrainCache::new(4).map_err(|_| JsValue::from_str("invalid terrain cache"))?;
-                state.lighting = None;
-            }
-            if let Some(chunk) = next {
-                let evicted = state
-                    .cache
-                    .insert(chunk)
-                    .map_err(|e| JsValue::from_str(&format!("invalid cached terrain: {e:?}")))?;
-                if let Some((light, column)) = state.lighting.as_mut().zip(evicted) {
-                    light.unload(column);
+            for update in updates {
+                let delta = match update {
+                    SceneUpdate::Reset => {
+                        state.cache = TerrainCache::new(4)
+                            .map_err(|_| JsValue::from_str("invalid terrain cache"))?;
+                        state.lighting = None;
+                        None
+                    }
+                    SceneUpdate::Column(chunk, lighting) => {
+                        let evicted = state.cache.insert(chunk).map_err(|e| {
+                            JsValue::from_str(&format!("invalid cached terrain: {e:?}"))
+                        })?;
+                        if let Some((light, column)) = state.lighting.as_mut().zip(evicted) {
+                            light.unload(column);
+                        }
+                        Some(lighting)
+                    }
+                    SceneUpdate::Unload(column) => {
+                        state.cache.unload(column);
+                        if let Some(light) = state.lighting.as_mut() {
+                            light.unload(column);
+                        }
+                        None
+                    }
+                    SceneUpdate::Light(value) => Some(value),
+                    SceneUpdate::Blocks(changes) => {
+                        let updates: Vec<_> = changes
+                            .into_iter()
+                            .map(|b| ([b.x, b.y, b.z], b.state_id))
+                            .collect();
+                        state.cache.apply_blocks(&updates).map_err(|e| {
+                            JsValue::from_str(&format!("invalid block updates: {e:?}"))
+                        })?;
+                        None
+                    }
+                };
+                if let Some(delta) =
+                    delta.filter(|delta| state.cache.column(delta.column).is_some())
+                {
+                    if state.lighting.is_none() {
+                        state.lighting = Some(LightCache::new(delta.layout, 4).map_err(|e| {
+                            JsValue::from_str(&format!("light cache could not initialize: {e:?}"))
+                        })?);
+                    }
+                    let values = delta
+                        .sections()
+                        .map_err(|e| JsValue::from_str(&format!("invalid light delta: {e:?}")))?;
+                    state
+                        .lighting
+                        .as_mut()
+                        .ok_or_else(|| JsValue::from_str("light cache missing"))?
+                        .apply(delta.column, &values)
+                        .map_err(|e| JsValue::from_str(&format!("light update failed: {e:?}")))?;
                 }
+                state.revision = state.revision.wrapping_add(1);
             }
-            if let Some(column) = forget {
-                state.cache.unload(column);
-                if let Some(light) = state.lighting.as_mut() {
-                    light.unload(column);
-                }
-            }
-            if let Some(delta) = lighting.filter(|delta| state.cache.column(delta.column).is_some())
-            {
-                if state.lighting.is_none() {
-                    state.lighting = Some(LightCache::new(delta.layout, 4).map_err(|e| {
-                        JsValue::from_str(&format!("light cache could not initialize: {e:?}"))
-                    })?);
-                }
-                let values = delta
-                    .sections()
-                    .map_err(|e| JsValue::from_str(&format!("invalid light delta: {e:?}")))?;
-                state
-                    .lighting
-                    .as_mut()
-                    .ok_or_else(|| JsValue::from_str("light cache missing"))?
-                    .apply(delta.column, &values)
-                    .map_err(|e| JsValue::from_str(&format!("light update failed: {e:?}")))?;
-            }
-            if !changes.is_empty() {
-                let updates: Vec<_> = changes
-                    .into_iter()
-                    .map(|b| ([b.x, b.y, b.z], b.state_id))
-                    .collect();
-                state
-                    .cache
-                    .apply_blocks(&updates)
-                    .map_err(|e| JsValue::from_str(&format!("invalid block updates: {e:?}")))?;
-            }
-            state.revision = state.revision.wrapping_add(1);
         }
         let Some(entry) = self.session.play_entry() else {
             return Ok(());
@@ -485,7 +488,15 @@ impl Probe {
             if self.live.is_some() {
                 self.update_live(probe)?;
             } else if self.test_terrain {
-                if let Some(chunk) = self.session.take_terrain() {
+                if let Some(chunk) =
+                    self.session
+                        .take_scene_updates()
+                        .into_iter()
+                        .find_map(|event| match event {
+                            SceneUpdate::Column(chunk, _) => Some(chunk),
+                            _ => None,
+                        })
+                {
                     let entry = self
                         .session
                         .play_entry()
