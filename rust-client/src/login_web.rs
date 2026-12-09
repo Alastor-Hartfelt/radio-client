@@ -452,6 +452,7 @@ impl Probe {
             let weak_action = probe.clone();
             let weak_selection = probe.clone();
             browser::start_live_fixture(
+                None,
                 Rc::clone(&live.terrain),
                 camera,
                 Box::new(move |time, camera, collided| {

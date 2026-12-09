@@ -171,21 +171,48 @@ impl WebGlRenderer {
 
 enum Renderer {
     WebGl(WebGlRenderer),
-    WebGpu(js_sys::Function, u32),
+    WebGpu {
+        draw: js_sys::Function,
+        upload: Option<js_sys::Function>,
+        count: u32,
+    },
 }
 
 impl Renderer {
     fn label(&self) -> (&'static str, &'static str) {
         match self {
             Self::WebGl(_) => ("webgl2", "WebGL2"),
-            Self::WebGpu(_, _) => ("webgpu", "WebGPU"),
+            Self::WebGpu { .. } => ("webgpu", "WebGPU"),
         }
     }
 
     fn count(&self) -> u32 {
         match self {
             Self::WebGl(gl) => gl.count as u32,
-            Self::WebGpu(_, count) => *count,
+            Self::WebGpu { count, .. } => *count,
+        }
+    }
+
+    fn replace_mesh(&mut self, data: &[f32]) -> Result<(), JsValue> {
+        match self {
+            Self::WebGl(renderer) => renderer.replace_mesh(data),
+            Self::WebGpu {
+                upload: Some(upload),
+                count,
+                ..
+            } => {
+                if data.len() % 27 != 0 {
+                    return Err(err("WebGPU terrain mesh must contain complete triangles."));
+                }
+                let updated_count = u32::try_from(data.len() / 9)
+                    .map_err(|_| err("WebGPU terrain vertex count is too large."))?;
+                upload.call1(&JsValue::UNDEFINED, &js_sys::Float32Array::from(data))?;
+                *count = updated_count;
+                Ok(())
+            }
+            Self::WebGpu { upload: None, .. } => {
+                Err(err("Static WebGPU preview cannot replace its mesh."))
+            }
         }
     }
 
@@ -205,7 +232,7 @@ impl Renderer {
                     }
                 }
             }
-            Self::WebGpu(draw, _) => {
+            Self::WebGpu { draw, .. } => {
                 // WGSL uses the 0..1 clip-depth range (WebGL2 uses -1..1).
                 let y = 1.0 / (65.0_f32.to_radians() / 2.0).tan();
                 let (near, far) = (0.1_f32, 120.0_f32);
@@ -244,7 +271,14 @@ pub fn start_webgpu(draw: js_sys::Function, count: u32) -> Result<(), JsValue> {
     if count == 0 || count % 3 != 0 {
         return Err(err("WebGPU terrain mesh must contain complete triangles."));
     }
-    start(Some(Renderer::WebGpu(draw, count)), None)
+    start(
+        Some(Renderer::WebGpu {
+            draw,
+            upload: None,
+            count,
+        }),
+        None,
+    )
 }
 
 #[derive(Default)]
@@ -493,7 +527,13 @@ fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
     Ok(all)
 }
 
+pub(crate) struct LiveGpuHooks {
+    pub draw: js_sys::Function,
+    pub upload: js_sys::Function,
+}
+
 pub(crate) fn start_live_fixture(
+    gpu: Option<LiveGpuHooks>,
     state: Rc<RefCell<LiveTerrain>>,
     camera: Camera,
     motion: MotionHook,
@@ -501,8 +541,19 @@ pub(crate) fn start_live_fixture(
     select: SelectionHook,
 ) -> Result<(), JsValue> {
     let vertices = live_vertices(&state.borrow())?;
+    let renderer = if let Some(LiveGpuHooks { draw, upload }) = gpu {
+        let mut renderer = Renderer::WebGpu {
+            draw,
+            upload: Some(upload),
+            count: 0,
+        };
+        renderer.replace_mesh(&vertices)?;
+        Some(renderer)
+    } else {
+        None
+    };
     start(
-        None,
+        renderer,
         Some(NetworkPreview {
             source: TerrainPreview::Live {
                 state,
@@ -760,10 +811,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 refreshed = true;
             }
             if revision != world.revision {
-                let updated = live_vertices(&world).and_then(|data| match &mut renderer {
-                    Renderer::WebGl(renderer) => renderer.replace_mesh(&data),
-                    _ => Err(err("Live fixture requires WebGL2")),
-                });
+                let updated = live_vertices(&world).and_then(|data| renderer.replace_mesh(&data));
                 if let Err(error) = updated {
                     set_failed(&status, &error.as_string().unwrap_or_default());
                     return;
