@@ -76,16 +76,19 @@ struct Identifier<'a> {
 impl<'a> Identifier<'a> {
     fn parse(text: &'a str) -> Result<Self, ConfigExtraError> {
         let (namespace, path) = text.split_once(':').unwrap_or(("", text));
-        let common = |b: u8| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
-        };
+        let common =
+            |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.');
         if path.is_empty()
             || !namespace.bytes().all(common)
             || !path.bytes().all(|b| common(b) || b == b'/')
         {
             return Err(ConfigExtraError::InvalidIdentifier);
         }
-        let namespace = if namespace.is_empty() { "minecraft" } else { namespace };
+        let namespace = if namespace.is_empty() {
+            "minecraft"
+        } else {
+            namespace
+        };
         Ok(Self { namespace, path })
     }
 }
@@ -131,7 +134,11 @@ impl<'a> Reader<'a> {
     }
 
     fn finish(self) -> Result<(), ConfigExtraError> {
-        if self.0.is_empty() { Ok(()) } else { Err(ConfigExtraError::TrailingBytes) }
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigExtraError::TrailingBytes)
+        }
     }
 }
 
@@ -145,14 +152,19 @@ pub fn decode_clientbound(
     }
     let mut reader = Reader(payload);
     let packet = match id {
-        COOKIE_REQUEST_ID => ClientboundConfigExtra::CookieRequest { key: reader.identifier()? },
+        COOKIE_REQUEST_ID => ClientboundConfigExtra::CookieRequest {
+            key: reader.identifier()?,
+        },
         STORE_COOKIE_ID => {
             let key = reader.identifier()?;
             let len = reader.length()?;
             if len > MAX_COOKIE_BYTES {
                 return Err(ConfigExtraError::CookieTooLarge);
             }
-            ClientboundConfigExtra::StoreCookie { key, payload: reader.bytes(len)? }
+            ClientboundConfigExtra::StoreCookie {
+                key,
+                payload: reader.bytes(len)?,
+            }
         }
         CUSTOM_PAYLOAD_ID => {
             let channel = reader.identifier()?;
@@ -188,7 +200,9 @@ fn decode_tags<'a>(reader: &mut Reader<'a>) -> Result<Vec<RegistryTags<'a>>, Con
             return Err(ConfigExtraError::DuplicateTagRegistry);
         }
         let count = reader.length()?;
-        remaining_tags = remaining_tags.checked_sub(count).ok_or(ConfigExtraError::TagLimit)?;
+        remaining_tags = remaining_tags
+            .checked_sub(count)
+            .ok_or(ConfigExtraError::TagLimit)?;
         if count > reader.0.len() / 3 {
             return Err(ConfigExtraError::InvalidLength);
         }
@@ -200,7 +214,9 @@ fn decode_tags<'a>(reader: &mut Reader<'a>) -> Result<Vec<RegistryTags<'a>>, Con
                 return Err(ConfigExtraError::DuplicateTag);
             }
             let count = reader.length()?;
-            remaining_members = remaining_members.checked_sub(count).ok_or(ConfigExtraError::TagMemberLimit)?;
+            remaining_members = remaining_members
+                .checked_sub(count)
+                .ok_or(ConfigExtraError::TagMemberLimit)?;
             if count > reader.0.len() {
                 return Err(ConfigExtraError::InvalidLength);
             }
@@ -304,7 +320,10 @@ impl ClientInformation<'_> {
         encode_varint(self.chat_visibility as i32, &mut body);
         body.extend_from_slice(&[u8::from(self.chat_colors), self.model_customization]);
         encode_varint(self.main_hand as i32, &mut body);
-        body.extend_from_slice(&[u8::from(self.text_filtering_enabled), u8::from(self.allows_listing)]);
+        body.extend_from_slice(&[
+            u8::from(self.text_filtering_enabled),
+            u8::from(self.allows_listing),
+        ]);
         encode_varint(self.particle_status as i32, &mut body);
         Ok(body)
     }
@@ -316,30 +335,72 @@ mod tests {
 
     #[test]
     fn cookie_request_and_empty_response_have_exact_bytes() {
-        assert_eq!(decode_clientbound(0, b"\x07test:id"), Ok(ClientboundConfigExtra::CookieRequest { key: "test:id" }));
-        assert_eq!(encode_empty_cookie_response("test:id").unwrap(), b"\x01\x07test:id\x00");
-        assert_eq!(decode_clientbound(0, b"\x07test:id\x00"), Err(ConfigExtraError::TrailingBytes));
-        assert_eq!(encode_empty_cookie_response("test:ID"), Err(ConfigExtraError::InvalidIdentifier));
+        assert_eq!(
+            decode_clientbound(0, b"\x07test:id"),
+            Ok(ClientboundConfigExtra::CookieRequest { key: "test:id" })
+        );
+        assert_eq!(
+            encode_empty_cookie_response("test:id").unwrap(),
+            b"\x01\x07test:id\x00"
+        );
+        assert_eq!(
+            decode_clientbound(0, b"\x07test:id\x00"),
+            Err(ConfigExtraError::TrailingBytes)
+        );
+        assert_eq!(
+            encode_empty_cookie_response("test:ID"),
+            Err(ConfigExtraError::InvalidIdentifier)
+        );
     }
 
     #[test]
     fn store_cookie_payload_is_length_prefixed_and_borrowed() {
-        assert_eq!(decode_clientbound(10, b"\x03a:b\x02\x80\xff"), Ok(ClientboundConfigExtra::StoreCookie { key: "a:b", payload: &[0x80, 0xff] }));
-        assert_eq!(decode_clientbound(10, b"\x03a:b\x02\x80"), Err(ConfigExtraError::InvalidLength));
-        assert_eq!(decode_clientbound(10, b"\x03a:b\x00\x80"), Err(ConfigExtraError::TrailingBytes));
+        assert_eq!(
+            decode_clientbound(10, b"\x03a:b\x02\x80\xff"),
+            Ok(ClientboundConfigExtra::StoreCookie {
+                key: "a:b",
+                payload: &[0x80, 0xff]
+            })
+        );
+        assert_eq!(
+            decode_clientbound(10, b"\x03a:b\x02\x80"),
+            Err(ConfigExtraError::InvalidLength)
+        );
+        assert_eq!(
+            decode_clientbound(10, b"\x03a:b\x00\x80"),
+            Err(ConfigExtraError::TrailingBytes)
+        );
         let mut body = b"\x03a:b".to_vec();
         encode_varint((MAX_COOKIE_BYTES + 1) as i32, &mut body);
-        assert_eq!(decode_clientbound(10, &body), Err(ConfigExtraError::CookieTooLarge));
+        assert_eq!(
+            decode_clientbound(10, &body),
+            Err(ConfigExtraError::CookieTooLarge)
+        );
     }
 
     #[test]
     fn unknown_custom_payload_is_opaque_borrowed_and_bounded() {
-        assert_eq!(decode_clientbound(1, b"\x03a:b\x00\xff"), Ok(ClientboundConfigExtra::CustomPayload { channel: "a:b", data: &[0, 0xff] }));
+        assert_eq!(
+            decode_clientbound(1, b"\x03a:b\x00\xff"),
+            Ok(ClientboundConfigExtra::CustomPayload {
+                channel: "a:b",
+                data: &[0, 0xff]
+            })
+        );
         let mut body = b"\x03a:b".to_vec();
         body.resize(body.len() + MAX_CUSTOM_PAYLOAD_BYTES + 1, 0);
-        assert_eq!(decode_clientbound(1, &body), Err(ConfigExtraError::PayloadTooLarge));
-        assert_eq!(decode_clientbound(1, b"\x01\xff"), Err(ConfigExtraError::InvalidUtf8));
-        assert_eq!(decode_clientbound(2, &[]), Err(ConfigExtraError::UnsupportedPacket(2)));
+        assert_eq!(
+            decode_clientbound(1, &body),
+            Err(ConfigExtraError::PayloadTooLarge)
+        );
+        assert_eq!(
+            decode_clientbound(1, b"\x01\xff"),
+            Err(ConfigExtraError::InvalidUtf8)
+        );
+        assert_eq!(
+            decode_clientbound(2, &[]),
+            Err(ConfigExtraError::UnsupportedPacket(2))
+        );
     }
     #[test]
     fn client_information_defaults_match_wire_order_and_privacy() {
@@ -375,38 +436,78 @@ mod tests {
     #[test]
     fn tags_preserve_nested_order_empty_tags_and_multibyte_ids() {
         assert_eq!(
-            decode_clientbound(13, b"\x02\x03a:z\x02\x01b\x02\x00\xac\x02\x01a\x00\x01r\x00"),
+            decode_clientbound(
+                13,
+                b"\x02\x03a:z\x02\x01b\x02\x00\xac\x02\x01a\x00\x01r\x00"
+            ),
             Ok(ClientboundConfigExtra::UpdateTags(vec![
-                RegistryTags { registry: "a:z", tags: vec![
-                    Tag { name: "b", members: vec![0, 300] },
-                    Tag { name: "a", members: vec![] },
-                ] },
-                RegistryTags { registry: "r", tags: vec![] },
+                RegistryTags {
+                    registry: "a:z",
+                    tags: vec![
+                        Tag {
+                            name: "b",
+                            members: vec![0, 300]
+                        },
+                        Tag {
+                            name: "a",
+                            members: vec![]
+                        },
+                    ]
+                },
+                RegistryTags {
+                    registry: "r",
+                    tags: vec![]
+                },
             ]))
         );
-        assert_eq!(decode_clientbound(13, &[0]), Ok(ClientboundConfigExtra::UpdateTags(vec![])));
+        assert_eq!(
+            decode_clientbound(13, &[0]),
+            Ok(ClientboundConfigExtra::UpdateTags(vec![]))
+        );
     }
 
     #[test]
     fn tags_reject_duplicate_names_and_malformed_fields() {
-        assert_eq!(decode_clientbound(13, b"\x02\x01r\x00\x02:r\x00"), Err(ConfigExtraError::DuplicateTagRegistry));
-        assert_eq!(decode_clientbound(13, b"\x01\x01r\x02\x01a\x00\x02:a\x00"), Err(ConfigExtraError::DuplicateTag));
-        assert_eq!(decode_clientbound(13, b"\x01\x01r\x01\x01a\x01\xff\xff\xff\xff\x0f"), Err(ConfigExtraError::InvalidTagMember(-1)));
-        assert_eq!(decode_clientbound(13, b"\x01\x01r\x01\x01a\x01\x80"), Err(ConfigExtraError::InvalidVarInt));
-        assert_eq!(decode_clientbound(13, b"\x00\x00"), Err(ConfigExtraError::TrailingBytes));
+        assert_eq!(
+            decode_clientbound(13, b"\x02\x01r\x00\x02:r\x00"),
+            Err(ConfigExtraError::DuplicateTagRegistry)
+        );
+        assert_eq!(
+            decode_clientbound(13, b"\x01\x01r\x02\x01a\x00\x02:a\x00"),
+            Err(ConfigExtraError::DuplicateTag)
+        );
+        assert_eq!(
+            decode_clientbound(13, b"\x01\x01r\x01\x01a\x01\xff\xff\xff\xff\x0f"),
+            Err(ConfigExtraError::InvalidTagMember(-1))
+        );
+        assert_eq!(
+            decode_clientbound(13, b"\x01\x01r\x01\x01a\x01\x80"),
+            Err(ConfigExtraError::InvalidVarInt)
+        );
+        assert_eq!(
+            decode_clientbound(13, b"\x00\x00"),
+            Err(ConfigExtraError::TrailingBytes)
+        );
     }
 
     #[test]
     fn tags_reject_counts_before_allocating() {
         for (prefix, limit, error) in [
-            (&b""[..], MAX_TAG_REGISTRIES, ConfigExtraError::TagRegistryLimit),
+            (
+                &b""[..],
+                MAX_TAG_REGISTRIES,
+                ConfigExtraError::TagRegistryLimit,
+            ),
             (&b"\x01\x01r"[..], MAX_TAGS, ConfigExtraError::TagLimit),
-            (&b"\x01\x01r\x01\x01a"[..], MAX_TAG_MEMBERS, ConfigExtraError::TagMemberLimit),
+            (
+                &b"\x01\x01r\x01\x01a"[..],
+                MAX_TAG_MEMBERS,
+                ConfigExtraError::TagMemberLimit,
+            ),
         ] {
             let mut payload = prefix.to_vec();
             encode_varint((limit + 1) as i32, &mut payload);
             assert_eq!(decode_clientbound(13, &payload), Err(error));
         }
     }
-
 }

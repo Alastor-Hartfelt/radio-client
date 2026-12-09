@@ -6,7 +6,7 @@ import { createLoginPeer, expectedTrace, loginModes } from './login-relay-peer.m
 const identity = Buffer.alloc(16, 0x19);
 const handshake = Buffer.from('10008806093132372e302e302e3163dd02', 'hex');
 const login = Buffer.concat([Buffer.from('1e000c526164696f46697874757265', 'hex'), identity]);
-const replies = ['03', '0700', '04edcba9876f543211', '0580000025', '03'].map(hex => Buffer.from(hex, 'hex'));
+const replies = ['03', '0005656e5f75730800017f01000000', '0700', '04edcba9876f543211', '0580000025', '03'].map(hex => Buffer.from(hex, 'hex'));
 
 function reply(body, threshold) {
   if (threshold === null) return Buffer.concat([Buffer.from([body.length]), body]);

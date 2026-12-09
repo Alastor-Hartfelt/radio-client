@@ -2,6 +2,7 @@
 //! Implements the compression boundary, but not encryption, authentication,
 //! Eagler transport, registry installation, or actual Play.
 use crate::{
+    config_extras::{self, ClientboundConfigExtra, ConfigExtraError},
     configuration::{self, ConfigurationError, ConfigurationPacket},
     framing::{FrameCodec, FrameError, Packet},
     login::{self, ClientboundLogin, LoginError, WireUuid},
@@ -24,6 +25,7 @@ pub enum SessionError {
     Handshake(StatusError),
     Login(LoginError),
     Configuration(ConfigurationError),
+    ConfigExtra(ConfigExtraError),
     Framing(FrameError),
     Catalog(CatalogError),
     WrongPhase,
@@ -111,7 +113,11 @@ impl OfflineSession {
             .map_err(SessionError::Login)?
         {
             ClientboundLogin::Finished(_) => {
-                let send = self.encode_reply(&login::encode_login_acknowledgement())?;
+                let mut send = self.encode_reply(&login::encode_login_acknowledgement())?;
+                let preferences = config_extras::ClientInformation::default()
+                    .encode()
+                    .map_err(SessionError::ConfigExtra)?;
+                send.extend(self.encode_body(&preferences)?);
                 self.phase = Phase::Configuration;
                 Ok(send)
             }
@@ -136,6 +142,27 @@ impl OfflineSession {
     }
 
     fn step_configuration(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
+        match packet.id {
+            config_extras::COOKIE_REQUEST_ID
+            | config_extras::CUSTOM_PAYLOAD_ID
+            | config_extras::STORE_COOKIE_ID
+            | config_extras::UPDATE_TAGS_ID => {
+                return match config_extras::decode_clientbound(packet.id, &packet.payload)
+                    .map_err(SessionError::ConfigExtra)?
+                {
+                    ClientboundConfigExtra::CookieRequest { key } => {
+                        let reply = config_extras::encode_empty_cookie_response(key)
+                            .map_err(SessionError::ConfigExtra)?;
+                        self.encode_body(&reply)
+                    }
+                    // The fixture never retains cookies or acts on arbitrary plugin messages.
+                    ClientboundConfigExtra::CustomPayload { .. }
+                    | ClientboundConfigExtra::StoreCookie { .. }
+                    | ClientboundConfigExtra::UpdateTags(_) => Ok(Vec::new()),
+                };
+            }
+            _ => {}
+        }
         let packet = configuration::decode_clientbound_packet(packet.id, &packet.payload)
             .map_err(SessionError::Configuration)?;
         match packet {
@@ -170,6 +197,10 @@ impl OfflineSession {
         // State-specific encoders still return plain frames; reframe their
         // packet IDs and payloads under the negotiated transport mode.
         let (body, _) = decode_uncompressed_frame(reply).map_err(SessionError::Handshake)?;
+        self.encode_body(body)
+    }
+
+    fn encode_body(&self, body: &[u8]) -> Result<Vec<u8>, SessionError> {
         let (id, offset) =
             decode_varint(body).map_err(|_| SessionError::Framing(FrameError::InvalidPacketId))?;
         self.framing
@@ -216,19 +247,62 @@ mod tests {
         state
     }
 
+    fn assert_login_reply(bytes: &[u8], threshold: Option<i32>) {
+        let mut reader = FrameCodec::new();
+        if let Some(threshold) = threshold {
+            assert!(reader.set_compression(threshold));
+        }
+        let (used, ack) = reader.push(bytes).unwrap();
+        assert_eq!(
+            ack,
+            Some(Packet {
+                id: 3,
+                payload: Vec::new()
+            })
+        );
+        let (length, preferences) = reader.push(&bytes[used..]).unwrap();
+        assert_eq!(used + length, bytes.len());
+        let expected = b"\x05en_us\x08\x00\x01\x7f\x01\x00\x00\x00";
+        assert_eq!(
+            preferences,
+            Some(Packet {
+                id: 0,
+                payload: expected.to_vec()
+            })
+        );
+    }
+
+    #[test]
+    fn answers_without_storing_cookies_and_accepts_empty_tag_map() {
+        let mut state = begin();
+        state.step(&login_finished()).unwrap();
+        let frame = |id, body| FrameCodec::new().encode(id, body).unwrap();
+        let key = b"\x0dminecraft:key";
+        assert!(state
+            .step(&frame(0x0a, b"\x0dminecraft:key\x01\x55"))
+            .unwrap()
+            .send
+            .is_empty());
+        let reply = state.step(&frame(0, key)).unwrap().send;
+        assert_eq!(
+            decode_uncompressed_frame(&reply).unwrap().0,
+            b"\x01\x0dminecraft:key\x00"
+        );
+        assert!(state.step(&frame(0x0d, b"\x00")).unwrap().send.is_empty());
+    }
+
     #[test]
     fn stores_registry_wire_order_and_rejects_duplicate_catalog_packets() {
         let mut state = begin();
         state.step(&login_finished()).unwrap();
-        let registry = b"testz a
- ";
+        let registry = b"\x07\x04test\x02\x01z\x00\x01a\x01\x0a\x00";
         let frame = FrameCodec::new().encode(7, &registry[1..]).unwrap();
         assert!(state.step(&frame).unwrap().send.is_empty());
         let data = state.catalog().registry("minecraft:test").unwrap();
         assert_eq!(data.entries[0].id, "minecraft:z");
         assert_eq!(data.entries[1].id, "minecraft:a");
         assert!(!data.entries[0].data_present && data.entries[1].data_present);
-        let flags = FrameCodec::new().encode(0x0c, b"vanilla").unwrap();
+        let flags = FrameCodec::new().encode(0x0c, b"\x01\x07vanilla").unwrap();
         assert!(state.step(&flags).unwrap().send.is_empty());
         assert_eq!(state.catalog().features().unwrap(), &["minecraft:vanilla"]);
         assert!(matches!(state.step(&frame), Err(SessionError::Catalog(_))));
@@ -242,7 +316,7 @@ mod tests {
         bytes.extend([2, 0x0e, 0, 1, 3]);
         let ack = state.step(&bytes).unwrap();
         assert!(ack.packet_complete);
-        assert_eq!(ack.send, [1, 3]);
+        assert_login_reply(&ack.send, None);
         assert_eq!(state.phase, Phase::Configuration);
         let packs = state.step(&bytes[ack.consumed..]).unwrap();
         assert_eq!(packs.send, [2, 7, 0]);
@@ -265,7 +339,7 @@ mod tests {
             },
         );
         assert_eq!(state.phase, Phase::Login);
-        assert_eq!(state.step(&finished[5..]).unwrap().send, [1, 3]);
+        assert_login_reply(&state.step(&finished[5..]).unwrap().send, None);
     }
 
     #[test]
@@ -298,7 +372,7 @@ mod tests {
         chunk.extend([3, 0, 0x0e, 0, 2, 0, 3]); // size-zero compression headers for small packets
         let ack = state.step(&chunk).unwrap();
         assert_eq!(ack.consumed, COMPRESSED_LOGIN_FINISH.len() - 5);
-        assert_eq!(ack.send, [2, 0, 3]); // Login Acknowledgement with new framing
+        assert_login_reply(&ack.send, Some(10));
         assert_eq!(state.phase, Phase::Configuration);
         let packs = state.step(&chunk[ack.consumed..]).unwrap();
         assert_eq!(packs.send, [3, 0, 7, 0]);
@@ -316,18 +390,7 @@ mod tests {
         assert_eq!(negotiation.consumed, 3);
         let ack = state.step(&chunk[negotiation.consumed..]).unwrap();
         assert_eq!(&ack.send[..2], [10, 1]);
-        let mut peer = FrameCodec::new();
-        assert!(peer.set_compression(0));
-        assert_eq!(
-            peer.push(&ack.send).unwrap(),
-            (
-                ack.send.len(),
-                Some(Packet {
-                    id: 3,
-                    payload: Vec::new()
-                })
-            )
-        );
+        assert_login_reply(&ack.send, Some(0));
     }
 
     #[test]
@@ -351,6 +414,6 @@ mod tests {
 
         let mut state = begin();
         assert!(state.step(&negative_threshold).unwrap().send.is_empty());
-        assert_eq!(state.step(&login_finished()).unwrap().send, [1, 3]);
+        assert_login_reply(&state.step(&login_finished()).unwrap().send, None);
     }
 }

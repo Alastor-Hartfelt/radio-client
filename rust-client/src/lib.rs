@@ -30,3 +30,5 @@ mod login_web;
 pub mod registry_catalog;
 
 pub mod dimension;
+
+pub mod config_extras;

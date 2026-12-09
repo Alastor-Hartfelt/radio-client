@@ -110,7 +110,7 @@ export function expectedTrace(mode) {
   assert.ok(Object.hasOwn(modes, mode));
   const open = ['handshake-776-login', 'login-start'];
   if (modes[mode].terminal) return open;
-  const config = [...open, 'login-ack', 'empty-known-packs', 'keep-alive', 'pong'];
+  const config = [...open, 'login-ack', 'client-info', 'empty-known-packs', 'keep-alive', 'pong'];
   return mode === '/invalid-registry' ? config : [...config, 'configuration-finish-ack'];
 }
 
@@ -164,6 +164,10 @@ export function createLoginPeer(mode, port, send) {
         assert.ok(!options.terminal, 'must not acknowledge failed login');
         assert.deepEqual(body, Buffer.from([3]), 'Login Acknowledgement');
         trace.push('login-ack');
+        break;
+      case 3:
+        assert.deepEqual(body, Buffer.from('0005656e5f75730800017f01000000', 'hex'), 'client preferences');
+        trace.push('client-info');
         // Three distinct configuration packets, coalesced over two WebSocket messages.
         // At threshold 8, the known packs and Keep Alive compress, but Ping does not.
         {
@@ -172,15 +176,15 @@ export function createLoginPeer(mode, port, send) {
           send(batch.subarray(batch.length - 2));
         }
         break;
-      case 3:
+      case 4:
         assert.deepEqual(body, Buffer.from([7, 0]), 'client cannot claim cached packs');
         trace.push('empty-known-packs');
         break;
-      case 4:
+      case 5:
         assert.deepEqual(body, keepAlive, 'Keep Alive echoes signed 64-bit value');
         trace.push('keep-alive');
         break;
-      case 5:
+      case 6:
         assert.deepEqual(body, ping, 'Pong echoes signed 32-bit value');
         trace.push('pong');
         if (mode === '/invalid-registry') {
@@ -190,7 +194,7 @@ export function createLoginPeer(mode, port, send) {
           send(Buffer.concat([packet(registry, threshold), packet(enabled, threshold), packet(Buffer.from([3]), threshold)]));
         }
         break;
-      case 6:
+      case 7:
         assert.notEqual(mode, '/invalid-registry', 'must not finish after malformed registry data');
         assert.deepEqual(body, Buffer.from([3]), 'Configuration Finish Acknowledgement');
         trace.push('configuration-finish-ack');
