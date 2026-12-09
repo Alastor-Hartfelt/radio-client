@@ -80,3 +80,162 @@ impl WispOutbox {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wisp_v1::WispState;
+
+    fn resume(stream: &mut WispTcpStream, credits: u32) {
+        let id: u32 = if stream.state() == WispState::AwaitingGreeting {
+            0
+        } else {
+            19
+        };
+        let mut message = vec![3];
+        message.extend_from_slice(&id.to_le_bytes());
+        message.extend_from_slice(&credits.to_le_bytes());
+        stream.receive(&message).unwrap();
+    }
+
+    fn stream(credits: u32) -> WispTcpStream {
+        let mut stream = WispTcpStream::new(19).unwrap();
+        resume(&mut stream, credits);
+        stream.connect("127.0.0.1", 25565).unwrap();
+        stream
+    }
+
+    fn expect_message(queue: &mut WispOutbox, stream: &mut WispTcpStream, payload: &[u8]) {
+        let packet = queue.next_message(stream).unwrap().unwrap();
+        assert_eq!(&packet[..5], [2, 19, 0, 0, 0]); // DATA and stream ID.
+        assert_eq!(&packet[5..], payload);
+    }
+
+    #[test]
+    fn spends_one_credit_per_segment_and_recovers_fifo_after_continue() {
+        let mut queue = WispOutbox::new();
+        let mut stream = stream(1);
+        let mut write = vec![0x4d; MAX_DATA_BYTES];
+        write.extend_from_slice(b"split-tail");
+        queue.push(&write).unwrap();
+        queue.push(b"later-write").unwrap();
+        assert_eq!(queue.pending_messages(), 3);
+        assert_eq!(queue.next_payload_len(), Some(MAX_DATA_BYTES));
+
+        expect_message(&mut queue, &mut stream, &write[..MAX_DATA_BYTES]);
+        assert_eq!(stream.credits(), 0);
+        assert_eq!(queue.pending_messages(), 2);
+        assert_eq!(queue.pending_bytes(), b"split-taillater-write".len());
+
+        for _ in 0..2 {
+            let before = (
+                queue.pending_messages(),
+                queue.pending_bytes(),
+                queue.next_payload_len(),
+            );
+            assert_eq!(queue.next_message(&mut stream), Ok(None));
+            assert_eq!(
+                before,
+                (
+                    queue.pending_messages(),
+                    queue.pending_bytes(),
+                    queue.next_payload_len()
+                )
+            );
+        }
+
+        resume(&mut stream, 2);
+        expect_message(&mut queue, &mut stream, b"split-tail");
+        expect_message(&mut queue, &mut stream, b"later-write");
+        assert_eq!(stream.credits(), 0);
+        assert!(queue.is_empty());
+        assert_eq!(queue.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn a_zero_credit_greeting_or_continue_never_sends_a_queued_write() {
+        let mut queue = WispOutbox::new();
+        let mut stream = stream(0);
+        queue.push(b"one").unwrap();
+        resume(&mut stream, 4);
+        resume(&mut stream, 0);
+        assert_eq!(queue.next_message(&mut stream), Ok(None));
+        assert_eq!(queue.pending_bytes(), 3);
+        resume(&mut stream, 1);
+        expect_message(&mut queue, &mut stream, b"one");
+    }
+
+    #[test]
+    fn oversized_push_is_atomic_and_capacity_returns_when_messages_leave() {
+        let mut queue = WispOutbox::new();
+        let mut stream = stream(1);
+        let almost_full = vec![7; MAX_PENDING_BYTES - 1];
+        queue.push(&almost_full).unwrap();
+        let count = queue.pending_messages();
+
+        assert_eq!(queue.push(&[8, 9]), Err(WispOutboxFull));
+        assert_eq!(queue.pending_bytes(), MAX_PENDING_BYTES - 1);
+        assert_eq!(queue.pending_messages(), count);
+        queue.push(&[10]).unwrap();
+        assert_eq!(queue.push(&[11]), Err(WispOutboxFull));
+        assert_eq!(queue.push(&[]), Ok(()));
+        assert_eq!(queue.pending_bytes(), MAX_PENDING_BYTES);
+
+        expect_message(&mut queue, &mut stream, &almost_full[..MAX_DATA_BYTES]);
+        assert_eq!(queue.pending_bytes(), MAX_PENDING_BYTES - MAX_DATA_BYTES);
+        queue.push(&vec![12; MAX_DATA_BYTES]).unwrap();
+        assert_eq!(queue.pending_bytes(), MAX_PENDING_BYTES);
+    }
+
+    #[test]
+    fn multi_segment_push_with_only_one_slot_free_leaves_no_partial_data() {
+        let mut queue = WispOutbox::new();
+        let mut stream = stream(1);
+        for i in 0..MAX_PENDING_MESSAGES - 1 {
+            queue.push(&[i as u8]).unwrap();
+        }
+        assert_eq!(
+            queue.push(&vec![44; MAX_DATA_BYTES + 1]),
+            Err(WispOutboxFull)
+        );
+        assert_eq!(queue.pending_messages(), MAX_PENDING_MESSAGES - 1);
+        assert_eq!(queue.pending_bytes(), MAX_PENDING_MESSAGES - 1);
+
+        assert_eq!(queue.push(&[200]), Ok(()));
+        assert_eq!(queue.push(&[201]), Err(WispOutboxFull));
+        expect_message(&mut queue, &mut stream, &[0]);
+        assert_eq!(queue.push(&[202]), Ok(()));
+
+        resume(&mut stream, MAX_PENDING_MESSAGES as u32);
+        for i in 1..MAX_PENDING_MESSAGES - 1 {
+            expect_message(&mut queue, &mut stream, &[i as u8]);
+        }
+        expect_message(&mut queue, &mut stream, &[200]);
+        expect_message(&mut queue, &mut stream, &[202]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn state_error_leaves_pending_bytes_unmodified() {
+        let mut queue = WispOutbox::new();
+        let mut stream = WispTcpStream::new(19).unwrap();
+        assert_eq!(queue.next_message(&mut stream), Ok(None));
+        queue.push(b"abc").unwrap();
+        assert_eq!(
+            queue.next_message(&mut stream),
+            Err(WispError::InvalidState {
+                expected: WispState::Open,
+                actual: WispState::AwaitingGreeting
+            })
+        );
+        assert_eq!(queue.next_payload_len(), Some(3));
+        assert_eq!(queue.pending_messages(), 1);
+        assert_eq!(queue.pending_bytes(), 3);
+        assert_eq!(queue.push(&[]), Ok(()));
+        resume(&mut stream, 2);
+        stream.connect("127.0.0.1", 25565).unwrap();
+        expect_message(&mut queue, &mut stream, b"abc");
+        assert_eq!(queue.next_message(&mut stream), Ok(None));
+        assert_eq!(stream.credits(), 1);
+    }
+}
