@@ -59,10 +59,14 @@ if (!isLocalTestPage(location.href)) {
       if (rendererFailed) {
         show("error", "The local renderer stopped. You can try joining again.");
       } else {
-        show("closed", "Local session ended. You can join again.");
+        show("closed", "Local checks complete. You can join again.");
       }
     } catch {
-      show("error", "Couldn’t start or keep the local session. Check the test harness and try again.");
+      if (status.dataset.state === "active") {
+        show("error", "The local session ended before the checks passed. You can try again.");
+      } else {
+        show("error", "Couldn’t start or keep the local session. Check the test harness and try again.");
+      }
     } finally {
       observer.disconnect();
       running = false;
