@@ -29,6 +29,19 @@ pub struct VerticalFrame {
     pub ticks: u8,
 }
 
+impl VerticalFrame {
+    /// This lower-floor correction can arrive entirely within one physics
+    /// tick, without an airborne frame to announce a ground-state change.
+    pub(crate) fn settled_on_lower_support(self, previous_y: f32, was_grounded: Option<bool>) -> bool {
+        was_grounded == Some(true)
+            && self.on_ground
+            && self.contact == VerticalContact::Floor
+            && previous_y.is_finite()
+            && self.eye[1].is_finite()
+            && self.eye[1] < previous_y
+    }
+}
+
 #[derive(Debug)]
 pub struct FixtureVertical {
     elapsed_ms: f64,
@@ -236,6 +249,33 @@ mod tests {
 
     fn input(jump_held: bool) -> VerticalInput {
         VerticalInput { focused: true, jump_held }
+    }
+
+    #[test]
+    fn removing_a_carpet_can_drop_to_lower_floor_without_airborne_frame() {
+        let mut world = World::default();
+        world.set_block(0, 0, 0, 1); // preview grass
+        world.set_block(0, 1, 0, 12910); // red wool carpet, exact 1/16 support
+        let padded = [0.5, EYE_HEIGHT + 1.0625, 0.5];
+        let mut physics = FixtureVertical::default();
+        let before = physics.advance(&world, padded, TICK_MS, input(false), |_| true);
+        assert!(before.on_ground);
+        assert!(!before.settled_on_lower_support(padded[1], Some(true)));
+
+        world.set_block(0, 1, 0, 0);
+        let after = physics.advance(&world, before.eye, TICK_MS, input(false), |_| true);
+        assert_eq!(after.ticks, 1);
+        assert_eq!(after.eye, [0.5, EYE_HEIGHT + 1.0, 0.5]);
+        assert!(after.settled_on_lower_support(before.eye[1], Some(before.on_ground)));
+        assert!(!after.settled_on_lower_support(before.eye[1], Some(false)));
+        assert!(!after.settled_on_lower_support(f32::INFINITY, Some(true)));
+
+        let idle = physics.advance(&world, after.eye, TICK_MS, input(false), |_| true);
+        assert!(!idle.settled_on_lower_support(after.eye[1], Some(true)));
+        world.set_block(0, 0, 0, 0);
+        let falling = physics.advance(&world, idle.eye, TICK_MS, input(false), |_| true);
+        assert!(falling.eye[1] < idle.eye[1]);
+        assert!(!falling.settled_on_lower_support(idle.eye[1], Some(true)));
     }
 
     #[test]

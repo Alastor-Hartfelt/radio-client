@@ -1711,6 +1711,7 @@ fn start(
                     );
                     camera.position = frame.eye;
                     let changed_y = camera.position[1] != previous_height;
+                    let lower_support = frame.settled_on_lower_support(previous_height, grounded);
                     let changed_ground = grounded != Some(frame.on_ground);
                     let report_ground = changed_ground && (frame.on_ground || grounded.is_some());
                     grounded = Some(frame.on_ground);
@@ -1728,7 +1729,9 @@ fn start(
                             camera,
                             blocked && moved,
                             frame.on_ground,
-                            released_touch_motion,
+                            // A one-tick grounded descent has no later motion
+                            // candidate; do not discard it in the wire throttle.
+                            released_touch_motion || lower_support,
                         );
                     }
                 } else if moved {
