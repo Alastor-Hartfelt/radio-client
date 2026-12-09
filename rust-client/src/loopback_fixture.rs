@@ -46,6 +46,11 @@ pub(crate) fn stair_ascent_target_matches(href: &str, endpoint: &str) -> bool {
         .is_some_and(|target| target == endpoint)
 }
 
+pub(crate) fn wisp_creative_target_matches(href: &str, endpoint: &str) -> bool {
+    fixed_page_target(href, "/local-wisp-creative.html", "/local-wisp-v1/").is_some()
+        && port(endpoint).is_some_and(|port| endpoint == format!("ws://127.0.0.1:{port}/local-wisp-v1/"))
+}
+
 fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
     let raw_port = href.strip_prefix("http://127.0.0.1:")?.strip_suffix(page)?;
     let port = raw_port.parse::<u16>().ok()?;
@@ -58,6 +63,29 @@ fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creative_wisp_requires_both_exact_numeric_loopback_endpoints() {
+        let page = "http://127.0.0.1:43210/local-wisp-creative.html";
+        let endpoint = "ws://127.0.0.1:45678/local-wisp-v1/";
+        assert!(wisp_creative_target_matches(page, endpoint));
+        for bad in [
+            "http://127.0.0.1:43210/",
+            "http://127.0.0.1:43210/local-wisp-creative.html?else=1",
+            "http://localhost:43210/local-wisp-creative.html",
+            "http://127.0.0.1:043210/local-wisp-creative.html",
+        ] {
+            assert!(!wisp_creative_target_matches(bad, endpoint));
+        }
+        for bad in [
+            "ws://127.0.0.1:45678/",
+            "ws://127.0.0.1:045678/local-wisp-v1/",
+            "ws://127.0.0.1:45678/local-wisp-v1/?else=1",
+            "ws://localhost:45678/local-wisp-v1/",
+        ] {
+            assert!(!wisp_creative_target_matches(page, bad));
+        }
+    }
 
     #[test]
     fn durability_mining_requires_its_exact_same_port_page_and_socket() {
