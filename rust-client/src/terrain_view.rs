@@ -1,5 +1,5 @@
 //! Bounded projection of decoded chunk palettes into the opaque voxel preview.
-//! Fixture state IDs are synthetic, not a mapping for Minecraft Java 26.2.
+//! Preview volume may retain verified raw geometry states alongside local opaque colors.
 
 use crate::{
     chunk_sections::ChunkSections,
@@ -26,6 +26,27 @@ pub enum PreviewMaterial {
     Wood = 3,
     Foliage = 4,
     Stone = 5,
+}
+
+/// Bounded preview storage: enough for the local material palette and preserved
+/// Java 26.2 states, without making the staged whole-column buffer 32 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewVoxel(u16);
+
+impl From<PreviewMaterial> for PreviewVoxel {
+    fn from(material: PreviewMaterial) -> Self {
+        Self(material as u16)
+    }
+}
+
+impl PreviewVoxel {
+    pub(crate) fn from_raw_state(state: u32) -> Option<Self> {
+        u16::try_from(state).ok().map(Self)
+    }
+
+    pub fn world_state(self) -> BlockState {
+        u32::from(self.0)
+    }
 }
 
 /// Resolve only the test-fixture namespace. Do not use for a live registry.
@@ -60,12 +81,12 @@ pub struct ProjectedColumn {
 /// caller supplies the original decoding layout and an explicit material
 /// resolver. Unknown source IDs or invalid coordinates leave World unchanged.
 /// Repeated callers should enforce their own total resident-column budget.
-pub fn project_column(
+pub fn project_column<M: Into<PreviewVoxel>>(
     world: &mut World,
     chunk: [i32; 2],
     layout: DimensionLayout,
     sections: &ChunkSections<'_>,
-    material: impl Fn(u32) -> Option<PreviewMaterial>,
+    material: impl Fn(u32) -> Option<M>,
 ) -> Result<ProjectedColumn, TerrainViewError> {
     let [chunk_x, chunk_z] = chunk;
     let coord_error = TerrainViewError::ChunkCoordinatesOutOfBounds {
@@ -92,7 +113,7 @@ pub fn project_column(
         return Err(TerrainViewError::LayoutMismatch);
     }
 
-    // Stage one byte per position (at most 128 KiB), validating
+    // Stage two bytes per position (at most 256 KiB), validating
     // all source states before replacing the old column.
     let mut mapped = Vec::with_capacity(section_count * BLOCKS_PER_SECTION);
     let mut solid_blocks = 0;
@@ -102,11 +123,13 @@ pub fn project_column(
                 let state = sections
                     .block_state(x as usize, y, z as usize)
                     .ok_or(TerrainViewError::LayoutMismatch)?;
-                let preview = material(state).ok_or(TerrainViewError::UnknownState {
-                    state,
-                    position: [base_x + x, y, base_z + z],
-                })?;
-                solid_blocks += usize::from(preview != PreviewMaterial::Empty);
+                let preview = material(state)
+                    .ok_or(TerrainViewError::UnknownState {
+                        state,
+                        position: [base_x + x, y, base_z + z],
+                    })?
+                    .into();
+                solid_blocks += usize::from(preview.world_state() != AIR);
                 mapped.push(preview);
             }
         }
@@ -120,7 +143,7 @@ pub fn project_column(
                 let block = blocks
                     .next()
                     .expect("staged one material for every position")
-                    as BlockState;
+                    .world_state();
                 // Skip allocation for sections consisting entirely of air.
                 if block != AIR {
                     world.set_block(base_x + x, y, base_z + z, block);
