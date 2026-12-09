@@ -908,4 +908,25 @@ mod tests {
         assert!((rest.eye[1] - (EYE_HEIGHT - 0.125)).abs() < 0.001);
     }
 
+    #[test]
+    fn oak_door_center_is_passable_only_after_both_halves_are_open() {
+        let mut world = World::default();
+        let walk = |world: &World, x| move_horizontal_loaded(world, [x, EYE_HEIGHT, 2.5], [0.0, -3.0], |_| true);
+        for (lower, upper) in [(5_666, 5_658), (5_664, 5_658), (5_666, 5_656)] {
+            world.set_block(0, 0, 0, lower);
+            world.set_block(0, 1, 0, upper);
+            let result = walk(&world, 0.5);
+            assert!(result.horizontal_collision && !result.blocked_by_unknown, "{lower}/{upper}");
+            assert!((result.eye[2] - 1.3).abs() < 0.002);
+        }
+        world.set_block(0, 0, 0, 5_664);
+        world.set_block(0, 1, 0, 5_656);
+        let through = walk(&world, 0.5);
+        assert!(!through.horizontal_collision && !through.blocked_by_unknown);
+        assert_eq!(through.eye[2], -0.5);
+        let side = walk(&world, 0.46);
+        assert!(side.horizontal_collision && !side.blocked_by_unknown);
+        assert!((side.eye[2] - 1.3).abs() < 0.002);
+    }
+
 }
