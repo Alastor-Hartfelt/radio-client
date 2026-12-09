@@ -326,7 +326,10 @@ mod tests {
         ] {
             assert_eq!(preview_block(raw), Some(PreviewBlock::Other));
         }
-        assert_eq!(full_terrain_material(FULL_TERRAIN_LOCAL_BASE + 22), None);
+        assert_eq!(BirchBark.world_state(), FULL_TERRAIN_LOCAL_BASE + 21);
+        assert_eq!(CoalOre.world_state(), FULL_TERRAIN_LOCAL_BASE + 22);
+        let first_unused = FULL_TERRAIN_LOCAL_BASE + FULL_TERRAIN_MATERIALS.len() as u32;
+        assert_eq!(full_terrain_material(first_unused), None);
         assert_eq!(full_terrain_material(0x8000 | 7), None);
         assert_eq!(full_terrain_material(0x1_7f00), None);
     }
