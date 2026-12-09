@@ -330,6 +330,16 @@ impl ReceiptInput<'_> {
     }
 }
 
+const PLAYER_MENU_HOTBAR_START: usize = 36;
+pub(crate) const READONLY_HOTBAR_SIZE: usize = crate::client_inventory::HOTBAR_SLOTS;
+
+/// Position is the index in the fixed hotbar array (slot zero is key 1).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ReadonlyHotbarSlot {
+    pub count: u32,
+    pub has_components: bool,
+}
+
 /// Numeric view only. Raw component bytes remain private and cannot be
 /// converted to the simple sendable ItemStack used by the older fixtures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -339,6 +349,7 @@ pub(crate) struct ReadonlyInventoryView {
     pub component_slots: usize,
     pub total_items: u32,
     pub selected_hotbar: Option<u8>,
+    pub hotbar: [ReadonlyHotbarSlot; READONLY_HOTBAR_SIZE],
     pub cursor_count: u32,
     pub cursor_has_components: bool,
 }
@@ -493,6 +504,14 @@ impl ReadonlyInventory {
             component_slots: 0,
             total_items: 0,
             selected_hotbar: self.selected,
+            hotbar: std::array::from_fn(|index| {
+                snapshot.slots[PLAYER_MENU_HOTBAR_START + index]
+                    .as_ref()
+                    .map_or_else(ReadonlyHotbarSlot::default, |stack| ReadonlyHotbarSlot {
+                        count: stack.count,
+                        has_components: stack.has_components,
+                    })
+            }),
             cursor_count: snapshot.cursor.as_ref().map_or(0, |s| s.count),
             cursor_has_components: snapshot.cursor.as_ref().is_some_and(|s| s.has_components),
         };
@@ -580,7 +599,7 @@ impl ReadonlyInventory {
                     self.clear();
                 } else if let Some(snapshot) = self.snapshot.as_mut() {
                     replace_readonly_stack(
-                        &mut snapshot.slots[36 + slot as usize],
+                        &mut snapshot.slots[PLAYER_MENU_HOTBAR_START + slot as usize],
                         &mut snapshot.bytes,
                         stack,
                     )?;
@@ -658,6 +677,14 @@ mod tests {
                 component_slots: 1,
                 total_items: 1,
                 selected_hotbar: Some(8),
+                hotbar: std::array::from_fn(|slot| if slot == 0 {
+                    ReadonlyHotbarSlot {
+                        count: 1,
+                        has_components: true,
+                    }
+                } else {
+                    ReadonlyHotbarSlot::default()
+                }),
                 cursor_count: 0,
                 cursor_has_components: false,
             })
@@ -678,6 +705,75 @@ mod tests {
         assert_eq!(
             decode_clientbound(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(0)),
             Err(InventoryError::UnsupportedComponents)
+        );
+    }
+
+    #[test]
+    fn readonly_hotbar_tracks_positions_even_when_aggregate_and_revision_are_unchanged() {
+        let mut inv = ReadonlyInventory::default();
+        let mut fields = vec![0, 7, 46];
+        fields.extend([0; 35]);
+        fields.extend([9, 1, 0, 0]); // Player menu slot 35 is not hotbar.
+        fields.extend(COMPONENT_STACK); // Slot 36 (key 1).
+        fields.extend([3, 1, 0, 0]); // Slot 37 (key 2).
+        fields.extend([0; 7]);
+        fields.extend(COMPONENT_STACK); // Slot 45 is offhand, not hotbar.
+        fields.push(0); // Independent cursor.
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &fields).unwrap();
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[8]).unwrap();
+        let first = inv.view().unwrap();
+        assert_eq!(first.selected_hotbar, Some(8));
+        assert_eq!(
+            first.hotbar[0],
+            ReadonlyHotbarSlot {
+                count: 1,
+                has_components: true
+            }
+        );
+        assert_eq!(
+            first.hotbar[1],
+            ReadonlyHotbarSlot {
+                count: 3,
+                has_components: false
+            }
+        );
+        assert_eq!(first.hotbar[8], ReadonlyHotbarSlot::default());
+        assert_eq!(first.occupied_slots, 4);
+        assert_eq!(first.total_items, 14);
+
+        let start = 3 + 35 + 4;
+        let end = start + COMPONENT_STACK.len() + 4;
+        fields.splice(
+            start..end,
+            [3, 1, 0, 0]
+                .into_iter()
+                .chain(COMPONENT_STACK.iter().copied()),
+        );
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &fields).unwrap();
+        let after = inv.view().unwrap();
+        assert_ne!(first, after);
+        let mut expected = first;
+        expected.hotbar.swap(0, 1);
+        assert_eq!(after, expected);
+
+        // Dedicated player-slot hotbar corrections preserve the menu revision.
+        inv.observe(CLIENTBOUND_PLAYER_INVENTORY, &[8, 4, 1, 0, 0])
+            .unwrap();
+        let next = inv.view().unwrap();
+        assert_eq!(next.revision, 7);
+        assert_eq!(
+            next.hotbar[8],
+            ReadonlyHotbarSlot {
+                count: 4,
+                has_components: false
+            }
+        );
+        assert_eq!(
+            &*inv.snapshot.as_ref().unwrap().slots[37]
+                .as_ref()
+                .unwrap()
+                .wire,
+            COMPONENT_STACK
         );
     }
 

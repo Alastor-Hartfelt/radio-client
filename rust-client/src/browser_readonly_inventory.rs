@@ -1,5 +1,5 @@
 //! Numeric-only, read-only report for an explicitly selected Direct fixture.
-use crate::inventory_wire::ReadonlyInventoryView;
+use crate::inventory_wire::{ReadonlyInventoryView, READONLY_HOTBAR_SIZE};
 use wasm_bindgen::JsValue;
 use web_sys::{Document, Element};
 
@@ -7,31 +7,84 @@ const PANEL_ID: &str = "fixture-readonly-inventory";
 
 pub(crate) struct ReadonlyInventoryPanel {
     root: Element,
+    summary: Element,
+    slots: Vec<Element>,
 }
 
 impl ReadonlyInventoryPanel {
     pub(crate) fn mount(document: &Document, parent: &Element) -> Result<Self, JsValue> {
         if document.get_element_by_id(PANEL_ID).is_some() {
-            return Err(JsValue::from_str("Read-only fixture inventory already mounted."));
+            return Err(JsValue::from_str(
+                "Read-only fixture inventory already mounted.",
+            ));
         }
-        let root = document.create_element("output")?;
+        let root = document.create_element("section")?;
         root.set_id(PANEL_ID);
         root.set_attribute("aria-label", "Read-only fixture inventory")?;
         root.set_attribute("style", "display:block;pointer-events:none")?;
+        let summary = document.create_element("output")?;
+        summary.set_attribute("aria-label", "Inventory summary")?;
+        root.append_child(&summary)?;
+
+        let hotbar = document.create_element("ol")?;
+        hotbar.set_id("fixture-readonly-hotbar");
+        hotbar.set_attribute("aria-label", "Hotbar slots")?;
+        hotbar.set_attribute("role", "list")?;
+        hotbar.set_attribute(
+            "style",
+            "display:grid;grid-template-columns:repeat(auto-fit,minmax(min(9rem,100%),1fr));gap:.375rem;list-style:none;padding:0;margin:.5rem 0",
+        )?;
+        let mut slots = Vec::with_capacity(READONLY_HOTBAR_SIZE);
+        for index in 0..READONLY_HOTBAR_SIZE {
+            let slot = document.create_element("li")?;
+            slot.set_class_name("fixture-readonly-hotbar-slot");
+            slot.set_attribute("data-slot", &(index + 1).to_string())?;
+            hotbar.append_child(&slot)?;
+            slots.push(slot);
+        }
+        root.append_child(&hotbar)?;
         parent.append_child(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            summary,
+            slots,
+        })
     }
 
     pub(crate) fn set(&self, view: ReadonlyInventoryView) {
         let selected = view
             .selected_hotbar
             .map_or_else(|| String::from("none"), |slot| (slot + 1).to_string());
-        let cursor = if view.cursor_has_components { " (with components)" } else { "" };
-        self.root.set_text_content(Some(&format!(
+        let cursor = if view.cursor_has_components {
+            " (with components)"
+        } else {
+            ""
+        };
+        self.summary.set_text_content(Some(&format!(
             "Read-only inventory · revision {} · {} occupied slots · {} with components · {} items · cursor {}{} · selected {}",
             view.revision, view.occupied_slots, view.component_slots, view.total_items,
             view.cursor_count, cursor, selected
         )));
+        for (index, (element, slot)) in self.slots.iter().zip(view.hotbar).enumerate() {
+            let details = match slot.count {
+                0 => "empty".to_owned(),
+                1 => "1 item".to_owned(),
+                count => format!("{count} items"),
+            };
+            let components = if slot.has_components {
+                ", with components"
+            } else {
+                ""
+            };
+            element.set_text_content(Some(&format!("Slot {}: {details}{components}", index + 1)));
+            if view.selected_hotbar == Some(index as u8) {
+                let _ = element.set_attribute("aria-current", "true");
+                let _ = element.set_attribute("style", "font-weight:600");
+            } else {
+                let _ = element.remove_attribute("aria-current");
+                let _ = element.remove_attribute("style");
+            }
+        }
     }
 }
 
