@@ -11,7 +11,8 @@ concurrency:
 jobs:
   build:
     if: github.ref_name == 'rust-rewrite'
-    runs-on: ubuntu-latest
+    # Match the OS supported by the pinned browser smoke test.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: rust-client
