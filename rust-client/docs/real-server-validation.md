@@ -1078,3 +1078,27 @@ save/restart persistence. The adapters observed browser-leg 1001 for the
 operator disposals and 1000 for trusted read-only Leave; they observed
 upstream abnormal 1006 without a forced grace timeout in all three. This
 does not establish upstream normal closure or sustained interactive play.
+
+### Five-minute post-action observation and same live room rejoin
+
+The same owned native Direct run admitted the exact scoped bare-hand break
+and grounded passage, then left the observer connected and looking at the
+opening without additional movement or action writes. The browser observed
+301.308 seconds after the gameplay proof. The independent native server
+verified 300.998 seconds from its accepted grounded passage, with 120 matching
+signed stock keepalives and at most 2.550 seconds between accepted replies
+using the 2.5-second lab cadence. The browser independently matched 119 and
+kept the WebGL2 frame visible through eleven screenshot checks. One native
+lighting receipt changed only the renderer’s revision/build counters; the
+camera, mesh vertex count and visible terrain remained consistent. The native
+world, inventory and player position passed their independent census.
+
+The operator then used trusted Leave. The local browser connection closed
+with code 1000, the old native player retired, and a new read-only browser
+connection to the same live room received AIR at the target in its initial
+column and crossed the opening without an optional write. A fresh signed
+heartbeat was witnessed on either side of that passage. The upstream adapter
+observed 1006 on both attempts without forcing its grace timer. No valid
+upstream close frame was established. This tests a five-minute observation
+after one verified action, not five minutes of active gameplay, arbitrary
+server play, world saves or restarts, or a stable release.
