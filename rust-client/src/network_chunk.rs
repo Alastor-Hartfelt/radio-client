@@ -281,6 +281,27 @@ mod tests {
             (118, Material::Sand),
             (123, Material::RedSand),
             (124, Material::Gravel),
+            (15, Material::OakPlanks),
+            (16, Material::SprucePlanks),
+            (17, Material::BirchPlanks),
+            (136, Material::OakBark),
+            (137, Material::OakBark),
+            (138, Material::OakBark),
+            (201, Material::OakBark),
+            (202, Material::OakBark),
+            (203, Material::OakBark),
+            (139, Material::SpruceBark),
+            (140, Material::SpruceBark),
+            (141, Material::SpruceBark),
+            (204, Material::SpruceBark),
+            (205, Material::SpruceBark),
+            (206, Material::SpruceBark),
+            (142, Material::BirchBark),
+            (143, Material::BirchBark),
+            (144, Material::BirchBark),
+            (207, Material::BirchBark),
+            (208, Material::BirchBark),
+            (209, Material::BirchBark),
             (578, Material::Sandstone),
             (579, Material::Sandstone),
             (580, Material::Sandstone),
@@ -346,12 +367,14 @@ mod tests {
                 Err(BlockUpdateError::InvalidBlockState(u64::from(token)))
             );
         }
-        assert!(matches!(
-            NetworkChunk::decode(&chunk_payload(7), layout, 1),
-            Err(NetworkChunkError::Projection(
-                TerrainViewError::UnknownState { state: 7, .. }
-            ))
-        ));
+        for raw in [7, 18, 86, 145, 192, 210, 252, 280, 308] {
+            assert!(matches!(
+                NetworkChunk::decode(&chunk_payload(raw), layout, 1),
+                Err(NetworkChunkError::Projection(
+                    TerrainViewError::UnknownState { state, .. }
+                )) if state == raw
+            ));
+        }
     }
 
     #[test]

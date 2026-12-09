@@ -346,6 +346,12 @@ fn network_color(state: u32) -> [f32; 3] {
             Sandstone => [0.77, 0.69, 0.50],
             RedSandstone => [0.71, 0.37, 0.19],
             CompactSnow => [0.89, 0.94, 0.98],
+            OakPlanks => [0.71, 0.55, 0.33],
+            SprucePlanks => [0.48, 0.34, 0.22],
+            BirchPlanks => [0.84, 0.76, 0.56],
+            OakBark => [0.40, 0.30, 0.19],
+            SpruceBark => [0.29, 0.22, 0.16],
+            BirchBark => [0.74, 0.73, 0.66],
         };
     }
 
@@ -928,6 +934,28 @@ mod tests {
         for (color, count) in [([0.77, 0.69, 0.50], 24), ([0.71, 0.37, 0.19], 30)] {
             assert_eq!(right.chunks_exact(9).filter(|v| v[6..9] == color).count(), count);
         }
+    }
+
+    #[test]
+    fn projected_wood_species_are_solid_cubes_with_distinct_bark_and_planks() {
+        use crate::terrain_view::network_preview_voxel;
+        let mut world = World::default();
+        for (x, raw) in [(-1, 137), (0, 206), (1, 17)] {
+            world.set_block(x, 0, 0, network_preview_voxel(raw).unwrap().world_state());
+        }
+        let left = network_vertices(&world, None, [-1, 0], 0, 1).unwrap();
+        let right = network_vertices(&world, None, [0, 0], 0, 1).unwrap();
+        assert_eq!(left.len(), 5 * 6 * 9);
+        assert_eq!(right.len(), 9 * 6 * 9);
+        assert!(left.chunks_exact(9).all(|v| v[6..9] == [0.40, 0.30, 0.19]));
+        assert!(left.chunks_exact(9).any(|v| v[1] == 1.0 && v[4] == 1.0));
+        assert!(!left.chunks_exact(9).any(|v| v[3] == 1.0));
+        assert!(!right.chunks_exact(9).any(|v| v[0] == 0.0 && v[3] == -1.0));
+        for (color, count) in [([0.29, 0.22, 0.16], 24), ([0.84, 0.76, 0.56], 30)] {
+            assert_eq!(right.chunks_exact(9).filter(|v| v[6..9] == color).count(), count);
+        }
+        assert_eq!(network_preview_voxel(136), network_preview_voxel(203));
+        assert_ne!(network_preview_voxel(136), network_preview_voxel(15));
     }
 
     #[test]

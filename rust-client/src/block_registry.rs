@@ -53,6 +53,12 @@ pub enum FullTerrainMaterial {
     Sandstone,
     RedSandstone,
     CompactSnow,
+    OakPlanks,
+    SprucePlanks,
+    BirchPlanks,
+    OakBark,
+    SpruceBark,
+    BirchBark,
 }
 
 impl FullTerrainMaterial {
@@ -61,7 +67,7 @@ impl FullTerrainMaterial {
     }
 }
 
-const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 16] = [
+const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 22] = [
     FullTerrainMaterial::Granite,
     FullTerrainMaterial::Diorite,
     FullTerrainMaterial::Andesite,
@@ -78,6 +84,12 @@ const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 16] = [
     FullTerrainMaterial::Sandstone,
     FullTerrainMaterial::RedSandstone,
     FullTerrainMaterial::CompactSnow,
+    FullTerrainMaterial::OakPlanks,
+    FullTerrainMaterial::SprucePlanks,
+    FullTerrainMaterial::BirchPlanks,
+    FullTerrainMaterial::OakBark,
+    FullTerrainMaterial::SpruceBark,
+    FullTerrainMaterial::BirchBark,
 ];
 
 const _: () = {
@@ -122,10 +134,20 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
         4 => Some(PreviewBlock::FullTerrain(Diorite)),
         6 => Some(PreviewBlock::FullTerrain(Andesite)),
         11 => Some(PreviewBlock::FullTerrain(CoarseDirt)),
+        15 => Some(PreviewBlock::FullTerrain(OakPlanks)),
+        16 => Some(PreviewBlock::FullTerrain(SprucePlanks)),
+        17 => Some(PreviewBlock::FullTerrain(BirchPlanks)),
         85 => Some(PreviewBlock::FullTerrain(Bedrock)),
         118 => Some(PreviewBlock::FullTerrain(Sand)),
         123 => Some(PreviewBlock::FullTerrain(RedSand)),
         124 => Some(PreviewBlock::FullTerrain(Gravel)),
+        // The 26.2 behavior report and separate client models confirm unit
+        // cubes for all three axes. Wire IDs retain species and axes, but
+        // projection shares a flat bark token for a species' log and wood.
+        // Never serialize that local token as an authoritative Java state.
+        136..=138 | 201..=203 => Some(PreviewBlock::FullTerrain(OakBark)),
+        139..=141 | 204..=206 => Some(PreviewBlock::FullTerrain(SpruceBark)),
+        142..=144 | 207..=209 => Some(PreviewBlock::FullTerrain(BirchBark)),
         // 26.2 block behavior uses unit-cube collision/outline index 1.
         // Client models at mcmeta a4151022c4c3870ac75e8d3a90e5c28e81137b60
         // independently inherit the six-faced 16x16x16 block/cube model.
@@ -193,6 +215,27 @@ mod tests {
             (118, Sand),
             (123, RedSand),
             (124, Gravel),
+            (15, OakPlanks),
+            (16, SprucePlanks),
+            (17, BirchPlanks),
+            (136, OakBark),
+            (137, OakBark),
+            (138, OakBark),
+            (201, OakBark),
+            (202, OakBark),
+            (203, OakBark),
+            (139, SpruceBark),
+            (140, SpruceBark),
+            (141, SpruceBark),
+            (204, SpruceBark),
+            (205, SpruceBark),
+            (206, SpruceBark),
+            (142, BirchBark),
+            (143, BirchBark),
+            (144, BirchBark),
+            (207, BirchBark),
+            (208, BirchBark),
+            (209, BirchBark),
             (578, Sandstone),
             (579, Sandstone),
             (580, Sandstone),
@@ -225,10 +268,13 @@ mod tests {
             );
         }
         assert_eq!(preview_block(7), Some(PreviewBlock::Other)); // polished andesite, not claimed
-        for raw in [581, 6_927, 13_250, 13_480, 13_482, 13_484] {
+        // Other species, stripped logs, water, and leaves are not claimed.
+        for raw in [
+            18, 86, 145, 192, 210, 252, 280, 308, 581, 6_927, 13_250, 13_480, 13_482, 13_484,
+        ] {
             assert_eq!(preview_block(raw), Some(PreviewBlock::Other));
         }
-        assert_eq!(full_terrain_material(FULL_TERRAIN_LOCAL_BASE + 16), None);
+        assert_eq!(full_terrain_material(FULL_TERRAIN_LOCAL_BASE + 22), None);
         assert_eq!(full_terrain_material(0x8000 | 7), None);
         assert_eq!(full_terrain_material(0x1_7f00), None);
     }
