@@ -72,7 +72,7 @@ RADIO_TEST_OPERATOR_SOAK=1 node --test --test-name-pattern='five-minute syntheti
 ```
 
 This consumes five real minutes from verified rendered Play and outbound
-movement, checks independent heartbeat responses, then confirms a second
+movement in a stock-height synthetic Overworld (24 sections), checks independent heartbeat responses, then confirms a second
 fresh join. It does not accept a license, run Minecraft, or substitute for
 the authorized real-world checks below.
 
