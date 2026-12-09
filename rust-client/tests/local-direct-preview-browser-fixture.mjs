@@ -301,7 +301,7 @@ try {
   }
   assert.equal(faults, 0);
   if (coarseWithoutTouch || touchWithoutCoarse)
-    console.log('Local Preview: one-sided touch capability stays keyboard-only and preserves manual lifecycle.');
+    console.log('Local Preview: one-sided touch capability does not mount touch controls and preserves manual lifecycle.');
   if (touchMode) console.log('Mobile-emulated Local Preview: four direction controls, trusted touch, cancel, wall, fresh session and no gameplay writes.');
   console.log('Synthetic Local Preview: trusted joins, actual WebGL2 and grounded wall, local Leave, distinct upstream error, no automatic dial.');
 } finally {
