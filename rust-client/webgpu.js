@@ -63,6 +63,11 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
   if (!gpu) throw new Error('WebGPU is unavailable in this browser or context.');
 
   let device, context, pipeline, uniformBuffer, camera, vertexBuffer, depthTarget;
+  // The input is a transient caller-owned Float32Array. Stage a bounded
+  // copy and retain only bytes successfully sent to this device's buffer.
+  const candidateCamera = new Float32Array(UNIFORM_FLOATS);
+  const uploadedCamera = new Float32Array(UNIFORM_FLOATS);
+  let cameraUploaded = false;
   let capacity = 0;
   let count = 0;
   let maxBytes = 0;
@@ -155,9 +160,16 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
 
   function draw(uniforms, width, height) {
     assertUsable();
-    if (!(uniforms instanceof Float32Array) || uniforms.length !== UNIFORM_FLOATS
-        || !uniforms.every(Number.isFinite)) {
+    if (!(uniforms instanceof Float32Array) || uniforms.length !== UNIFORM_FLOATS) {
       throw new TypeError('Invalid WebGPU camera uniforms.');
+    }
+    let cameraDirty = !cameraUploaded;
+    for (let i = 0; i < UNIFORM_FLOATS; i++) {
+      const value = uniforms[i];
+      if (!Number.isFinite(value)) throw new TypeError('Invalid WebGPU camera uniforms.');
+      candidateCamera[i] = value;
+      // Compare f32 values exactly, including the sign of zero.
+      cameraDirty ||= !Object.is(value, uploadedCamera[i]);
     }
     const maxWidth = Math.min(MAX_CANVAS_WIDTH, device.limits.maxTextureDimension2D);
     const maxHeight = Math.min(MAX_CANVAS_HEIGHT, device.limits.maxTextureDimension2D);
@@ -185,7 +197,14 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
         }
       }
 
-      if (drawsGeometry) device.queue.writeBuffer(uniformBuffer, 0, uniforms);
+      if (drawsGeometry && cameraDirty) {
+        device.queue.writeBuffer(uniformBuffer, 0, candidateCamera);
+        // Queue writes are independent of render submission. A synchronous
+        // write failure leaves the cache cold; a subsequent submit failure
+        // does not undo bytes already enqueued to this same buffer.
+        uploadedCamera.set(candidateCamera);
+        cameraUploaded = true;
+      }
       const encoder = device.createCommandEncoder();
       const descriptor = {
         colorAttachments: [{

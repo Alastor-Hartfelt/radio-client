@@ -391,3 +391,63 @@ test('startup configure error remains intact even if unconfigure throws', async 
   assert.ok(log.buffers.every(buffer => buffer.destroyed === 1));
   assert.equal(log.destroyedDevice, 1);
 });
+
+test('entity-style same-camera redraws submit without re-uploading camera bytes', async t => {
+  const { canvas, log } = fixture(t);
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(1));
+  const uniformWrites = () => log.writes.filter(({ buffer }) => buffer.label === 'Radio camera uniform').length;
+  const camera = uniforms();
+  camera[0] = 1;
+  renderer.draw(camera, 300, 150);
+  const initialUploads = uniformWrites();
+  const initialSubmits = log.submitted;
+  for (let tick = 0; tick < 96; tick++) {
+    renderer.replaceMesh(mesh(1, tick / 100));
+    renderer.draw(new Float32Array(camera), 300, 150);
+  }
+  assert.equal(log.submitted - initialSubmits, 96);
+  assert.equal(uniformWrites() - initialUploads, 0);
+  renderer.draw(camera, 440, 220);
+  assert.equal(uniformWrites(), initialUploads, 'same camera survives resize');
+  camera[19] = 0.5;
+  renderer.draw(camera, 440, 220);
+  camera[18] = -0;
+  renderer.draw(camera, 440, 220);
+  assert.equal(uniformWrites(), initialUploads + 2, 'reuse caller view safely and preserve signed zero');
+
+  renderer.replaceMesh(mesh(0));
+  camera[17] = 0.5;
+  renderer.draw(camera, 440, 220);
+  assert.equal(uniformWrites(), initialUploads + 2, 'empty draw does not queue or cache a pending camera');
+  renderer.replaceMesh(mesh(1));
+  renderer.draw(camera, 440, 220);
+  assert.equal(uniformWrites(), initialUploads + 3);
+  renderer.dispose();
+});
+
+test('camera upload retries after a failed write, not after a later failed submit', async t => {
+  let failure;
+  const { canvas, log } = fixture(t, {
+    writeError: buffer => failure === 'camera' && buffer.label === 'Radio camera uniform',
+    submitError: () => failure === 'submit',
+  });
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(0));
+  renderer.replaceMesh(mesh(1));
+  const uniformWrites = () => log.writes.filter(({ buffer }) => buffer.label === 'Radio camera uniform').length;
+  const camera = uniforms();
+  failure = 'camera';
+  assert.throws(() => renderer.draw(camera, 300, 150), /simulated write failure/);
+  assert.equal(uniformWrites(), 0);
+  failure = undefined;
+  renderer.draw(camera, 300, 150);
+  assert.equal(uniformWrites(), 1, 'first successful upload follows a failed attempt');
+  camera[3] = 1.25;
+  failure = 'submit';
+  assert.throws(() => renderer.draw(camera, 300, 150), /simulated frame submit failure/);
+  assert.equal(uniformWrites(), 2, 'new camera bytes were queued before the failure');
+  failure = undefined;
+  renderer.draw(camera, 300, 150);
+  assert.equal(uniformWrites(), 2, 'queue ordering retains new bytes after submit retry');
+  assert.equal(log.passes.at(-1).count, 3);
+  renderer.dispose();
+});
