@@ -2,6 +2,8 @@ const join = document.getElementById("local-preview-join");
 const leave = document.getElementById("local-preview-leave");
 const touchPanel = document.getElementById("local-preview-touch");
 const notices = document.getElementById("local-preview-notices");
+const inventory = document.getElementById("local-preview-inventory");
+const inventoryStatus = document.getElementById("local-preview-inventory-status");
 const controlHint = document.getElementById("local-preview-controls");
 const keyboardHint = controlHint?.innerHTML;
 const status = document.getElementById("local-preview-status");
@@ -53,6 +55,11 @@ function refreshNotices(current) {
 
 function hidePreviewExtras() {
   if (notices) notices.hidden = true;
+  if (inventory) {
+    inventory.open = false;
+    inventory.hidden = true;
+  }
+  if (inventoryStatus) inventoryStatus.hidden = false;
   if (touchPanel) touchPanel.hidden = true;
   if (controlHint && keyboardHint !== undefined) controlHint.innerHTML = keyboardHint;
 }
@@ -83,6 +90,7 @@ function inspectFrame(current) {
   current.active = true;
   show("active", "Local preview active · WebGL2.");
   refreshNotices(current);
+  if (inventory) inventory.hidden = false;
   if (touchPanel?.querySelector('[data-mode="readonly-preview"]')) {
     touchPanel.hidden = false;
     if (controlHint) controlHint.textContent = "Drag on the game to look around, and hold a direction on the touch pad to move. This preview is read-only.";
