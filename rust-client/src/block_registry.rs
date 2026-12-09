@@ -29,12 +29,73 @@ pub const fn is_air(id: u32) -> bool {
     matches!(id, AIR | VOID_AIR | CAVE_AIR)
 }
 
+/// Verified full-block preview tokens. This range is above the raw 26.2
+/// registry and below the unverified marker, so even raw granite ID 2
+/// cannot alias the preview's local soil material.
+pub const FULL_TERRAIN_LOCAL_BASE: u32 = 0x7f00;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FullTerrainMaterial {
+    Granite,
+    Diorite,
+    Andesite,
+    CoarseDirt,
+    Bedrock,
+    Sand,
+    RedSand,
+    Gravel,
+    Clay,
+    Tuff,
+    Calcite,
+    Deepslate,
+    CobbledDeepslate,
+}
+
+impl FullTerrainMaterial {
+    pub const fn world_state(self) -> u32 {
+        FULL_TERRAIN_LOCAL_BASE + self as u32
+    }
+}
+
+const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 13] = [
+    FullTerrainMaterial::Granite,
+    FullTerrainMaterial::Diorite,
+    FullTerrainMaterial::Andesite,
+    FullTerrainMaterial::CoarseDirt,
+    FullTerrainMaterial::Bedrock,
+    FullTerrainMaterial::Sand,
+    FullTerrainMaterial::RedSand,
+    FullTerrainMaterial::Gravel,
+    FullTerrainMaterial::Clay,
+    FullTerrainMaterial::Tuff,
+    FullTerrainMaterial::Calcite,
+    FullTerrainMaterial::Deepslate,
+    FullTerrainMaterial::CobbledDeepslate,
+];
+
+const _: () = {
+    assert!(FULL_TERRAIN_LOCAL_BASE >= BLOCK_STATE_ID_LIMIT);
+    assert!(FULL_TERRAIN_LOCAL_BASE + FULL_TERRAIN_MATERIALS.len() as u32 <= 0x8000);
+};
+
+/// Decode only these explicit World tokens, not raw IDs or unverified tags.
+pub const fn full_terrain_material(world_state: u32) -> Option<FullTerrainMaterial> {
+    match world_state.checked_sub(FULL_TERRAIN_LOCAL_BASE) {
+        Some(index) if index < FULL_TERRAIN_MATERIALS.len() as u32 => {
+            Some(FULL_TERRAIN_MATERIALS[index as usize])
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewBlock {
     Air,
     Stone,
     Grass { snowy: bool },
     Dirt,
+    FullTerrain(FullTerrainMaterial),
     /// In the vanilla ID range, but no appearance is verified for this state.
     Other,
 }
@@ -42,12 +103,27 @@ pub enum PreviewBlock {
 /// Resolve the small verified preview palette without claiming to know other
 /// valid blocks. Returns None when an ID is outside the vanilla registry.
 pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
+    use FullTerrainMaterial::*;
     match id {
         AIR | VOID_AIR | CAVE_AIR => Some(PreviewBlock::Air),
         STONE => Some(PreviewBlock::Stone),
         GRASS_BLOCK_SNOWY => Some(PreviewBlock::Grass { snowy: true }),
         GRASS_BLOCK => Some(PreviewBlock::Grass { snowy: false }),
         DIRT => Some(PreviewBlock::Dirt),
+        2 => Some(PreviewBlock::FullTerrain(Granite)),
+        4 => Some(PreviewBlock::FullTerrain(Diorite)),
+        6 => Some(PreviewBlock::FullTerrain(Andesite)),
+        11 => Some(PreviewBlock::FullTerrain(CoarseDirt)),
+        85 => Some(PreviewBlock::FullTerrain(Bedrock)),
+        118 => Some(PreviewBlock::FullTerrain(Sand)),
+        123 => Some(PreviewBlock::FullTerrain(RedSand)),
+        124 => Some(PreviewBlock::FullTerrain(Gravel)),
+        6_946 => Some(PreviewBlock::FullTerrain(Clay)),
+        23_452 => Some(PreviewBlock::FullTerrain(Tuff)),
+        27_160 => Some(PreviewBlock::FullTerrain(Calcite)),
+        // Axis has no effect on the solid shape or this neutral proxy color.
+        30_416..=30_418 => Some(PreviewBlock::FullTerrain(Deepslate)),
+        30_419 => Some(PreviewBlock::FullTerrain(CobbledDeepslate)),
         id if is_valid_state_id(id) => Some(PreviewBlock::Other),
         _ => None,
     }
@@ -88,4 +164,32 @@ mod tests {
         }
         assert_eq!(preview_block(32_366), None);
     }
+
+    #[test]
+    fn verified_terrain_states_and_local_tokens_have_disjoint_namespaces() {
+        use FullTerrainMaterial::*;
+        let raw = [
+            (2, Granite), (4, Diorite), (6, Andesite), (11, CoarseDirt),
+            (85, Bedrock), (118, Sand), (123, RedSand), (124, Gravel),
+            (6_946, Clay), (23_452, Tuff), (27_160, Calcite),
+            (30_416, Deepslate), (30_417, Deepslate), (30_418, Deepslate),
+            (30_419, CobbledDeepslate),
+        ];
+        for (id, material) in raw {
+            let world_state = material.world_state();
+            assert_eq!(preview_block(id), Some(PreviewBlock::FullTerrain(material)));
+            assert_eq!(full_terrain_material(world_state), Some(material));
+            assert_eq!(full_terrain_material(id), None);
+            assert_eq!(preview_block(world_state), None);
+            assert_eq!(full_terrain_material(0x8000 | id), None);
+        }
+        for (index, material) in FULL_TERRAIN_MATERIALS.into_iter().enumerate() {
+            assert_eq!(material.world_state(), FULL_TERRAIN_LOCAL_BASE + index as u32);
+        }
+        assert_eq!(preview_block(7), Some(PreviewBlock::Other)); // polished andesite, not claimed
+        assert_eq!(full_terrain_material(FULL_TERRAIN_LOCAL_BASE + 13), None);
+        assert_eq!(full_terrain_material(0x8000 | 7), None);
+        assert_eq!(full_terrain_material(0x1_7f00), None);
+    }
+
 }
