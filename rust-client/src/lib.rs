@@ -36,3 +36,6 @@ pub mod config_extras;
 pub mod play;
 
 pub mod wisp_v1;
+
+pub mod chunk_palette;
+pub mod chunk_sections;
