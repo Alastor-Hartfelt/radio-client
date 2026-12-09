@@ -406,3 +406,14 @@ an owner-controlled fixture with one column, one profile, and no egress.
 Normal CI exercises an independent synthetic TCP peer and does not install
 Minestom. Neither result establishes Minecraft's full gameplay, an original
 Direct EaglerX deployment, account sign-in, or a stable playable release.
+
+The separate [read-only dimension round trip](../tests/minestom-interop/README.md#read-only-dimension-round-trip)
+now also crossed Overworld → Nether → Overworld on the same real Minestom
+socket. Each visit compiled the correct feet column and sent one empty
+Player Loaded, then rendered distinct rock or netherrack pixels and accepted
+fresh trusted movement. The server sent two absolute corrections per visit
+and twice signaled reason 13 on each transfer; exact teleport replies
+drained in FIFO order without duplicating readiness. Both held W repeats
+were retired until release and a fresh press. The browser issued a voluntary
+Wisp close and the TCP stream finished normally. This checks server-driven
+instance transfers, not vanilla portals, Direct EaglerX, or full play.

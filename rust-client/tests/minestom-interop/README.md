@@ -49,3 +49,29 @@ the server output for exactly one `MIN_INTEROP_ONE_SHOT_BLOCK_AIR_OK`, with no
 server tick only if all 98,304 fixture cells still match the original world,
 except that the one stone is now air. The operator's browser report is a
 separate check and cannot substitute for the server's readback.
+
+## Read-only dimension round trip
+
+Start a fresh disposable process with the numeric port followed by
+`--dimension-round-trip-test`, in the same private loopback-only namespace.
+Do not combine this with the Creative mode or use any persistent world. The
+fixture runs only the dedicated Adventure test player. It reuses chunk
+`(0,0)` and the same spawn pose while switching between a stone Overworld
+floor and a visibly distinct Nether floor. It cancels world and inventory
+writes. Each of the first two transfers requires both Player Loaded and the
+server receiving grounded movement within the prepared corridor.
+
+With the Rust preview packaged and the existing test Chromium installed,
+run from the Rust client directory:
+
+```sh
+node tests/local-wisp-dimension-roundtrip-smoke.mjs --backend-port 25565 --authorize-disposable-dimension-backend
+```
+
+Cross-check exactly one each, in this order, in the server output:
+`MIN_INTEROP_INITIAL_OVERWORLD_LOADED`, `MIN_INTEROP_TRANSFER_NETHER`,
+`MIN_INTEROP_NETHER_LOADED`, `MIN_INTEROP_TRANSFER_OVERWORLD`, and
+`MIN_INTEROP_DIMENSION_ROUND_TRIP_OK`. A missing, duplicated or failed marker
+is not a passing server-side result. The browser independently requires two
+Respawns, three fresh local views/readiness packets, two physically held W
+repeats not moving the new world, and a clean stop on one connection.
