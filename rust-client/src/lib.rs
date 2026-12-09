@@ -19,6 +19,8 @@ mod browser_readonly_inventory;
 mod browser_touch;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod browser_craft;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod craft_lifetime;
 
 #[cfg(target_arch = "wasm32")]
 mod status_web;
