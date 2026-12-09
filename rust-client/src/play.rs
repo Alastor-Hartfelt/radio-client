@@ -8,6 +8,7 @@ use crate::{
     entity_metadata_wire::{self, EntityMetadataError},
     equipment_wire::{self, EquipmentError},
     gameplay_notice_wire::{self, GameplayNoticeError},
+    mob_effect_wire::{self, MobEffectWireError},
     play_startup_wire::{self, PlayStartupError},
     system_chat_wire::{self, SystemChatError},
     scoreboard_wire::{self, ScoreboardWireError},
@@ -52,6 +53,7 @@ pub enum PlayError {
     EntityMetadata(EntityMetadataError),
     Equipment(EquipmentError),
     GameplayNotice(GameplayNoticeError),
+    MobEffect(MobEffectWireError),
     Attributes(AttributeError),
     StartupMetadata(PlayStartupError),
     SystemChat(SystemChatError),
@@ -165,6 +167,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             entity_metadata_wire::discard_entity_metadata(payload).map_err(PlayError::EntityMetadata)?,
         gameplay_notice_wire::ANIMATE_ID | gameplay_notice_wire::TAKE_ITEM_ENTITY_ID =>
             gameplay_notice_wire::discard_gameplay_notice(id, payload).map_err(PlayError::GameplayNotice)?,
+        mob_effect_wire::UPDATE_MOB_EFFECT_ID | mob_effect_wire::REMOVE_MOB_EFFECT_ID =>
+            mob_effect_wire::discard_mob_effect(id, payload).map_err(PlayError::MobEffect)?,
         equipment_wire::PLAY_SET_EQUIPMENT_ID =>
             equipment_wire::validate_set_equipment(payload).map_err(PlayError::Equipment)?,
         boss_bar_wire::CLIENTBOUND_PLAY =>
@@ -582,6 +586,29 @@ mod tests {
         assert_eq!(
             decode_clientbound_packet(0x52, &payload),
             Err(PlayError::InvalidGameMode)
+        );
+    }
+}
+
+
+// Verify the normal, receipt-only Play dispatch used by all transports.
+#[cfg(test)]
+mod mob_effect_receipts {
+    use super::*;
+
+    #[test]
+    fn joins_valid_effect_notices_without_exporting_them() {
+        assert_eq!(
+            decode_clientbound_packet(0x84, &[42, 0, 1, 0xd8, 0x04, 6]),
+            Ok(PlayPacket::IgnoredMetadata),
+        );
+        assert_eq!(
+            decode_clientbound_packet(0x4e, &[42, 0]),
+            Ok(PlayPacket::IgnoredMetadata),
+        );
+        assert_eq!(
+            decode_clientbound_packet(0x84, &[42, 0, 1, 0xd8, 0x04, 16]),
+            Err(PlayError::MobEffect(MobEffectWireError::InvalidFlags)),
         );
     }
 }
