@@ -5,35 +5,15 @@ use js_sys::{ArrayBuffer, Function, Promise, Uint8Array};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{BinaryType, Event, MessageEvent, WebSocket, Window};
 
+use crate::loopback_fixture::{port as fixture_port, HOST};
 use crate::protocol::{
     decode_status_response, encode_status_handshake, encode_status_ping, encode_status_request,
     StatusError, StatusResponse, MAX_FRAME_BYTES,
 };
 
-const HOST: &str = "127.0.0.1";
-const WS_PREFIX: &str = "ws://127.0.0.1:";
 const TIMEOUT_MS: i32 = 3_000;
 const MAX_STATUS_BUFFER: usize = MAX_FRAME_BYTES + 3;
 const PONG_FRAME_BYTES: usize = 10;
-
-fn fixture_port(url: &str) -> Result<u16, JsValue> {
-    let rest = url
-        .strip_prefix(WS_PREFIX)
-        .ok_or_else(|| JsValue::from_str("status fixture requires ws://127.0.0.1:<port>"))?;
-    let raw_port = rest.split('/').next().unwrap_or_default();
-    if raw_port.is_empty()
-        || raw_port.len() > 5
-        || !raw_port.bytes().all(|b| b.is_ascii_digit())
-        || url.chars().any(|ch| ch.is_control() || matches!(ch, '\\' | '#' | ' '))
-    {
-        return Err(JsValue::from_str("invalid loopback status fixture URL"));
-    }
-    raw_port
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port != 0)
-        .ok_or_else(|| JsValue::from_str("invalid status fixture port"))
-}
 
 enum Phase {
     Connecting,
@@ -136,7 +116,8 @@ impl Query {
 /// is not Eaglercraft transport, login, or proof of server interoperability.
 #[wasm_bindgen]
 pub fn query_local_status(url: &str, nonce: i64) -> Result<Promise, JsValue> {
-    let port = fixture_port(url)?;
+    let port = fixture_port(url)
+        .ok_or_else(|| JsValue::from_str("status fixture requires ws://127.0.0.1:<port>"))?;
     let handshake = encode_status_handshake(HOST, port)
         .map_err(|_| JsValue::from_str("invalid status fixture handshake"))?;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;

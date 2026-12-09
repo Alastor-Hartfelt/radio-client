@@ -12,6 +12,8 @@ mod browser;
 
 #[cfg(target_arch = "wasm32")]
 mod status_web;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod loopback_fixture;
 
 pub mod login;
 
