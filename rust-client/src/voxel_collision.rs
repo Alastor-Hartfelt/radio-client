@@ -1,8 +1,8 @@
 //! Bounded horizontal AABB collision against preview solid shapes.
-//! Separate bounded horizontal and vertical sweeps and one opt-in dry slab
-//! step for known fixture terrain. No gravity, jumping, or fluid simulation.
+//! Separate bounded horizontal/vertical sweeps and opt-in fixture lifts for
+//! dry slabs and straight oak stair treads. No gravity, jumping or fluid simulation.
 use crate::{
-    block_shapes::{dry_straight_oak_stair, lookup_block_shape, Aabb, ShapeLookup},
+    block_shapes::{lookup_block_shape, Aabb, ShapeLookup},
     world::{BlockState, World},
 };
 
@@ -348,6 +348,26 @@ pub(crate) fn try_step_half_block(
     delta: [f32; 2],
     mut loaded: impl FnMut([i32; 3]) -> bool,
 ) -> Option<HorizontalMove> {
+    let mut verified = |cell| verified_movement_cell(world, cell, &mut loaded);
+    let (_, landed) = sweep_fixture_half_step(world, eye, delta, &mut verified)?;
+    verified_dry_half_slab_support(world, landed.eye, &mut verified).then_some(landed)
+}
+
+fn verified_movement_cell(
+    world: &World,
+    cell: [i32; 3],
+    loaded: &mut impl FnMut([i32; 3]) -> bool,
+) -> bool {
+    loaded(cell)
+        && crate::terrain_view::is_verified_projected_state(world.block(cell[0], cell[1], cell[2]))
+}
+
+fn sweep_fixture_half_step(
+    world: &World,
+    eye: [f32; 3],
+    delta: [f32; 2],
+    verified: &mut impl FnMut([i32; 3]) -> bool,
+) -> Option<([f32; 3], HorizontalMove)> {
     const RISE: f32 = 0.5;
     // At most two interleaved horizontal sweep substeps in this preview.
     const MAX_STEP_TRAVEL: f32 = MAX_AXIS_STEP * 2.0;
@@ -355,26 +375,22 @@ pub(crate) fn try_step_half_block(
         return None;
     }
 
-    let mut verified_loaded = |cell: [i32; 3]| {
-        loaded(cell)
-            && crate::terrain_view::is_verified_projected_state(world.block(cell[0], cell[1], cell[2]))
-    };
-    let baseline = move_horizontal_loaded(world, eye, delta, &mut verified_loaded);
+    let baseline = move_horizontal_loaded(world, eye, delta, &mut *verified);
     if baseline.invalid || baseline.blocked_by_unknown || !baseline.horizontal_collision {
         return None;
     }
-    let floor = move_vertical(world, eye, -2.0 * EDGE_EPSILON, &mut verified_loaded);
+    let floor = move_vertical(world, eye, -2.0 * EDGE_EPSILON, &mut *verified);
     if floor.contact != VerticalContact::Floor || (floor.eye[1] - eye[1]).abs() > EDGE_EPSILON {
         return None;
     }
 
     // Raise at the original X/Z through its overhead volume. Destination
     // headroom in isolation cannot certify this lifted path.
-    let lifted = move_vertical(world, floor.eye, RISE, &mut verified_loaded);
+    let lifted = move_vertical(world, floor.eye, RISE, &mut *verified);
     if lifted.contact != VerticalContact::Clear {
         return None;
     }
-    let retry = move_horizontal_loaded(world, lifted.eye, delta, &mut verified_loaded);
+    let retry = move_horizontal_loaded(world, lifted.eye, delta, &mut *verified);
     if retry.invalid || retry.blocked_by_unknown || retry.horizontal_collision {
         return None;
     }
@@ -385,14 +401,12 @@ pub(crate) fn try_step_half_block(
         return None;
     }
 
-    let landed = move_vertical(world, retry.eye, -(RISE + EDGE_EPSILON), &mut verified_loaded);
+    let landed = move_vertical(world, retry.eye, -(RISE + EDGE_EPSILON), &mut *verified);
     let rise = landed.eye[1] - floor.eye[1];
-    if landed.contact != VerticalContact::Floor || (rise - RISE).abs() > EDGE_EPSILON
-        || !verified_dry_half_slab_support(world, landed.eye, &mut verified_loaded)
-    {
+    if landed.contact != VerticalContact::Floor || (rise - RISE).abs() > EDGE_EPSILON {
         return None;
     }
-    Some(HorizontalMove { eye: landed.eye, ..retry })
+    Some((floor.eye, HorizontalMove { eye: landed.eye, ..retry }))
 }
 
 fn verified_dry_half_slab_support(
