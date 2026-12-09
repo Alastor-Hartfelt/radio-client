@@ -9,6 +9,16 @@ Normal CI tests use independently authored peers bound to 127.0.0.1. They do not
 
 If the only available backend is Serverplex, identify and get authorization for a dedicated staging endpoint first. A 1.21.11 backend is not itself a 26.2 validation. Do not modify a production world, connector, Radio branch, or Vercel alias for testing.
 
+## Local Wisp adapter
+
+For an independently authorized disposable Java backend, install the existing test dependencies with `npm ci` from this directory. If it is already listening on `127.0.0.1:25565` and the test page is served on `http://127.0.0.1:8080`, start the relay separately:
+
+```sh
+node tests/local-wisp-relay.mjs --backend-port 25565 --origin-port 8080
+```
+
+Use the printed URL, including `/local-wisp-v1/`, with the existing Wisp smoke probe running in that exact test-page origin. Both the relay and the separate page server must bind to loopback. `localhost`, a file URL, a hosted preview, or another origin will not work. The adapter forwards only the browser probe's fixed `radio-fixture.invalid:25565` wire target to the configured numeric loopback port. It does not resolve DNS, authenticate players, download or start a game server, or accept terms. Stop it after the test. It is test-only and is not part of the packaged browser preview.
+
 ## Separate transport smoke from playability
 
 Start with a configuration or first-column smoke test through the selected transport. A successful configuration proves only that the offline login and configuration exchange completed. The first-column probe closes once it can render one recognized world column; moving afterward is local and does not prove the server accepted movement. The current interactive fixture also has a short safety timeout, so it cannot stand in for the five-minute acceptance test below.
