@@ -30,6 +30,17 @@ struct Pickup {
 
 pub const INTERPOLATION_MS: f64 = 100.0;
 pub const SNAP_DISTANCE: f64 = 8.0;
+const RELATIVE_POSITION_LIMIT: f64 = 2.0;
+// A delayed render of an unfinished segment cannot be used as continuity.
+// Long ordinary stationary intervals with no active segment are harmless.
+const RELATIVE_ACTIVE_GAP_MS: f64 = 250.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelativeVisualHint {
+    Relative,
+    Snap,
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateMode {
@@ -130,6 +141,69 @@ impl EntityVisual {
         }
         self.invalidate_pickup();
         self.last_ms = Some(now_ms);
+        Ok(())
+    }
+
+    /// Synchronize the observer without inferring continuity from coordinates.
+    /// The caller supplies only committed same-epoch reducer hints, and resets
+    /// the view at a world epoch change. Prefer an explicit Snap for teleports
+    /// even when a packet puts the entity back on its unchanged target.
+    pub(crate) fn sync_authoritative_relative_only(
+        &mut self,
+        cache: &EntityCache,
+        now_ms: f64,
+        mut hint: impl FnMut(i32) -> Option<(u64, RelativeVisualHint)>,
+    ) -> Result<(), EntityVisualError> {
+        for snapshot in cache.iter() {
+            let generation = cache.generation(snapshot.id).ok_or(EntityVisualError::InvalidGeneration)?;
+            self.validate_update(*snapshot, generation)?;
+        }
+        let timely = self.check_time(now_ms).is_ok();
+        self.tracks.retain(|id, _| cache.get(*id).is_some());
+        for &next in cache.iter() {
+            let generation = cache.generation(next.id).ok_or(EntityVisualError::InvalidGeneration)?;
+            let hint = hint(next.id).filter(|(lifetime, _)| *lifetime == generation).map(|(_, mode)| mode);
+            let Some(track) = self.tracks.get_mut(&next.id) else {
+                self.tracks.insert(next.id, Track { target: next, start: None, generation, head_yaw: None });
+                continue;
+            };
+            let same_lifetime = track.generation == generation && track.target.kind == next.kind;
+            let gap = track.start.is_some_and(|(since, _)| now_ms - since > RELATIVE_ACTIVE_GAP_MS);
+            if !timely || !same_lifetime || gap || hint == Some(RelativeVisualHint::Snap) {
+                let head_yaw = if same_lifetime { track.head_yaw } else { None };
+                *track = Track { target: next, start: None, generation, head_yaw };
+                continue;
+            }
+            if track.target.position == next.position {
+                // Ground and absolute view changes are authoritative but
+                // cannot re-time a position segment whose target is unchanged.
+                track.target = next;
+                if let Some((_, from)) = &mut track.start {
+                    from.yaw = next.yaw;
+                    from.pitch = next.pitch;
+                }
+                continue;
+            }
+            let limit_sq = RELATIVE_POSITION_LIMIT * RELATIVE_POSITION_LIMIT;
+            let eligible = hint == Some(RelativeVisualHint::Relative)
+                && separation_squared(track.target.position, next.position) <= limit_sq;
+            if eligible {
+                let mut displayed = track.sample(now_ms);
+                displayed.yaw = next.yaw;
+                displayed.pitch = next.pitch;
+                track.start = (separation_squared(displayed.position, next.position) <= limit_sq)
+                    .then_some((now_ms, displayed));
+            } else {
+                track.start = None;
+            }
+            track.target = next;
+        }
+        self.invalidate_pickup();
+        // Bad clocks invalidate blending without poisoning the last good
+        // timestamp. The authoritative snapshot still gets rendered.
+        if timely {
+            self.last_ms = Some(now_ms);
+        }
         Ok(())
     }
 
