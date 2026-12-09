@@ -79,6 +79,16 @@ pub fn stance_clearance(
     world: &World,
     feet: [f64; 3],
     stance: PlayerStance,
+    loaded: impl FnMut([i32; 3]) -> bool,
+) -> StanceClearance {
+    stance_clearance_with_tolerance(world, feet, stance, 0.0, loaded)
+}
+
+fn stance_clearance_with_tolerance(
+    world: &World,
+    feet: [f64; 3],
+    stance: PlayerStance,
+    vertical_tolerance: f64,
     mut loaded: impl FnMut([i32; 3]) -> bool,
 ) -> StanceClearance {
     use StanceClearance::*;
@@ -87,8 +97,8 @@ pub fn stance_clearance(
     }
     let [x, y, z] = feet;
     let half_width = f64::from(0.6_f32) * 0.5;
-    let min = [x - half_width, y, z - half_width];
-    let max = [x + half_width, y + f64::from(stance.body_height()), z + half_width];
+    let min = [x - half_width, y + vertical_tolerance, z - half_width];
+    let max = [x + half_width, y + f64::from(stance.body_height()) - vertical_tolerance, z + half_width];
     let Some(body) = Aabb::new(min, max) else { return Invalid; };
     let lo = min.map(|v| v.floor() as i32);
     // Upper bound is exclusive so unknown neighbors that only touch a face
@@ -115,6 +125,35 @@ pub fn stance_clearance(
         }
     }
     if unknown { Unknown } else { Fits }
+}
+
+
+/// Optional known-block preview stance, not vanilla's full pose authority.
+/// An unverified space never certifies changing the body dimensions.
+pub fn preview_stance(
+    world: &World,
+    anchor: [f32; 3],
+    previous: PlayerStance,
+    sneak: bool,
+    mut loaded: impl FnMut([i32; 3]) -> bool,
+) -> PlayerStance {
+    use PlayerStance::*;
+    use StanceClearance::*;
+    // The legacy network/motion anchor is rounded to f32. Match the existing
+    // sweep contact tolerance so a half-block landing stays against its floor.
+    let feet = [f64::from(anchor[0]), f64::from(anchor[1] - EYE_HEIGHT), f64::from(anchor[2])];
+    let mut clearance = |stance| {
+        stance_clearance_with_tolerance(world, feet, stance, f64::from(EDGE_EPSILON), &mut loaded)
+    };
+    if sneak {
+        if clearance(Crouching) == Fits { Crouching } else { previous }
+    } else {
+        match clearance(Standing) {
+            Fits => Standing,
+            Obstructed if clearance(Crouching) == Fits => Crouching,
+            _ => previous,
+        }
+    }
 }
 
 
@@ -569,6 +608,21 @@ mod tests {
             &world, crouched.eye, -1.0, PlayerStance::Crouching, |_| true,
         );
         assert_eq!(landed, VerticalMove { eye: anchor, contact: VerticalContact::Floor });
+    }
+
+    #[test]
+    fn preview_stance_releases_only_into_known_clearance() {
+        use PlayerStance::*;
+        let mut world = World::default();
+        world.set_block(1, 2, 0, 1);
+        let open = [0.5, 0.5 + EYE_HEIGHT, 0.5];
+        let low = [1.5, open[1], 0.5];
+        assert_eq!(preview_stance(&world, open, Standing, true, |_| true), Crouching);
+        assert_eq!(preview_stance(&world, low, Crouching, false, |_| true), Crouching);
+        assert_eq!(preview_stance(&world, low, Standing, false, |_| true), Crouching);
+        assert_eq!(preview_stance(&world, open, Crouching, false, |_| true), Standing);
+        assert_eq!(preview_stance(&world, open, Crouching, false, |[_, y, _]| y != 2), Crouching);
+        assert_eq!(preview_stance(&world, open, Standing, true, |_| false), Standing);
     }
 
     #[test]
