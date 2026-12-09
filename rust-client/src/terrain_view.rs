@@ -3,7 +3,9 @@
 //! An explicit fixture policy can preserve otherwise unverified states as tags.
 
 use crate::{
-    block_registry::{is_valid_state_id, preview_block, PreviewBlock, BLOCK_STATE_ID_LIMIT},
+    block_registry::{
+        full_terrain_material, is_valid_state_id, preview_block, PreviewBlock, BLOCK_STATE_ID_LIMIT,
+    },
     block_shapes::{lookup_block_shape, ShapeLookup},
     chunk_sections::ChunkSections,
     dimension::DimensionLayout,
@@ -54,7 +56,7 @@ impl From<PreviewMaterial> for PreviewVoxel {
 }
 
 impl PreviewVoxel {
-    pub(crate) fn from_raw_state(state: u32) -> Option<Self> {
+    fn from_world_state(state: u32) -> Option<Self> {
         u16::try_from(state).ok().map(Self)
     }
 
@@ -63,18 +65,22 @@ impl PreviewVoxel {
     }
 }
 
-/// Local legacy colors for full fixture cubes, exact raw 26.2 IDs for the
-/// explicitly verified slab shapes. Other real blocks stay unsupported.
+/// Legacy fixture colors, reserved local tokens for verified natural full
+/// cubes, and exact raw IDs for the explicitly verified slab shapes. No
+/// claim about item behavior, textures, or physics is made by this mapping.
 pub fn network_preview_voxel(state: u32) -> Option<PreviewVoxel> {
     let material = match preview_block(state)? {
         PreviewBlock::Air => PreviewMaterial::Empty,
         PreviewBlock::Stone => PreviewMaterial::Stone,
         PreviewBlock::Grass { .. } => PreviewMaterial::Grass,
         PreviewBlock::Dirt => PreviewMaterial::Soil,
+        PreviewBlock::FullTerrain(material) => {
+            return PreviewVoxel::from_world_state(material.world_state());
+        }
         PreviewBlock::Other => {
             return match lookup_block_shape(state) {
                 ShapeLookup::Solid(shape) if shape.slab.is_some() => {
-                    PreviewVoxel::from_raw_state(state)
+                    PreviewVoxel::from_world_state(state)
                 }
                 _ => None,
             };
@@ -107,6 +113,7 @@ pub fn unverified_raw_state(world_state: BlockState) -> Option<u32> {
 
 pub(crate) fn is_verified_projected_state(world_state: BlockState) -> bool {
     world_state <= PreviewMaterial::Stone as u32
+        || full_terrain_material(world_state).is_some()
         || network_preview_voxel(world_state)
             .is_some_and(|voxel| voxel.world_state() == world_state)
 }
@@ -249,7 +256,8 @@ mod tests {
     #[test]
     fn unverified_tags_are_canonical_and_do_not_alias_known_world_states() {
         let policy = ProjectionPolicy::IncludeUnverified;
-        for raw in [2, 13_336, BLOCK_STATE_ID_LIMIT - 1] {
+        // Raw 7 is polished andesite, outside the supported terrain subset.
+        for raw in [7, 13_336, BLOCK_STATE_ID_LIMIT - 1] {
             assert_eq!(network_preview_voxel(raw), None);
             let projected = network_preview_voxel_with_policy(raw, policy)
                 .unwrap()
@@ -267,7 +275,7 @@ mod tests {
         for state in [
             BLOCK_STATE_ID_LIMIT,
             0x8000 | BLOCK_STATE_ID_LIMIT,
-            0x1_8002,
+            0x1_8007,
             u32::MAX,
         ] {
             assert_eq!(network_preview_voxel_with_policy(state, policy), None);

@@ -201,20 +201,20 @@ mod tests {
         assert_eq!(unverified_raw_state(initial_state), Some(last));
         assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 4096);
         assert_eq!(
-            cache.apply_blocks(&[(at, 2)]),
+            cache.apply_blocks(&[(at, 7)]),
             Err(TerrainCacheError::UnmappedBlockState {
                 position: at,
-                state: 2
+                state: 7
             })
         );
         assert_eq!(
             cache
-                .apply_blocks_with_policy(&[(at, 2)], policy)
+                .apply_blocks_with_policy(&[(at, 7)], policy)
                 .unwrap()
                 .changed,
             1
         );
-        assert_eq!(unverified_raw_state(cache.world().block(0, 5, 8)), Some(2));
+        assert_eq!(unverified_raw_state(cache.world().block(0, 5, 8)), Some(7));
         assert_eq!(
             cache
                 .apply_blocks_with_policy(&[(at, last)], policy)
@@ -242,6 +242,107 @@ mod tests {
         );
         assert_eq!(cache.world().block(0, 5, 8), 0);
         assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 4095);
+    }
+
+    #[test]
+    fn strict_natural_states_round_trip_from_palette_and_block_update_wire() {
+        use crate::{
+            block_registry::{full_terrain_material, FullTerrainMaterial as Material},
+            block_updates::{decode_block_update, BlockUpdateError},
+            protocol::encode_varint,
+            terrain_cache::{TerrainCache, TerrainCacheError},
+            terrain_view::{unverified_raw_state, UNVERIFIED_STATE_TAG},
+        };
+        let wire = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(wire).unwrap().0).unwrap();
+        let chunk_payload = |raw: u32| {
+            let mut payload = vec![0; 9]; // column (0, 0), no heightmaps
+            let mut section = vec![0x10, 0, 0, 0, 0]; // nonair count, no fluids, singleton
+            encode_varint(raw as i32, &mut section);
+            section.extend([0, 0]); // singleton biome 0
+            encode_varint(section.len() as i32, &mut payload);
+            payload.extend(section);
+            payload.extend([0; 7]); // no block entities, empty light masks/lists
+            payload
+        };
+        let update_fields = |raw: u32| {
+            let mut update = vec![0, 0, 0, 0xc0, 0, 0, 0x50, 4]; // x=3, y=4, z=5
+            encode_varint(raw as i32, &mut update);
+            update
+        };
+        // Literal raw state IDs from the pinned 26.2 block report independent
+        // of the dispatch table. All deepslate axes share one preview material.
+        let states = [
+            (2, Material::Granite),
+            (4, Material::Diorite),
+            (6, Material::Andesite),
+            (11, Material::CoarseDirt),
+            (85, Material::Bedrock),
+            (118, Material::Sand),
+            (123, Material::RedSand),
+            (124, Material::Gravel),
+            (6_946, Material::Clay),
+            (23_452, Material::Tuff),
+            (27_160, Material::Calcite),
+            (30_416, Material::Deepslate),
+            (30_417, Material::Deepslate),
+            (30_418, Material::Deepslate),
+            (30_419, Material::CobbledDeepslate),
+        ];
+        for (raw, material) in states {
+            let token = material.world_state();
+            assert!((BLOCK_STATE_ID_LIMIT..UNVERIFIED_STATE_TAG).contains(&token));
+            assert_eq!(full_terrain_material(token), Some(material));
+            assert_eq!(full_terrain_material(raw), None);
+            assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | raw), None);
+
+            let chunk = NetworkChunk::decode(&chunk_payload(raw), layout, 1).unwrap();
+            assert_eq!(chunk.world.block(3, 4, 5), token);
+            let mut cache = TerrainCache::new(1).unwrap();
+            cache.insert(chunk).unwrap();
+            let at = [3, 4, 5];
+            assert_eq!(cache.apply_blocks(&[(at, 0)]).unwrap().changed, 1);
+            let update = decode_block_update(&update_fields(raw)).unwrap();
+            assert_eq!([update.x, update.y, update.z], at);
+            assert_eq!(update.state_id, raw);
+            assert_eq!(
+                cache
+                    .apply_blocks(&[(at, update.state_id)])
+                    .unwrap()
+                    .changed,
+                1
+            );
+            assert_eq!(cache.world().block(3, 4, 5), token);
+            assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 4096);
+
+            for policy in [
+                ProjectionPolicy::VerifiedOnly,
+                ProjectionPolicy::IncludeUnverified,
+            ] {
+                assert!(matches!(
+                    NetworkChunk::decode_with_policy(&chunk_payload(token), layout, 1, policy),
+                    Err(NetworkChunkError::Sections(_))
+                ));
+                assert_eq!(
+                    cache.apply_blocks_with_policy(&[(at, token)], policy),
+                    Err(TerrainCacheError::InvalidBlockState {
+                        position: at,
+                        state: token
+                    })
+                );
+                assert_eq!(cache.world().block(3, 4, 5), token);
+            }
+            assert_eq!(
+                decode_block_update(&update_fields(token)),
+                Err(BlockUpdateError::InvalidBlockState(u64::from(token)))
+            );
+        }
+        assert!(matches!(
+            NetworkChunk::decode(&chunk_payload(7), layout, 1),
+            Err(NetworkChunkError::Projection(
+                TerrainViewError::UnknownState { state: 7, .. }
+            ))
+        ));
     }
 
     #[test]
