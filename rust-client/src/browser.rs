@@ -11,6 +11,8 @@ use crate::{
         OAK_DOOR_LOWER_OPEN, OAK_DOOR_UPPER_OPEN,
     },
     browser_craft::CraftPanel,
+    browser_player_presence::PresencePanel,
+    preview_player_presence,
     browser_preview_look::{PreviewLook, PreviewLookKind},
     browser_readonly_inventory::ReadonlyInventoryPanel,
     browser_system_chat::SystemChatPanel,
@@ -827,6 +829,7 @@ struct FixtureResources {
     system_chat: Option<Rc<RefCell<SystemChatPanel>>>,
     craft_pickup: Option<Rc<CraftPanel>>,
     combined_inventory: Option<Rc<ReadonlyInventoryPanel>>,
+    presence: Option<Rc<RefCell<PresencePanel>>>,
 }
 
 struct RunningFrame {
@@ -973,6 +976,15 @@ impl LiveFixtureHandle {
         }
     }
 
+    pub(crate) fn retire_preview_presence(&self) {
+        let panel = FRAME.with(|slot| {
+            let slot = slot.borrow();
+            let frame = slot.as_ref().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            frame.fixture.as_ref()?.presence.clone()
+        });
+        if let Some(panel) = panel { panel.borrow_mut().retire(); }
+    }
+
     pub(crate) fn stop(&self) {
         retire_fixture(&self.0);
     }
@@ -1035,6 +1047,7 @@ fn retire_fixture(owner: &Rc<()>) {
     retired.listeners.clear();
     drop(retired.touch.take());
     let fixture = retired.fixture.take().unwrap();
+    if let Some(panel) = fixture.presence.as_ref() { panel.borrow_mut().retire(); }
     if let Some(diagnostics) = fixture.preview_jump_diagnostics {
         retire_scoped_preview_jump(&fixture.canvas, &fixture.controls, diagnostics);
     }
@@ -1085,6 +1098,7 @@ pub(crate) struct LiveTerrain {
     pub hotbar: HotbarSnapshot,
     pub player_status: StatusSnapshot,
     pub preview_audio_retired: bool,
+    pub(crate) preview_names: Option<Vec<(i32, String)>>,
     pub sounds: Vec<SoundCue>,
     pub connected: bool,
     pub bundle_open: bool,
@@ -1856,6 +1870,14 @@ fn start(
     let mut reported_player_load = None;
     let mut drawn_door = None;
     let mut door_controls_released = None;
+    let presence = match &terrain {
+        Some(TerrainPreview::Live { state, .. }) if state.borrow().preview_names.is_some()
+            && readonly_direct_observer => document.get_element_by_id("local-preview-players")
+                .and_then(|section| PresencePanel::mount(&document, section)).map(|p| Rc::new(RefCell::new(p))),
+        _ => None,
+    };
+    let mut submitted_presence = Vec::new();
+    let mut drawn_presence: Option<(u64, SceneRevisions, Vec<i32>)> = None;
     let mut rendered_lead_x = None;
     let mut last_hurt_requested: Option<EntityLifetime> = None;
     let mut rendered_hurt_id = None;
@@ -1890,6 +1912,7 @@ fn start(
         system_chat: None,
         craft_pickup: None,
         combined_inventory: None,
+        presence: presence.clone(),
         canvas: canvas.clone(),
         controls: Rc::clone(&controls),
         mouse_look: preview_look.as_ref().filter(|look| look.kind() == PreviewLookKind::Mouse).cloned(),
@@ -2682,6 +2705,10 @@ fn start(
                     )
                     .and_then(|(vertices, tinted, head_angle, prefix)| {
                         renderer.replace_mesh(vertices, Some(prefix))?;
+                        if presence.is_some() {
+                            submitted_presence = submitted_entities(&entities)
+                                .filter(|actor| actor.kind == crate::entity_registry::PLAYER).copied().collect();
+                        }
                         rendered_hurt_id = tinted;
                         rendered_pickup_id = pickup_id;
                         rendered_head_yaw = head_angle;
@@ -2705,6 +2732,10 @@ fn start(
                 refreshed = true;
             } else if frame_index == 0 {
                 rendered_lead_x = world.entities.first().map(|entity| entity.position[0]);
+                if presence.is_some() {
+                    submitted_presence = submitted_entities(&world.entities)
+                        .filter(|actor| actor.kind == crate::entity_registry::PLAYER).copied().collect();
+                }
             }
         }
         if let Some(TerrainPreview::Live { state, player_load, .. }) = &mut terrain {
@@ -2861,6 +2892,25 @@ fn start(
                     live.craft_lifetime_drawn_scene = Some((epoch, stamp));
                 }
             }
+            if presence.is_some() {
+                if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+                    let world = state.borrow();
+                    if world.connected && world.motion_anchor_ready && !world.bundle_open
+                        && applied_motion_epoch == world.motion_epoch && applied_scene == Some(world.scene_stamp)
+                    {
+                        let ids = submitted_presence.iter().filter(|actor| {
+                            let [x, y, z] = actor.position.map(|v| v as f32);
+                            preview_player_presence::visible(view, [x, y + 0.9, z], width, height, |cell| {
+                                resident_cell(&world.cache, cell)
+                                    && world.cache.world().block(cell[0], cell[1], cell[2]) == crate::world::AIR
+                            })
+                        }).map(|actor| actor.id).collect::<Vec<_>>();
+                        drawn_presence = Some((world.motion_epoch, world.scene_stamp, ids));
+                    } else {
+                        drawn_presence = None;
+                    }
+                }
+            }
             if roundtrip_draw {
                 if let Some(state) = roundtrip.as_ref() { roundtrip_browser::record_draw(state, camera, blocked); }
             }
@@ -2961,6 +3011,19 @@ fn start(
         }
         if !frame_is_current(&frame_owner) {
             return;
+        }
+        if let (Some(panel), Some(TerrainPreview::Live { state, .. })) = (&presence, &terrain) {
+            let world = state.borrow();
+            let ids = drawn_presence.as_ref().filter(|(epoch, stamp, _)| {
+                width > 0 && height > 0 && !document.hidden()
+                    && world.connected && world.motion_anchor_ready && !world.bundle_open
+                    && *epoch == world.motion_epoch && *stamp == world.scene_stamp
+            }).map(|(_, _, ids)| ids.as_slice()).unwrap_or(&[]);
+            let names = world.preview_names.as_deref().unwrap_or(&[]);
+            let visible_names = ids.iter().filter_map(|id| {
+                names.iter().find(|(actor, _)| actor == id).map(|(_, name)| name.as_str())
+            }).take(8).collect::<Vec<_>>();
+            panel.borrow_mut().set(&document, &visible_names);
         }
         if let Some(state) = roundtrip.as_ref() {
             let world = state.borrow();

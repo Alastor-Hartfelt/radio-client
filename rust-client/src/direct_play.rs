@@ -99,6 +99,9 @@ impl DirectPlay {
                 return Ok(vec![reply]);
             }
             if self.handshake.phase() == HandshakePhase::Complete {
+                if let Some(profile) = self.handshake.profile() {
+                    self.session.local_preview_profile(profile.uuid);
+                }
                 return self
                     .session
                     .begin_direct_configuration()

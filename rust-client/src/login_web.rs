@@ -350,6 +350,7 @@ impl LiveProbe {
                 hotbar: Default::default(),
                 player_status: Default::default(),
                 preview_audio_retired: false,
+                preview_names: None,
                 sounds: Vec::new(),
                 connected: true,
                 bundle_open: false,
@@ -465,6 +466,7 @@ impl Probe {
             {
                 let mut display = live.terrain.borrow_mut();
                 display.connected = false;
+                display.preview_names = None;
                 display.readonly_observer_drawn_at = None;
                 display.craft_lifetime_drawn_scene = None;
                 if let Some(scope) = display.creative_roundtrip.as_mut() { scope.retire(); }
@@ -498,6 +500,7 @@ impl Probe {
         self.engine.session_mut().disconnect_fixture_pickup();
         self.engine.session_mut().disconnect_fixture_head_yaw();
         self.engine.session_mut().disconnect_fixture_readonly_inventory();
+        self.engine.session_mut().retire_local_preview_presence();
         self.engine.session_mut().discard_combat_observations();
         if let Transport::Wisp { stream, .. } = &mut self.transport {
             if stream.state() == WispState::Open {
@@ -603,14 +606,17 @@ impl Probe {
             return;
         }
         self.direct_preview_leaving = Some(true);
+        self.engine.session_mut().retire_local_preview_presence();
         if let Some(live) = &self.live {
             {
                 let mut world = live.terrain.borrow_mut();
                 world.preview_audio_retired = true;
+                world.preview_names = None;
                 world.sounds.clear();
             }
             if let Some(renderer) = &live.renderer {
                 renderer.mute_preview_audio();
+                renderer.retire_preview_presence();
                 renderer.retire_preview_mouse_look();
                 renderer.retire_preview_jump();
             }
@@ -1715,6 +1721,7 @@ impl Probe {
                     visual.reset();
                 }
             }
+            display.preview_names = self.engine.session().local_preview_presence();
             display.hotbar = self.engine.session().hotbar();
             display.player_status = self.engine.session().status_snapshot();
             display.bundle_open = self.engine.session().bundle_open();
@@ -3325,6 +3332,8 @@ fn local_direct_live_impl(
     if local_preview_inventory {
         session.session_mut().arm_local_preview_inventory()
             .map_err(|_| JsValue::from_str("could not arm optional read-only preview inventory"))?;
+        session.session_mut().arm_local_preview_presence()
+            .map_err(|_| JsValue::from_str("could not arm optional read-only preview presence"))?;
     } else if options.readonly_inventory_probe && !options.door_probe {
         session.session_mut().arm_fixture_readonly_inventory()
             .map_err(|_| JsValue::from_str("could not arm the read-only fixture inventory"))?;

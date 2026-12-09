@@ -14,6 +14,8 @@ use crate::{
     crafting_wire::{self, CraftingWireError},
     dimension::{DimensionError, DimensionLayout},
     entity_cache::{EntityCache, EntityCacheError, EntitySnapshot},
+    player_info_wire,
+    preview_player_presence::Presence,
     entity_combat_wire::{self, CombatPacket, CombatWireError},
     entity_interaction::{self, EntityInteractionError},
     entity_hurt_visual::EntityLifetime,
@@ -452,6 +454,7 @@ pub struct OfflineSession {
     server_full_player_menu: bool,
     readonly_inventory: Option<ReadonlyInventory>,
     local_preview_inventory_optional: bool,
+    local_preview_presence: Option<Presence>,
     inventory_swap: InventorySwap,
     fixture_craft: FixtureCraft,
     fixture_table: FixtureTableAcquisition,
@@ -473,6 +476,30 @@ pub struct OfflineSession {
 }
 
 impl OfflineSession {
+    /// Only the exact read-only Direct Local Preview binder may call this.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_local_preview_presence(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh || self.local_preview_presence.is_some() {
+            return Err(SessionError::WrongPhase);
+        }
+        self.local_preview_presence = Some(Presence::default());
+        Ok(())
+    }
+
+    pub(crate) fn local_preview_profile(&mut self, uuid: WireUuid) {
+        if let Some(presence) = self.local_preview_presence.as_mut() { presence.local_profile(uuid); }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn local_preview_presence(&self) -> Option<Vec<(i32, String)>> {
+        Some(self.local_preview_presence.as_ref()?.rows(|id| self.entities.generation(id)))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn retire_local_preview_presence(&mut self) {
+        self.local_preview_presence = None;
+    }
+
     /// Dedicated synthetic Direct fixture. It never enables editable stacks.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn arm_fixture_readonly_inventory(&mut self) -> Result<(), SessionError> {
@@ -2011,6 +2038,13 @@ impl OfflineSession {
                         on_ground: false,
                     })
                     .map_err(SessionError::EntityCache)?;
+                if spawn.kind == crate::entity_registry::PLAYER {
+                    if let (Some(presence), Some(generation)) =
+                        (self.local_preview_presence.as_mut(), self.entities.generation(spawn.id))
+                    {
+                        presence.spawn(spawn.id, generation, spawn.uuid);
+                    }
+                }
                 self.velocity.insert(spawn.id, spawn.velocity);
                 self.note_scoped_entity_pose(spawn.id, spawn.position, spawn.position, false);
             }
@@ -2098,6 +2132,9 @@ impl OfflineSession {
                 self.combat_observations
                     .retain(|event| !ids.contains(&event.packet.victim_id()));
                 for id in ids {
+                    if let Some(presence) = self.local_preview_presence.as_mut() {
+                        presence.remove_actor(id);
+                    }
                     self.entities.remove(id);
                     self.entity_snaps.remove(&id);
                     self.scoped_entity_pose_pending.remove(&id);
@@ -2133,6 +2170,24 @@ impl OfflineSession {
                 if self.phase == Phase::Play && self.fixture_head_yaw.is_some() =>
             {
                 self.observe_fixture_head_yaw(&packet.payload)?;
+                return Ok(Vec::new());
+            }
+            player_info_wire::PLAY_PLAYER_INFO_UPDATE_ID | player_info_wire::PLAY_PLAYER_INFO_REMOVE_ID
+                if self.phase == Phase::Play && self.local_preview_presence.is_some() =>
+            {
+                let presence = self.local_preview_presence.as_mut().unwrap();
+                let wire_error = |error| SessionError::Play(PlayError::PlayerInfo(error));
+                if packet.id == player_info_wire::PLAY_PLAYER_INFO_UPDATE_ID {
+                    match player_info_wire::preview_profile_updates(&packet.payload).map_err(wire_error)? {
+                        Some(profiles) => for (uuid, name) in profiles { presence.profile(uuid, name); },
+                        None => presence.reset_world(),
+                    }
+                } else {
+                    match player_info_wire::preview_profile_removals(&packet.payload).map_err(wire_error)? {
+                        Some(uuids) => for uuid in uuids { presence.remove_profile(uuid); },
+                        None => presence.reset_world(),
+                    }
+                }
                 return Ok(Vec::new());
             }
             TAKE_ITEM_ENTITY_ID if self.phase == Phase::Play && self.fixture_pickup => {
@@ -2529,6 +2584,7 @@ impl OfflineSession {
                     self.fixture_door = FixtureDoorUse::Terminal;
                 }
                 self.entities.clear();
+                if let Some(presence) = self.local_preview_presence.as_mut() { presence.reset_world(); }
                 self.discard_combat_observations();
                 self.entity_snaps.clear();
                 self.scoped_entity_pose_pending.clear();
