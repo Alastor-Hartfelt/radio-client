@@ -14,7 +14,7 @@ wasm-bindgen = "0.2"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Window", "Performance", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "Event",
-    "EventTarget", "KeyboardEvent", "MouseEvent", "PointerEvent", "WebGl2RenderingContext",
+    "EventTarget", "Navigator", "MediaQueryList", "KeyboardEvent", "MouseEvent", "PointerEvent", "WebGl2RenderingContext",
     "WebGlBuffer", "WebGlProgram", "WebGlShader", "WebGlUniformLocation",
     "AbortSignal", "BinaryType", "CloseEvent", "MessageEvent", "WebSocket",
     "AudioContext", "AudioContextState", "AudioBuffer", "AudioBufferSourceNode",

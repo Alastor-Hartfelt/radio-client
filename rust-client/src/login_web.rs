@@ -2000,11 +2000,17 @@ pub fn probe_eagler_local_door() -> Result<Promise, JsValue> {
     let href = Reflect::get(&location, &JsValue::from_str("href"))
         .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
     let url = door_target_from_href(&href).ok_or_else(invalid)?;
+    // Select soft controls only on the fixed local door route, with real
+    // touchscreen capability. A coarse mouse/emulated query alone isn't enough.
+    let touch_probe = window.navigator().max_touch_points() > 0
+        && window.match_media("(any-pointer: coarse)").ok().flatten()
+            .is_some_and(|query| query.matches());
     local_direct_live(
         &url,
         "Radio",
         DirectFixtureOptions {
             door_probe: true,
+            touch_probe,
             system_chat_probe: true,
             readonly_inventory_probe: true,
             ..Default::default()
