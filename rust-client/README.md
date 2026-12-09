@@ -30,8 +30,16 @@ fallback to real WebGL2. That does **not** verify native WebGPU pixels. Run
 rendering. A device lost after startup needs a reload; no mid-session migration
 is claimed.
 
-The bounded vertical contact solver is tested in Rust against slabs and unloaded
-regions. It is not yet wired into live browser gravity or jumping.
+A separate loopback mode applies fixed-step vertical motion and the actual
+ground flag. Chromium verifies Space rises, descends and lands, and a low
+ceiling limits the jump. The no-repeat and unloaded-terrain gates are tested in
+Rust. This is not vanilla movement, fall damage or step-up compatibility.
+
+Opt-in placeholder terrain preserves valid but unverified 26.2 IDs as explicit
+magenta full-solid blocks. Chromium verifies visible placeholder pixels,
+collision and removal by a server-provided air update. Normal previews still
+reject unverified states; placeholder shape is intentionally conservative, not
+a match for unsupported real blocks.
 
 ## Build and test the preview
 
