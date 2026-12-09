@@ -464,3 +464,31 @@ prepared wall at z=9.333. Captured position reports included grounded motion
 and horizontal collision before the browser closed. That was not a sustained
 session or a reconnect, and neither run establishes ordinary account auth,
 general gameplay, or hardware/device parity.
+
+### Sustained Direct check and a known close failure
+
+Against that same controlled 26.2 proxy/backend stack, the browser rendered
+terrain, moved into the wall, and stayed connected for **300.517 seconds**
+after the first pixel proof. It acknowledged 30 distinct Play keepalives
+and sent 13 changing, grounded position reports. The backend logged the
+same connection until the browser stopped. The observer sent no block,
+inventory or chat writes.
+
+The proxy did not finish the normal WebSocket close handshake. A separate
+short diagnostic called the browser's native normal close on a playable
+connection and observed browser close code 1006 with `wasClean=false`.
+The five-minute observer therefore reported the first attempt incomplete
+and did not try a second connection. This is evidence of sustained Direct
+traffic, **not** clean disconnect, a successful reconnect, or a playable
+release. Do not reinterpret an abnormal close as passing.
+
+The optional two-session operator requires this same explicit controlled
+topology, numeric loopback address, and authorization. It does not provision
+a proxy, send gameplay actions, or relax cleanup requirements. Each
+session independently needs new rendered terrain, trusted W/wall motion,
+real Play keepalive replies, five real minutes, and an acknowledged normal
+close.
+
+```sh
+node tests/local-direct-observe-smoke.mjs --proxy-port 25565 --authorize-disposable-direct-backend
+```
