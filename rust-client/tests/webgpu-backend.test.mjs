@@ -29,7 +29,7 @@ function fixture(t, options = {}) {
   }
   const device = Object.assign(new EventTarget(), {
     lost: lost.promise,
-    limits: { maxBufferSize: options.maxBufferSize ?? bufferSize, maxTextureDimension2D: 2048 },
+    limits: { maxBufferSize: options.maxBufferSize ?? bufferSize, maxTextureDimension2D: options.maxTextureDimension2D ?? 2048 },
     queue: {
       writeBuffer(buffer, offset, array) {
         assert.equal(buffer.destroyed, 0);
@@ -630,4 +630,33 @@ test('successful clear reclaims large dormant vertices without disturbing failed
   assert.equal(fresh.destroyed, 0, 'small idle buffer stays reusable');
   renderer.dispose();
   assert.ok(vertexBuffers().every(b => b.destroyed === 1));
+});
+
+test('startup normalizes backing dimensions before Rust sets its actual viewport', async t => {
+  for (const [initial, extent, limit] of [
+    [[2560, 2160], [2048, 1536], 2048],
+    [[0, 0], [1, 1], 2048],
+    [[1280, 800], [1024, 800], 1024],
+    [[640, 360], [640, 360], 2048],
+  ]) {
+    await t.test(initial.join('x'), async child => {
+      const { canvas, log } = fixture(child, { maxTextureDimension2D: limit });
+      [canvas.width, canvas.height] = initial;
+      const renderer = await makeWebGpuRenderer(canvas, () => mesh(1));
+      assert.equal(log.submitted, 1, 'the normalized bootstrap was actually submitted');
+      assert.deepEqual([canvas.width, canvas.height], extent);
+      assert.deepEqual(log.depths[0].size, extent);
+      assert.equal(log.passes[0].count, 3);
+
+      assert.throws(() => renderer.draw(uniforms(), 0, extent[1]), /viewport/);
+      assert.throws(() => renderer.draw(uniforms(), limit + 1, extent[1]), /viewport/);
+      assert.equal(log.submitted, 1, 'normal draw stays strict');
+      renderer.draw(uniforms(), 400, 300);
+      assert.deepEqual([canvas.width, canvas.height], [400, 300]);
+      assert.equal(log.submitted, 2);
+      renderer.dispose();
+      assert.ok(log.depths.every(depth => depth.destroyed === 1));
+      assert.equal(log.destroyedDevice, 1);
+    });
+  }
 });

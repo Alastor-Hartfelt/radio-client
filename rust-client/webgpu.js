@@ -362,7 +362,13 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
       if (!context) throw new Error('WebGPU canvas context is unavailable.');
       context.configure({ device, format, alphaMode: 'opaque' });
       // Actually submit work before declaring the backend viable.
-      draw(new Float32Array(UNIFORM_FLOATS), canvas.width, canvas.height);
+      // Existing canvas attributes may be zero or oversized before Rust
+      // measures the viewport. Normalize only this bootstrap submission;
+      // the public draw path still rejects invalid viewport requests.
+      const limit = requested.limits.maxTextureDimension2D;
+      const initialWidth = Math.max(1, Math.min(canvas.width, MAX_CANVAS_WIDTH, limit));
+      const initialHeight = Math.max(1, Math.min(canvas.height, MAX_CANVAS_HEIGHT, limit));
+      draw(new Float32Array(UNIFORM_FLOATS), initialWidth, initialHeight);
     } finally {
       const validation = await requested.popErrorScope();
       if (validation) throw new Error('WebGPU startup validation: ' + validation.message);
