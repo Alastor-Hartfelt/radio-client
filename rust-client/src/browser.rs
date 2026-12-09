@@ -1717,6 +1717,8 @@ fn start(
     let mut consumed_contact = None;
     let mut frame_index = 0_u64;
     let mut last_touch_active = None;
+    let mut last_preview_look_enabled = None;
+    let mut last_preview_look_active = None;
     let mut last_bundle_open = None;
     let mut last_diagnostic_revision = None;
     let mut last_diagnostic_mesh_builds = None;
@@ -1798,6 +1800,7 @@ fn start(
                 let _ = canvas.remove_attribute("data-grounded");
             }
             if reset || !motion_ready || release_door_controls {
+                if let Some(look) = &preview_look { look.clear(); }
                 let pointer = controls.borrow().pointer.map(|(id, _, _)| id);
                 let neutral = clear_fixture_controls(&controls);
                 if let Some(pointer) = pointer {
@@ -1814,6 +1817,7 @@ fn start(
                 }
             }
             if let Some(corrected) = correction {
+                if let Some(look) = &preview_look { look.clear(); }
                 if let Some(vertical) = vertical.as_mut() {
                     vertical.reset();
                     grounded = None;
@@ -1883,6 +1887,18 @@ fn start(
         } else {
             true
         };
+        // A Local Preview drag is visual only. The existing trusted
+        // directional-motion gate remains the sole optional wire path.
+        let [look_dx, look_dy] = if let Some(look) = &preview_look {
+            look.set_enabled(touch_ready);
+            publish_changed(&canvas, "data-touch-look-enabled", &mut last_preview_look_enabled,
+                touch_ready, bool_attr);
+            publish_changed(&canvas, "data-touch-look-active", &mut last_preview_look_active,
+                look.is_active(), bool_attr);
+            look.take_delta()
+        } else {
+            [0.0, 0.0]
+        };
         if readonly_direct_observer && (!observer_focused || !touch_ready) {
             clear_fixture_controls(&controls);
             if let Some(input) = &touch_input {
@@ -1917,8 +1933,8 @@ fn start(
                 controls.input.movement_with_touch(touch.as_ref().map_or([0.0; 2], |input| input.movement))
             };
             (
-                dx + touch_dx,
-                dy + touch_dy,
+                dx + touch_dx + look_dx,
+                dy + touch_dy + look_dy,
                 side,
                 forward,
                 controls.action.take(),
@@ -2724,6 +2740,8 @@ fn start(
             "data-entity-pickup-id",
             "data-entity-head-yaw",
             "data-touch-active",
+            "data-touch-look-enabled",
+            "data-touch-look-active",
             "data-selected",
             "data-residency-blocked",
             "data-grounded",
