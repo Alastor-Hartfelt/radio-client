@@ -45,6 +45,15 @@ function asError(reason) {
   return reason instanceof Error ? reason : new Error(String(reason));
 }
 
+// Driver loss can race with cleanup. Always attempt each release, and never
+// let teardown replace the error that made the renderer unusable.
+function cleanup(operation) {
+  try { operation(); } catch { /* best effort after loss */ }
+}
+function retire(resource) {
+  if (resource) cleanup(() => resource.destroy());
+}
+
 export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure = () => {}, options = {}) {
   const startupTimeoutMs = options.startupTimeoutMs ?? 5000;
   if (!Number.isFinite(startupTimeoutMs) || startupTimeoutMs <= 0 || startupTimeoutMs > 15000) {
@@ -53,12 +62,10 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
   const gpu = globalThis.navigator?.gpu;
   if (!gpu) throw new Error('WebGPU is unavailable in this browser or context.');
 
-  let device, context, pipeline, uniformBuffer, camera, vertexBuffer, depth;
+  let device, context, pipeline, uniformBuffer, camera, vertexBuffer, depthTarget;
   let capacity = 0;
   let count = 0;
   let maxBytes = 0;
-  let depthWidth = 0;
-  let depthHeight = 0;
   let disposed = false;
   let ready = false;
   let failure;
@@ -68,12 +75,20 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
   function release() {
     if (disposed) return;
     disposed = true;
-    context?.unconfigure();
-    depth?.destroy();
-    vertexBuffer?.destroy();
-    uniformBuffer?.destroy();
-    device?.removeEventListener('uncapturederror', onGpuError);
-    device?.destroy();
+    const oldContext = context;
+    const oldDevice = device;
+    const oldDepth = depthTarget?.texture;
+    const oldVertices = vertexBuffer;
+    const oldUniforms = uniformBuffer;
+    // Rust can still retain the detached callbacks; do not let them retain
+    // GPU references after dispose or device loss.
+    context = device = pipeline = uniformBuffer = camera = vertexBuffer = depthTarget = undefined;
+    if (oldDevice) cleanup(() => oldDevice.removeEventListener('uncapturederror', onGpuError));
+    if (oldContext) cleanup(() => oldContext.unconfigure());
+    retire(oldDepth);
+    retire(oldVertices);
+    retire(oldUniforms);
+    retire(oldDevice);
   }
 
   function fail(reason) {
@@ -124,12 +139,13 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
       try {
         device.queue.writeBuffer(replacement, 0, mesh);
       } catch (error) {
-        replacement.destroy();
+        retire(replacement);
         throw error;
       }
-      vertexBuffer?.destroy();
+      const previous = vertexBuffer;
       vertexBuffer = replacement;
       capacity = size;
+      retire(previous);
     } else {
       device.queue.writeBuffer(vertexBuffer, 0, mesh);
     }
@@ -151,42 +167,62 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
     }
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
-    if (!depth || depthWidth !== width || depthHeight !== height) {
-      const replacement = device.createTexture({
-        label: 'Radio preview depth',
-        size: [width, height],
-        format: DEPTH_FORMAT,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT,
-      });
-      depth?.destroy();
-      depth = replacement;
-      depthWidth = width;
-      depthHeight = height;
+    let pendingDepth;
+    try {
+      const drawsGeometry = count > 0;
+      if (drawsGeometry && (!depthTarget || depthTarget.width !== width || depthTarget.height !== height)) {
+        const texture = device.createTexture({
+          label: 'Radio preview depth',
+          size: [width, height],
+          format: DEPTH_FORMAT,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        try {
+          pendingDepth = { texture, view: texture.createView(), width, height };
+        } catch (error) {
+          retire(texture);
+          throw error;
+        }
+      }
+
+      if (drawsGeometry) device.queue.writeBuffer(uniformBuffer, 0, uniforms);
+      const encoder = device.createCommandEncoder();
+      const descriptor = {
+        colorAttachments: [{
+          view: context.getCurrentTexture().createView(),
+          clearValue: { r: 0.39, g: 0.59, b: 0.765, a: 1 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        }],
+      };
+      if (drawsGeometry) {
+        descriptor.depthStencilAttachment = {
+          view: (pendingDepth ?? depthTarget).view,
+          depthClearValue: 1,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'discard',
+        };
+      }
+      const pass = encoder.beginRenderPass(descriptor);
+      if (drawsGeometry) {
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, camera);
+        pass.setVertexBuffer(0, vertexBuffer);
+        pass.draw(count);
+      }
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+    } catch (error) {
+      // A failed resize frame owns only the tentative allocation. Safe
+      // retries at the previous size can keep using the existing depth view.
+      retire(pendingDepth?.texture);
+      throw error;
     }
-    device.queue.writeBuffer(uniformBuffer, 0, uniforms);
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: context.getCurrentTexture().createView(),
-        clearValue: { r: 0.39, g: 0.59, b: 0.765, a: 1 },
-        loadOp: 'clear',
-        storeOp: 'store',
-      }],
-      depthStencilAttachment: {
-        view: depth.createView(),
-        depthClearValue: 1,
-        depthLoadOp: 'clear',
-        depthStoreOp: 'discard',
-      },
-    });
-    if (count > 0) {
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, camera);
-      pass.setVertexBuffer(0, vertexBuffer);
-      pass.draw(count);
+    if (pendingDepth || count === 0) {
+      const previous = depthTarget?.texture;
+      depthTarget = pendingDepth; // Empty frames stay clear-only and release stale depth.
+      retire(previous);
     }
-    pass.end();
-    device.queue.submit([encoder.finish()]);
   }
 
   async function initialize() {
@@ -195,7 +231,7 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
     if (!adapter) throw new Error('No WebGPU adapter is available.');
     const requested = await adapter.requestDevice();
     if (disposed || failure) {
-      requested.destroy(); // A timed-out request may still complete later.
+      retire(requested); // A timed-out request may still complete later.
       assertUsable();
     }
     device = requested;
@@ -208,7 +244,7 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
     device.pushErrorScope('validation');
     try {
       const vertexModule = device.createShaderModule({ label: 'Radio preview shader', code: shader });
-      pipeline = await device.createRenderPipelineAsync({
+      const preparedPipeline = await requested.createRenderPipelineAsync({
         label: 'Radio preview pipeline',
         layout: 'auto',
         vertex: {
@@ -226,6 +262,7 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
         depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: 'less' },
       });
       assertUsable();
+      pipeline = preparedPipeline;
       uniformBuffer = device.createBuffer({
         label: 'Radio camera uniform',
         size: UNIFORM_BYTES,
@@ -243,10 +280,11 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
       // Actually submit work before declaring the backend viable.
       draw(new Float32Array(UNIFORM_FLOATS), canvas.width, canvas.height);
     } finally {
-      const validation = await device.popErrorScope();
+      const validation = await requested.popErrorScope();
       if (validation) throw new Error('WebGPU startup validation: ' + validation.message);
     }
-    await device.queue.onSubmittedWorkDone();
+    assertUsable();
+    await requested.queue.onSubmittedWorkDone();
     assertUsable();
   }
 
@@ -263,3 +301,4 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
     clearTimeout(timeout);
   }
 }
+
