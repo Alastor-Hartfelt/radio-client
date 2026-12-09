@@ -17,10 +17,11 @@ const PAGE = '<!doctype html><meta charset="utf-8"><title>Radio local Wisp smoke
 const OBSERVE_MIN_MS = 300_000;
 const OBSERVE_MAX_MS = 600_000;
 const RECONNECT_MS = 1500;
+const WALL_HOLD_MS = 2500;
 const OBSERVE_OK = 'Synthetic read-only Wisp observation completed';
-export const USAGE = 'Usage: node tests/local-wisp-operator-smoke.mjs --backend-port PORT --authorized-disposable-backend [--mode configuration|terrain|observe] [--observe-ms 300000..600000]';
+export const USAGE = 'Usage: node tests/local-wisp-operator-smoke.mjs --backend-port PORT --authorized-disposable-backend [--mode configuration|terrain|observe] [--observe-ms 300000..600000] [--require-wall-collision]';
 
-function validate({ backendPort, authorized, mode, observationMs }) {
+function validate({ backendPort, authorized, mode, observationMs, requireWallCollision }) {
   if (authorized !== true) throw new Error('Explicit authorization for an already-running disposable loopback backend is required.');
   if (!Number.isSafeInteger(backendPort) || backendPort < 1 || backendPort > 65535) {
     throw new Error('Supply the numeric --backend-port of that exact loopback backend.');
@@ -30,6 +31,8 @@ function validate({ backendPort, authorized, mode, observationMs }) {
       observationMs < OBSERVE_MIN_MS || observationMs > OBSERVE_MAX_MS)) {
     throw new Error('Observation duration must be 300000..600000 milliseconds and requires observe mode.');
   }
+  if (requireWallCollision !== undefined && (typeof requireWallCollision !== 'boolean' ||
+      (requireWallCollision && mode !== 'observe'))) throw new Error('Wall collision requires observe mode.');
 }
 
 export function parseOperatorArgs(argv) {
@@ -50,6 +53,9 @@ export function parseOperatorArgs(argv) {
         break;
       case '--mode':
         result.mode = argv[++i];
+        break;
+      case '--require-wall-collision':
+        result.requireWallCollision = true;
         break;
       case '--observe-ms':
         if (!/^\d{6}$/.test(argv[++i] ?? '')) throw new Error('The observation duration must be numeric milliseconds.');
@@ -176,7 +182,10 @@ function observationWire(evidence) {
   let compression = false;
   let armed = false;
   let lastPosition;
-  const counts = { movement: 0, keepAlive: 0, teleports: 0, voluntaryClose: 0, writePending: false, anomaly: false };
+  const counts = {
+    movement: 0, horizontalCollisions: 0, keepAlive: 0, teleports: 0,
+    voluntaryClose: 0, writePending: false, anomaly: false,
+  };
   function handle(body) {
     if (!armed) return;
     if (compression) {
@@ -201,6 +210,7 @@ function observationWire(evidence) {
         if (!position.every(Number.isFinite)) break;
         if (Math.abs(position[0] - lastPosition[0]) > 0.0001 ||
             Math.abs(position[2] - lastPosition[2]) > 0.0001) ++counts.movement;
+        if (body[33] & 2) ++counts.horizontalCollisions;
         lastPosition = position;
         return;
       }
@@ -245,7 +255,7 @@ function observationWire(evidence) {
   };
 }
 
-async function observeOperator({ context, relay, origin, evidence, duration, synthetic, unexpected }) {
+async function observeOperator({ context, relay, origin, evidence, duration, synthetic, requireWallCollision, unexpected }) {
   const { PNG } = await import('pngjs');
   const observations = [];
   const timeout = () => new Promise(resolve => setTimeout(resolve, 20));
@@ -344,10 +354,37 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
         if (wire.counts.anomaly || wrongSocket || unexpected()) throw new Error(reason);
       }
       if (index === 0 && wire.counts.keepAlive <= heartbeat) throw new Error(reason);
-      // The operator's chosen test spawn needs room for two small forward nudges.
-      stage = 'observe-movement';
-      reason = 'second trusted movement did not travel through the still-live connection';
-      await nudge();
+      let wallCollision;
+      if (requireWallCollision) {
+        // An operator must explicitly opt in and prepare a disposable flat
+        // walking lane facing a nearby wall. This is W only, never an action.
+        stage = 'observe-wall-collision';
+        reason = 'bounded held W produced no new horizontal-collision flag and matching canvas state';
+        const before = wire.counts.horizontalCollisions;
+        const movementBefore = wire.counts.movement;
+        const corrections = wire.counts.teleports;
+        const canvas = page.locator('#game');
+        await canvas.focus({ timeout: 2000 });
+        await page.keyboard.down('w');
+        try {
+          const deadline = performance.now() + WALL_HOLD_MS;
+          while (!wire.counts.anomaly && wire.counts.teleports === corrections && performance.now() < deadline) {
+            if (wire.counts.horizontalCollisions > before && await canvas.getAttribute('data-collision') === 'blocked') {
+              wallCollision = { horizontalCollisionReports: wire.counts.horizontalCollisions - before };
+              break;
+            }
+            await timeout();
+          }
+        } finally {
+          await page.keyboard.up('w');
+        }
+        if (!wallCollision || wire.counts.movement <= movementBefore || wire.counts.anomaly ||
+            wire.counts.teleports !== corrections) throw new Error(reason);
+      } else {
+        stage = 'observe-movement';
+        reason = 'second trusted movement did not travel through the still-live connection';
+        await nudge();
+      }
       const elapsed = Math.floor(performance.now() - started);
 
       stage = 'observe-teardown';
@@ -370,6 +407,7 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
         stage: index ? 'fresh-reconnect' : 'sustained-play',
         observedMs: elapsed, movementReports: wire.counts.movement, heartbeatReplies: wire.counts.keepAlive,
         voluntaryClose: true,
+        ...(wallCollision ? { wallCollision } : {}),
       });
     } catch {
       return { ok: false, stage, reason, observations };
@@ -385,8 +423,9 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
 }
 
 export async function runOperatorSmoke(options) {
-  const { backendPort, authorized, mode = 'configuration', observationMs, syntheticObservationMs } = options ?? {};
-  validate({ backendPort, authorized, mode, observationMs });
+  const { backendPort, authorized, mode = 'configuration', observationMs, syntheticObservationMs,
+    requireWallCollision = false } = options ?? {};
+  validate({ backendPort, authorized, mode, observationMs, requireWallCollision });
   const synthetic = syntheticObservationMs !== undefined;
   if (synthetic && (mode !== 'observe' || observationMs !== undefined || !Number.isSafeInteger(syntheticObservationMs) ||
       syntheticObservationMs < 1000 || syntheticObservationMs > 5000)) {
@@ -397,7 +436,10 @@ export async function runOperatorSmoke(options) {
     mode, route: 'loopback Wisp v1 → Java TCP', attemptedProtocol: 776,
     greeting: false, backendConnected: false, browser: null, artifacts: null,
   };
-  if (mode === 'observe') evidence.requestedObservationMs = duration;
+  if (mode === 'observe') {
+    evidence.requestedObservationMs = duration;
+    if (requireWallCollision) evidence.requestedWallCollision = true;
+  }
   let browser;
   let relay;
   let server;
@@ -476,7 +518,9 @@ export async function runOperatorSmoke(options) {
     // Do not route/mock WebSocket: retain Chromium's native browser path.
     // CSP allows only the exact relay and the egress policy stays deny-only.
     if (mode === 'observe') {
-      outcome = await observeOperator({ context, relay, origin, evidence, duration, synthetic, unexpected: () => unexpected });
+      outcome = await observeOperator({
+        context, relay, origin, evidence, duration, synthetic, requireWallCollision, unexpected: () => unexpected,
+      });
       return { ...evidence, ...outcome };
     }
     const page = await context.newPage();

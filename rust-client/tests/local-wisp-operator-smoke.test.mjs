@@ -31,6 +31,8 @@ test('operator CLI requires explicit consent and a single numeric port before an
     ['--authorized-disposable-backend', '--backend-port', '25565', '--mode', 'observe', '--observe-ms', '299999'],
     ['--authorized-disposable-backend', '--backend-port', '25565', '--mode', 'observe', '--observe-ms', '600001'],
     ['--authorized-disposable-backend', '--backend-port', '25565', '--mode', 'terrain', '--observe-ms', '300000'],
+    ['--authorized-disposable-backend', '--backend-port', '25565', '--require-wall-collision'],
+    ['--authorized-disposable-backend', '--backend-port', '25565', '--mode', 'terrain', '--require-wall-collision'],
     ['--authorized-disposable-backend', '--backend-port', '25565', '--backend-host', 'localhost'],
     ['--authorized-disposable-backend', '--backend-port', '25565', '--backend-port', '25566'],
   ]) {
@@ -47,6 +49,7 @@ test('operator CLI requires explicit consent and a single numeric port before an
     '--mode', 'observe', ...rest]);
   assert.deepEqual(parse(), { mode: 'observe', authorized: true, backendPort: 25565 });
   assert.equal(parse('--observe-ms', '300000').observationMs, 300000);
+  assert.equal(parse('--require-wall-collision').requireWallCollision, true);
   await assert.rejects(runOperatorSmoke({
     backendPort: 25565, authorized: true, mode: 'observe', syntheticObservationMs: 8000,
   }), /Short synthetic observations/);
@@ -190,6 +193,34 @@ test('read-only observation proves trusted W and independent Play heartbeats on 
     assert.deepEqual(errors, []);
   });
 
+
+test('explicit read-only wall probe confirms horizontal blocking on both synthetic TCP sessions',
+  { skip: !packaged, timeout: 20_000 }, async t => {
+    const { port, connections, errors } = await liveSyntheticTcp(t);
+    const report = await runOperatorSmoke({
+      backendPort: port, authorized: true, mode: 'observe', syntheticObservationMs: 1600,
+      requireWallCollision: true,
+    });
+    assert.equal(report.ok, true, JSON.stringify({ report, errors }));
+    assert.equal(report.requestedWallCollision, true);
+    assert.equal(report.stage, 'observe-reconnect');
+    assert.match(report.result, /synthetic.*no real server tested/);
+    assert.equal(connections.length, 2);
+    for (const [i, { peer, closed }] of connections.entries()) {
+      await closed;
+      const first = peer.movement[0];
+      const hit = peer.movement.find(({ collided }) => collided);
+      assert.ok(first.z > 9, 'first move precedes the controlled stone wall');
+      assert.ok(hit && Math.abs(hit.z - 8.3) < 0.015, 'synthetic wall must stop real incoming wire feet at its face');
+      assert.ok(peer.movement.every(({ z }) => z >= 8.29), 'no reported position crossed the wall');
+      const result = report.observations[i];
+      assert.ok(result.wallCollision.horizontalCollisionReports >= 1 && result.voluntaryClose);
+      assert.deepEqual(peer.actions, []);
+      assert.deepEqual(peer.selections, []);
+      assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0, 'no mutation packets');
+    }
+    assert.deepEqual(errors, []);
+  });
 
 test('upstream EOF after actual movement and heartbeats cannot complete a requested observation',
   { skip: !packaged, timeout: 10_000 }, async t => {
