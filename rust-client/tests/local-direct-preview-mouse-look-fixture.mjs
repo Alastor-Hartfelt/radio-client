@@ -215,6 +215,17 @@ try {
   assert.equal(peer.movement.length, noMotion, 'pure look must not emit a pose or a write');
   assert.equal(await page.evaluate(() => document.pointerLockElement), null);
 
+  await begin(from);
+  try {
+    await leave.focus();
+    await seen('#game[data-mouse-look-enabled=false][data-mouse-look-active=false]', 1600);
+    await page.mouse.move(to.x, to.y, { steps: 3 });
+  } finally { await page.mouse.up(); }
+  await canvas.focus();
+  await fence(peer);
+  assert.deepEqual(await camera(), looked, 'old held primary button must not rearm after blur');
+  assert.equal(peer.movement.length, noMotion);
+
   await page.keyboard.down('w');
   try {
     await until(() => peer.movement.slice(noMotion).some(p => p.x > 8.54 && p.z < 12.28), 1800);
@@ -229,10 +240,17 @@ try {
   await seen('#local-preview-status[data-state=closed]', 6500);
   await until(() => sessions[0].closed, 2000);
   assert.equal(await page.locator(ready).count(), 0);
-  assert.equal(sockets, 1);
-  assert.equal(sessions.length, 1);
+  await seen('#local-preview-status[data-can-join=true]', 6500);
+  const fresh = await start(2);
+  await fence(fresh);
+  assert.deepEqual(await camera(), initial, 'no active drag or yaw leaks across a join');
+  assert.ok(fresh.movement.every(p => Math.abs(p.x - 8.5) < 0.003 && Math.abs(p.z - 12.5) < 0.003));
+  await leave.click();
+  await seen('#local-preview-status[data-state=closed]', 6500);
+  await until(() => sessions[1].closed, 2000);
+  assert.equal(sockets, 2);
   assert.equal(faults, 0);
-  console.log('Synthetic desktop Local Preview: trusted primary drag stays local, fresh W follows the new heading.');
+  console.log('Synthetic desktop Local Preview: trusted primary drag stays local, blur retires it, fresh W follows new heading, and rejoin starts clean.');
 
 } finally {
   try {
