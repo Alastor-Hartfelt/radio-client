@@ -12,6 +12,7 @@ use crate::{
     browser::{self, ActionTarget, FixtureAction, LiveFixtureHandle, LiveGpuHooks, LiveTerrain},
     browser_craft::{CraftChoice, CraftPanel, CraftPanelState},
     browser_inventory::{InventorySwapControl, InventorySwapView},
+    browser_readonly_inventory::ReadonlyInventoryPanel,
     browser_scoreboard::ScoreboardPanel,
     camera::Camera,
     direct_play::DirectPlay,
@@ -22,6 +23,7 @@ use crate::{
     fixture_craft::FixtureCraftStatus,
     interactions::{BlockFace, BlockHit, BlockPosition},
     inventory_swap::InventorySwapError,
+    inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
     loopback_fixture::{port as fixture_port, HOST},
     offline_session::{CombatVictim, OfflineSession, Phase, SceneUpdate, SessionError},
@@ -119,6 +121,8 @@ struct LiveProbe {
     pickup_probe: bool,
     head_yaw_probe: bool,
     head_yaw_observed: bool,
+    readonly_inventory_probe: bool,
+    readonly_inventory_panel: Option<(ReadonlyInventoryPanel, ReadonlyInventoryView)>,
     sidebar_observed: bool,
     sidebar_panel: Option<ScoreboardPanel>,
     sidebar_revision: Option<u64>,
@@ -151,6 +155,8 @@ impl LiveProbe {
             pickup_probe: false,
             head_yaw_probe: false,
             head_yaw_observed: false,
+            readonly_inventory_probe: false,
+            readonly_inventory_panel: None,
             sidebar_observed: false,
             sidebar_panel: None,
             sidebar_revision: None,
@@ -259,6 +265,7 @@ impl Probe {
             // Retire only the DOM handles owned by this probe. Their Drop
             // removes listeners (where present) and detaches the actual nodes.
             live.sidebar_panel.take();
+            live.readonly_inventory_panel.take();
             live.swap_control.take();
             if let Some((panel, view)) = live.craft_control.take() {
                 view.set(CraftPanelState::Closed);
@@ -269,6 +276,7 @@ impl Probe {
         self.engine.session_mut().disconnect_fixture_sidebar();
         self.engine.session_mut().disconnect_fixture_pickup();
         self.engine.session_mut().disconnect_fixture_head_yaw();
+        self.engine.session_mut().disconnect_fixture_readonly_inventory();
         self.engine.session_mut().discard_combat_observations();
         if let Transport::Wisp { stream, .. } = &mut self.transport {
             if stream.state() == WispState::Open {
@@ -540,10 +548,38 @@ impl Probe {
         Ok(())
     }
 
+    fn sync_readonly_inventory(
+        window: &Window,
+        session: &OfflineSession,
+        live: &mut LiveProbe,
+    ) -> Result<(), JsValue> {
+        if !live.readonly_inventory_probe {
+            return Ok(());
+        }
+        let Some(next) = session.readonly_inventory_view() else {
+            live.readonly_inventory_panel.take();
+            return Ok(());
+        };
+        if let Some((panel, last)) = live.readonly_inventory_panel.as_mut() {
+            if *last != next {
+                panel.set(next);
+                *last = next;
+            }
+        } else {
+            let document = window.document().ok_or_else(|| JsValue::from_str("read-only inventory needs a document"))?;
+            let parent = document.body().ok_or_else(|| JsValue::from_str("read-only inventory needs a body"))?;
+            let panel = ReadonlyInventoryPanel::mount(&document, &parent)?;
+            panel.set(next);
+            live.readonly_inventory_panel = Some((panel, next));
+        }
+        Ok(())
+    }
+
     fn update_live(&mut self, probe: &Weak<RefCell<Self>>) -> Result<(), JsValue> {
         let Some(live) = self.live.as_mut() else {
             return Ok(());
         };
+        Self::sync_readonly_inventory(&self.window, self.engine.session(), live)?;
         let updates = self.engine.session_mut().take_scene_updates();
         let reset_entity_visuals = (live.pickup_probe || live.head_yaw_probe)
             && updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
@@ -1255,6 +1291,20 @@ pub fn probe_eagler_local_head_yaw(url: &str, username: &str) -> Result<Promise,
     )
 }
 
+/// Inspect a numeric-only server inventory summary on the fixed loopback
+/// transport. The read-only path never generates inventory actions.
+#[wasm_bindgen]
+pub fn probe_eagler_local_readonly_inventory(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            readonly_inventory_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]
@@ -1285,6 +1335,7 @@ struct DirectFixtureOptions {
     sidebar_probe: bool,
     pickup_probe: bool,
     head_yaw_probe: bool,
+    readonly_inventory_probe: bool,
     projection_policy: ProjectionPolicy,
 }
 
@@ -1315,6 +1366,10 @@ fn local_direct_live(
         session.session_mut().arm_fixture_pickup()
             .map_err(|_| JsValue::from_str("could not arm fixture pickup"))?;
     }
+    if options.readonly_inventory_probe {
+        session.session_mut().arm_fixture_readonly_inventory()
+            .map_err(|_| JsValue::from_str("could not arm the read-only fixture inventory"))?;
+    }
     if options.head_yaw_probe {
         session.session_mut().arm_fixture_head_yaw()
             .map_err(|_| JsValue::from_str("could not arm the fixture head yaw"))?;
@@ -1333,6 +1388,7 @@ fn local_direct_live(
     live.sidebar_probe = options.sidebar_probe;
     live.pickup_probe = options.pickup_probe;
     live.head_yaw_probe = options.head_yaw_probe;
+    live.readonly_inventory_probe = options.readonly_inventory_probe;
     live.terrain.borrow_mut().pickup_probe = options.pickup_probe;
     if live.entity_visual_probe {
         live.terrain.borrow_mut().visual_entities = Some(EntityVisual::default());
@@ -1479,6 +1535,8 @@ fn start_probe(
             let has_fixture_evidence = state.live.as_ref().is_some_and(|live| {
                 live.started && if live.sidebar_probe {
                     live.sidebar_observed
+                } else if live.readonly_inventory_probe {
+                    live.readonly_inventory_panel.is_some()
                 } else if live.pickup_probe {
                     live.terrain.borrow().pickup_rendered
                 } else {
