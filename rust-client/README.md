@@ -349,3 +349,9 @@ one server-authoritative break, passage, return, and replacement.
 It is not a general editor, and regular Local Preview and Local Play
 are still read-only. See the
 [owned native round-trip check](docs/real-server-validation.md#one-same-socket-creative-break-and-replacement).
+
+**Nearby players** in Local Preview shows verified names only for
+currently visible remote actors. The
+[owned two-client check](docs/real-server-validation.md#two-separately-connected-native-players-and-visible-identity)
+used separate offline browser and Java TCP sessions. It does not
+verify account sign-in, chat, or general multiplayer compatibility.
