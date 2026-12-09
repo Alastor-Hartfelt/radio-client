@@ -269,6 +269,35 @@ fn origin(chunk: i32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_cave_substrates_project_to_distinct_solid_tokens() {
+        use crate::block_registry::FullTerrainMaterial::{DripstoneBlock, MossBlock, RootedDirt};
+        let mut tokens = std::collections::BTreeSet::new();
+        for (raw, material) in [(30_355, MossBlock), (30_414, RootedDirt), (30_208, DripstoneBlock)] {
+            let token = network_preview_voxel(raw).unwrap().world_state();
+            assert!(tokens.insert(token));
+            assert_eq!(token, material.world_state());
+            assert_eq!(full_terrain_material(token), Some(material));
+            assert_eq!(full_terrain_material(raw), None);
+            assert!(projected_state_blocks_motion(token));
+            assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | raw), None);
+        }
+    }
+
+    #[test]
+    fn cave_cube_support_does_not_admit_pointed_dripstone_or_mud() {
+        for raw in [30_209, 30_415] {
+            assert_eq!(network_preview_voxel(raw), None);
+            let tagged = network_preview_voxel_with_policy(raw, ProjectionPolicy::IncludeUnverified)
+                .unwrap().world_state();
+            assert_eq!(unverified_raw_state(tagged), Some(raw));
+            assert_eq!(full_terrain_material(tagged), None);
+        }
+        let carpet = network_preview_voxel(12_896).unwrap().world_state();
+        assert_eq!(carpet, 12_896);
+        assert_eq!(full_terrain_material(carpet), None);
+    }
     use crate::{
         chunk_palette::RegistryLimits, geometry::triangles, mesh::mesh_section,
         network_nbt::decode_prefix,
