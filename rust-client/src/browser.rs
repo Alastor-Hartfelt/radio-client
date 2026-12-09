@@ -23,6 +23,7 @@ use crate::{
     interactions::{BlockFace, BlockHit, BlockPosition},
     light_cache::LightCache,
     live_mesh_cache::{LiveMeshCache, MAX_LIVE_MESH_FLOATS},
+    mesh_upload::{MeshUploadPlanner, TerrainPrefix, UploadKind},
     offline_session::{HotbarSnapshot, SoundCue, StatusSnapshot},
     scene,
     scene_revisions::SceneRevisions,
@@ -80,8 +81,11 @@ fn shader(gl: &Gl, kind: u32, source: &str) -> Result<WebGlShader, JsValue> {
     Ok(result)
 }
 
+type LiveTerrainPrefix = TerrainPrefix<(u64, u64)>;
+
 struct WebGlRenderer {
     gl: Gl,
+    upload_plan: MeshUploadPlanner<(u64, u64)>,
     count: i32,
     view: WebGlUniformLocation,
     scale: WebGlUniformLocation,
@@ -144,6 +148,7 @@ impl WebGlRenderer {
         gl.clear_color(0.39, 0.59, 0.765, 1.0);
         Ok(Self {
             gl,
+            upload_plan: MeshUploadPlanner::default(),
             count,
             view,
             scale,
@@ -153,17 +158,38 @@ impl WebGlRenderer {
         })
     }
 
-    fn replace_mesh(&mut self, data: &[f32]) -> Result<(), JsValue> {
-        let count = i32::try_from(data.len() / 9).map_err(|_| err("Terrain mesh is too large."))?;
-        self.gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self._vertices));
-        self.gl.buffer_data_with_array_buffer_view(
-            Gl::ARRAY_BUFFER,
-            &js_sys::Float32Array::from(data),
-            Gl::DYNAMIC_DRAW,
-        );
+    fn replace_mesh(
+        &mut self,
+        data: &[f32],
+        prefix: Option<LiveTerrainPrefix>,
+    ) -> Result<(), JsValue> {
+        let plan = self.upload_plan.plan(prefix, data.len())
+            .map_err(|error| err(&format!("Invalid WebGL2 mesh upload: {error:?}")))?;
+        let count = plan.draw_vertices();
+        match plan.kind() {
+            UploadKind::Full => {
+                self.gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self._vertices));
+                self.gl.buffer_data_with_array_buffer_view(
+                    Gl::ARRAY_BUFFER,
+                    &js_sys::Float32Array::from(data),
+                    Gl::DYNAMIC_DRAW,
+                );
+            }
+            UploadKind::Suffix { from_float, byte_offset } => {
+                self.gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self._vertices));
+                self.gl.buffer_sub_data_with_i32_and_array_buffer_view(
+                    Gl::ARRAY_BUFFER,
+                    byte_offset,
+                    &js_sys::Float32Array::from(&data[from_float..]),
+                );
+            }
+            UploadKind::DrawOnly => {}
+        }
         if self.gl.get_error() != Gl::NO_ERROR {
             return Err(err("WebGL2 rejected a terrain mesh update."));
         }
+        self.upload_plan.commit(plan)
+            .map_err(|error| err(&format!("Invalid WebGL2 mesh upload state: {error:?}")))?;
         self.count = count;
         Ok(())
     }
@@ -209,9 +235,13 @@ impl Renderer {
         }
     }
 
-    fn replace_mesh(&mut self, data: &[f32]) -> Result<(), JsValue> {
+    fn replace_mesh(
+        &mut self,
+        data: &[f32],
+        prefix: Option<LiveTerrainPrefix>,
+    ) -> Result<(), JsValue> {
         match self {
-            Self::WebGl(renderer) => renderer.replace_mesh(data),
+            Self::WebGl(renderer) => renderer.replace_mesh(data, prefix),
             Self::WebGpu {
                 upload: Some(upload),
                 count,
@@ -868,7 +898,7 @@ fn compose_live_mesh<'a>(
     entities: &[EntitySnapshot],
     desired_outline: Option<[i32; 3]>,
     hurt_id: Option<i32>,
-) -> Result<(&'a [f32], Option<i32>, Option<f32>), JsValue> {
+) -> Result<(&'a [f32], Option<i32>, Option<f32>, LiveTerrainPrefix), JsValue> {
     let (figures, tinted, head_angle) = live_entity_vertices(entities, hurt_id, state.visual_entities.as_ref())?;
     let outline = desired_outline
         .and_then(scene::placement_outline_vertices)
@@ -903,7 +933,10 @@ fn compose_live_mesh<'a>(
             || new_terrain.ok_or_else(|| err("missing changed terrain mesh")),
             &[figures.as_slice(), outline],
         )
-        .map(|vertices| (vertices, tinted, head_angle))
+        .map(|vertices| {
+            let prefix = TerrainPrefix { identity: key, floats: terrain_len };
+            (vertices, tinted, head_angle, prefix)
+        })
         .map_err(|e| err(&format!("invalid live preview mesh: {e:?}")))
 }
 
@@ -948,7 +981,7 @@ pub(crate) fn start_live_fixture(
             upload: Some(upload),
             count: 0,
         };
-        renderer.replace_mesh(mesh_cache.vertices())?;
+        renderer.replace_mesh(mesh_cache.vertices(), None)?;
         Some(renderer)
     } else {
         None
@@ -1538,8 +1571,8 @@ fn start(
                         past_destination,
                         requested_hurt.map(|actor| actor.id),
                     )
-                    .and_then(|(vertices, tinted, head_angle)| {
-                        renderer.replace_mesh(vertices)?;
+                    .and_then(|(vertices, tinted, head_angle, prefix)| {
+                        renderer.replace_mesh(vertices, Some(prefix))?;
                         rendered_hurt_id = tinted;
                         rendered_pickup_id = pickup_id;
                         rendered_head_yaw = head_angle;
