@@ -29,3 +29,23 @@ in order: Configuration, first column, then optional observation and
 wall collision. Use the exact port of this owned disposable process and
 the operator's existing authorization flag. A result from this backend
 does not establish official Mojang, Direct EaglerX, or gameplay parity.
+
+## Single Creative action
+
+The default fixture remains read-only. For exactly one Creative block break,
+start a fresh disposable process with the numeric port followed by
+`--one-shot-creative-test`. Use the same private loopback namespace with no
+egress; do not reuse an observation session or connect other players.
+
+From the Rust client directory, point the separate operator at that port:
+
+```sh
+node tests/local-wisp-creative-break-smoke.mjs --backend-port 25565 --authorize-one-creative-stone-break
+```
+
+The server expects one South-face break of the lower stone at `[8,1,8]`. Check
+the server output for exactly one `MIN_INTEROP_ONE_SHOT_BLOCK_AIR_OK`, with no
+`MIN_INTEROP_ONE_SHOT_BLOCK_AUDIT_FAILED`. The marker is emitted on the next
+server tick only if all 98,304 fixture cells still match the original world,
+except that the one stone is now air. The operator's browser report is a
+separate check and cannot substitute for the server's readback.
