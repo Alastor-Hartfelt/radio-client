@@ -142,7 +142,14 @@ try {
   } finally { await page.keyboard.up('w'); }
   assert.ok(session.peer.movement.length > 8 && session.peer.movement.every(s => Math.abs(s.y - 1) < 0.001),
     'camera moves by 0.35 blocks without altering any wire feet Y');
-  assert.deepEqual(session.masks, [1, 0, 0x20, 0x21, 0x20, 0, 1, 0]);
+  // Browser input completion is not a server receipt. Wait for the
+  // neutral report, then order all preceding reports through a heartbeat.
+  const expectedMasks = [1, 0, 0x20, 0x21, 0x20, 0, 1, 0];
+  await until(() => session.masks.length >= expectedMasks.length, 'final neutral keyboard report did not reach peer');
+  const replies = session.peer.keepAliveReplies;
+  session.peer.keepAlive();
+  await until(() => session.peer.keepAliveReplies === replies + 1, 'final input heartbeat fence missing');
+  assert.deepEqual([...session.masks], expectedMasks);
   assert.deepEqual(errors, []);
   session.socket.close(1000, 'crouch fixture complete');
   const abort = new AbortController();
