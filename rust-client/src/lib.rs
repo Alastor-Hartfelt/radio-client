@@ -24,6 +24,8 @@ mod browser_craft;
 mod status_web;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod loopback_fixture;
+#[cfg(any(target_arch = "wasm32", test))]
+mod direct_observer_policy;
 
 pub mod login;
 
