@@ -288,6 +288,7 @@ struct Controls {
     click_origin: Option<(i32, i32, i32, FixtureAction)>,
     action: Option<FixtureAction>,
     selection: Option<u8>,
+    jump_held: bool,
 }
 
 fn listen<E: JsCast + 'static>(
@@ -307,6 +308,7 @@ fn attach_controls(
     canvas: &HtmlCanvasElement,
     controls: &Rc<RefCell<Controls>>,
     interactive: bool,
+    jump_enabled: bool,
 ) -> Result<(), JsValue> {
     for (name, pressed) in [("keydown", true), ("keyup", false)] {
         let control = controls.clone();
@@ -314,6 +316,9 @@ fn attach_controls(
             let code = event.code();
             if matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
                 control.borrow_mut().input.key(&code, pressed);
+                event.prevent_default();
+            } else if jump_enabled && code == "Space" {
+                control.borrow_mut().jump_held = pressed;
                 event.prevent_default();
             } else if interactive && pressed && !event.repeat() {
                 if let [b'D', b'i', b'g', b'i', b't', digit @ b'1'..=b'9'] = code.as_bytes() {
@@ -332,6 +337,7 @@ fn attach_controls(
         control.click_origin = None;
         control.action = None;
         control.selection = None;
+        control.jump_held = false;
     })?;
 
     let control = controls.clone();
@@ -627,7 +633,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     let interactive = preview
         .as_ref()
         .is_some_and(|p| matches!(p.source, TerrainPreview::Live { .. }));
-    attach_controls(&canvas, &controls, interactive)?;
+    attach_controls(&canvas, &controls, interactive, false)?;
 
     let (mut terrain, mut camera) = match preview {
         Some(preview) => (Some(preview.source), preview.camera),
