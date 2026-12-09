@@ -663,6 +663,7 @@ fn retire_fixture(owner: &Rc<()>) {
     let _ = fixture.canvas.remove_attribute("data-entity-pickup-id");
     let _ = fixture.canvas.remove_attribute("data-entity-head-yaw");
     let _ = fixture.canvas.remove_attribute(FIXTURE_INPUT_MASK);
+    let _ = fixture.canvas.remove_attribute("data-preview-stance");
     if fixture.canvas.has_attribute("data-touch-active") {
         let _ = fixture.canvas.set_attribute("data-touch-active", "false");
     }
@@ -1333,7 +1334,7 @@ fn start(
                         .position
                         .iter()
                         .zip([camera.position[0],
-                            camera.position[1] + stance.eye_height() - EYE_HEIGHT,
+                            camera.position[1] + (stance.eye_height() - EYE_HEIGHT),
                             camera.position[2]])
                         .map(|(x, y)| (*x - f64::from(y)).powi(2))
                         .sum::<f64>()
