@@ -122,7 +122,7 @@ function dimension(body, spawn) {
   next(); // Dimension type registry index.
   return name();
 }
-function wireAudit() {
+export function wireAudit() {
   let incoming = Buffer.alloc(0), outgoing = Buffer.alloc(0);
   let bytesIn = 0, bytesOut = 0, frameNumber = 0, threshold = null, phase = 'login';
   const epochs = [];
@@ -131,7 +131,7 @@ function wireAudit() {
   function begin(body, spawn) {
     assert.equal(dimension(body, spawn), worlds[epochs.length], 'unexpected realm ordering');
     assert.ok(epochs.length < 3 && (!current() || current().ready === 1));
-    epochs.push({ reason: 0, feet: 0, batches: 0, waiting: [], corrections: 0, echo: 0, ready: 0,
+    epochs.push({ reason: 0, feet: 0, batches: 0, waiting: [], teleportIds: new Set(), corrections: 0, echo: 0, ready: 0,
       motion: [], keepalive: 0 });
   }
   function receive(frame) {
@@ -167,8 +167,9 @@ function wireAudit() {
       const [x, y, z] = [0, 8, 16].map(i => body.readDoubleBE(offset + i));
       assert.ok(near(x, 8.5) && near(y, 1) && near(z, 12.5));
       assert.equal(body.readUInt32BE(offset + 56) & 7, 0);
+      assert.ok(!epoch.teleportIds.has(teleport));
+      epoch.teleportIds.add(teleport);
       ++epoch.corrections;
-      assert.ok(!epoch.waiting.some(packet => packet.teleport === teleport));
       epoch.waiting.push({ teleport, ack: false, x, y, z });
     }
   }
