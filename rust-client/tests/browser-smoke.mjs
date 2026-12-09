@@ -41,7 +41,10 @@ try {
       const device = {
         pushErrorScope() {}, popErrorScope: async () => null, createShaderModule: () => ({}),
         createRenderPipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
-        createBuffer: () => ({}), createBindGroup: () => ({}), queue: { writeBuffer() {} }, destroy() {},
+        createBuffer: () => ({ destroy() {} }), createBindGroup: () => ({}),
+        queue: { writeBuffer() {} }, destroy() {},
+        addEventListener() {}, removeEventListener() {}, lost: new Promise(() => {}),
+        limits: { maxBufferSize: 32 * 1024 * 1024, maxTextureDimension2D: 4096 },
       };
       Object.defineProperty(navigator, 'gpu', { value: {
         requestAdapter: async () => ({ requestDevice: async () => device }),
@@ -51,7 +54,7 @@ try {
       HTMLCanvasElement.prototype.getContext = function (kind, ...args) {
         if (kind !== 'webgpu') return getContext.call(this, kind, ...args);
         globalThis.claimedGpuCanvas = this;
-        return { configure() { throw new Error('fixture WebGPU context configuration failed'); } };
+        return { configure() { throw new Error('fixture WebGPU context configuration failed'); }, unconfigure() {} };
       };
     });
   }
