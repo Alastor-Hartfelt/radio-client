@@ -27,12 +27,15 @@ const borderLerp = Buffer.from('5940500000000000004048000000000000c413', 'hex');
 const borderSize = Buffer.from('5a4048000000000000', 'hex');
 const borderWarnDelay = Buffer.from('5b0f', 'hex');
 const borderWarnDistance = Buffer.from('5cac02', 'hex');
+// Initial tracked vehicle pairing and an explicit empty passenger list.
+const pairPassengers = Buffer.from([0x6b, 0xac, 2, 2, 23, 0xad, 2]);
+const clearPassengers = Buffer.from([0x6b, 0xac, 2, 0]);
 const truncatedCommands = Buffer.from([0x10, 1]); // Declares a node; then abruptly ends.
 
 export function expectedMetadata(path) {
   assert.ok(path === playMetadataPath || path === malformedMetadataPath);
   return (path === playMetadataPath ? [commands, playerInfo, playerRemove, recipes, updateEffect, removeEffect, turnHead, setMotion,
-    initializeBorder, borderCenter, borderLerp, borderSize, borderWarnDelay, borderWarnDistance] : [truncatedCommands])
+    initializeBorder, borderCenter, borderLerp, borderSize, borderWarnDelay, borderWarnDistance, pairPassengers, clearPassengers] : [truncatedCommands])
     .map(frame => Buffer.from(frame));
 }
 
@@ -102,7 +105,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     peer.sendMetadata();
     assert.deepEqual(sent.slice(before), expectedMetadata(playMetadataPath));
     peer.releaseTerrain();
-    assert.deepEqual(peer.metadataEvents, [0x10, 0x46, 0x45, 0x85, 0x84, 0x4e, 0x53, 0x65, 0x2b, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x2d]);
+    assert.deepEqual(peer.metadataEvents, [0x10, 0x46, 0x45, 0x85, 0x84, 0x4e, 0x53, 0x65, 0x2b, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x6b, 0x6b, 0x2d]);
     assert.equal(sent.at(-1)[0], 0x2d);
     assert.throws(() => peer.receive(Buffer.from([0x06]), true), /unexpected extra/);
   });
