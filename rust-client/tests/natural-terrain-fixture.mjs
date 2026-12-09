@@ -7,15 +7,18 @@ import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 import { WebSocketServer } from 'ws';
 import {
-  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath, netherTerrainPath,
+  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath, netherTerrainPath, masonryTerrainPath, woodTerrainPath,
 } from './natural-terrain-peer.mjs';
 
 const host = '127.0.0.1';
-const ore = process.argv.includes('--ore');
-const nether = process.argv.includes('--nether');
-assert.ok(!(ore && nether));
-const kind = ore ? 'ore' : nether ? 'nether' : 'natural';
-const routePath = ore ? oreTerrainPath : nether ? netherTerrainPath : naturalTerrainPath;
+const routes = { natural: naturalTerrainPath, ore: oreTerrainPath, nether: netherTerrainPath,
+  masonry: masonryTerrainPath, wood: woodTerrainPath };
+const selected = Object.keys(routes).filter(key => process.argv.includes('--' + key));
+assert.ok(selected.length <= 1);
+const kind = selected[0] ?? 'natural';
+const ore = kind === 'ore';
+const nether = kind === 'nether';
+const routePath = routes[kind];
 const js = '/pkg/radio_rust_web.js';
 const wasm = '/pkg/radio_rust_web_bg.wasm';
 const site = createServer(async ({ url }, res) => {
@@ -68,7 +71,11 @@ function assertMaterialPixels(png) {
     ? { iron: [124, 94, 81], deepIron: [92, 68, 64], diamond: [69, 131, 137], deepDiamond: [51, 94, 105] }
     : nether
       ? { netherrack: [118, 54, 54], soulSoil: [79, 56, 41], basalt: [54, 62, 73], smoothBasalt: [97, 101, 114] }
-      : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
+      : kind === 'masonry'
+        ? { cobble: [90, 96, 105], mossy: [64, 83, 49], brick: [128, 109, 86], smooth: [143, 146, 152] }
+        : kind === 'wood'
+          ? { jungle: [120, 84, 56], cherry: [68, 41, 56], mangrove: [66, 53, 41], pale: [152, 148, 141] }
+          : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
   const hits = Object.fromEntries(Object.keys(expected).map(name => [name, 0]));
   let placeholder = 0;
   for (let i = 0; i < png.data.length; i += 4) {
@@ -196,7 +203,9 @@ try {
     ? 'Chromium/WASM verified strict iron and diamond ore pixels for stone and deepslate, collision, and passage after authoritative air updates.'
     : nether
       ? 'Chromium/WASM verified strict netherrack, soul soil, basalt and smooth basalt pixels, collision and authoritative passage.'
-      : 'Chromium/WASM WebGL2 verified strict sand, gravel, clay and diorite pixels, clay collision, and one-column remeshing plus passage after authoritative air updates.');
+      : kind === 'masonry' || kind === 'wood'
+        ? `Chromium/WASM WebGL2 verified strict ${kind} proxy pixels, full wall collision, and passage after authoritative air updates.`
+        : 'Chromium/WASM WebGL2 verified strict sand, gravel, clay and diorite pixels, clay collision, and one-column remeshing plus passage after authoritative air updates.');
 } finally {
   await browser?.close();
   for (const ws of relay.clients) ws.terminate();
