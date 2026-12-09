@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { formatPreviewSizes, previewSizes } from '../scripts/preview-size.mjs';
-import { formatLocalPlaySizes, localPlaySizes } from '../scripts/report-preview-size.mjs';
+import { formatLocalPlaySizes, localPlaySizes, formatLocalCraftSizes, localCraftSizes } from '../scripts/report-preview-size.mjs';
 
 async function makePackage(t) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'radio-preview-size-'));
@@ -120,4 +120,22 @@ test('local join accounts for the shared renderer on a separate conditional path
   });
   assert.match(formatLocalPlaySizes(local), /shared, conditional/);
   assert.match(formatLocalPlaySizes(local), /if not cached/);
+});
+
+test('optional crafting files have their own size and cannot load from normal startup', async t => {
+  const site = await makePackage(t);
+  await makeLocalPlay(site);
+  const html = new URL('local-craft.html', site);
+  const main = new URL('local-craft.js', site);
+  await writeFile(html, localHTML);
+  await writeFile(main, localJS);
+  await assert.rejects(localCraftSizes(site), /must load its own local-craft.js module/);
+  await writeFile(html, localHTML.replace('local-play.js', 'local-craft.js'));
+  const result = await localCraftSizes(site);
+  assert.deepEqual(result.assets.map(a => a.name), ['local-craft.html', 'local-craft.js']);
+  assert.match(formatLocalCraftSizes(result), /local crafting assets/);
+  assert.equal(result.renderer, null);
+  await writeFile(new URL('index.html', site), '<link rel="prefetch" href="./local-craft.html">');
+  await assert.rejects(localPlaySizes(site), /must not be referenced by startup source/);
+  await assert.rejects(localCraftSizes(site), /must not be referenced by startup source/);
 });

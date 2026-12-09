@@ -3,10 +3,9 @@ import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { conditionalAssets, formatPreviewSizes, previewSizes, startupAssets } from './preview-size.mjs';
 
-const localPlayAssets = Object.freeze(['local-play.html', 'local-play.js']);
 const previewSources = [...startupAssets, ...conditionalAssets].filter(name => /\.(?:html|js)$/.test(name));
 const MAX_SOURCE_BYTES = 512 * 1024;
-const addonReference = /\blocal-play\.(?:js|html)\b/i;
+const addonReference = /\blocal-(?:play|craft)\.(?:js|html)\b/i;
 
 async function source(base, name) {
   const url = new URL(name, base);
@@ -21,23 +20,28 @@ async function source(base, name) {
 
 // Fixed names and literal references only, not a general JS/HTML parser.
 // The packaged browser suite verifies actual default-page network behavior.
-export async function localPlaySizes(site) {
+export const localPlaySizes = site => localAddonSizes(site, 'local-play');
+export const localCraftSizes = site => localAddonSizes(site, 'local-craft');
+
+async function localAddonSizes(site, stem) {
   const base = new URL('./', site);
-  if (base.protocol !== 'file:') throw new TypeError('Local play size requires a local package');
+  if (base.protocol !== 'file:') throw new TypeError('Local add-on size requires a local package');
   for (const name of previewSources) {
     if (addonReference.test((await source(base, name)).toString('utf8')))
-      throw new Error(`Standalone local play must not be referenced by startup source: ${name}`);
+      throw new Error(`Standalone test pages must not be referenced by startup source: ${name}`);
   }
-  const files = await Promise.all(localPlayAssets.map(name => source(base, name)));
+  const localAssets = [stem + '.html', stem + '.js'];
+  const files = await Promise.all(localAssets.map(name => source(base, name)));
   const [html, module] = files.map(bytes => bytes.toString('utf8'));
   if (![...html.matchAll(/<script\b([^>]*)>/gi)].some(([, attributes]) =>
     /(?:^|\s)type\s*=\s*["']module["']/i.test(attributes)
-      && /(?:^|\s)src\s*=\s*["'](?:\.\/|\/)?local-play\.js["']/i.test(attributes)))
-    throw new Error('Standalone local-play.html must load its own local-play.js module');
+      && (/(?:^|\s)src\s*=\s*["'](?:\.\/|\/)?(local-(?:play|craft)\.js)["']/i.exec(attributes)?.[1]
+        === localAssets[1])))
+    throw new Error(`Standalone ${localAssets[0]} must load its own ${localAssets[1]} module`);
   if (!/\bimport\s*\(\s*["'](?:\.\/|\/)?pkg\/radio_rust_web\.js["']\s*\)/.test(module))
-    throw new Error('Standalone local-play.js must reference the packaged shared Wasm glue');
+    throw new Error(`Standalone ${localAssets[1]} must reference the packaged shared Wasm glue`);
   const assets = files.map((bytes, i) => ({
-    name: localPlayAssets[i], raw: bytes.length, gzip: gzipSync(bytes, { level: 9 }).length,
+    name: localAssets[i], raw: bytes.length, gzip: gzipSync(bytes, { level: 9 }).length,
   }));
   const total = assets.reduce((sum, asset) => ({
     raw: sum.raw + asset.raw, gzip: sum.gzip + asset.gzip,
@@ -57,10 +61,13 @@ export async function localPlaySizes(site) {
   return { assets, total, renderer, withRenderer };
 }
 
-export function formatLocalPlaySizes({ assets, total, renderer, withRenderer }) {
+export const formatLocalPlaySizes = sizes => formatLocalAddonSizes('local play', sizes);
+export const formatLocalCraftSizes = sizes => formatLocalAddonSizes('local crafting', sizes);
+
+function formatLocalAddonSizes(title, { assets, total, renderer, withRenderer }) {
   const row = (name, { raw, gzip }) => `| ${name} | ${raw} | ${gzip} |`;
   return [
-    '### Standalone opt-in local play assets (not preview startup)',
+    `### Standalone opt-in ${title} assets (not preview startup)`,
     '',
     '| Asset | Raw bytes | Estimated gzip-9 bytes |',
     '| --- | ---: | ---: |',
@@ -78,6 +85,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   const report = [
     formatPreviewSizes(await previewSizes(site)),
     formatLocalPlaySizes(await localPlaySizes(site)),
+    formatLocalCraftSizes(await localCraftSizes(site)),
   ].join('\n\n');
   console.log(report);
   const summary = process.env.GITHUB_STEP_SUMMARY;
