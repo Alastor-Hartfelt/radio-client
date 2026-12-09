@@ -2166,4 +2166,35 @@ mod tests {
             assert!(state.take_combat_observations().is_empty());
         }
     }
+
+    #[test]
+    fn validated_server_presentation_packets_never_modify_play_state() {
+        let mut state = swap_fixture_session();
+        let prior_status = state.status_snapshot();
+        let prior_position = state.play_entry().unwrap().position;
+        state.take_scene_updates();
+
+        // Objective Test (integer), sidebar assignment, score, and reset.
+        let objective: &[u8] = &[0x6a, 1, b'v', 0, 8, 0, 4, b'T', b'e', b's', b't', 0, 0];
+        let display: &[u8] = &[0x62, 1, 1, b'v'];
+        let score: &[u8] = &[0x6e, 1, b'k', 1, b'v', 7, 0, 0];
+        let reset: &[u8] = &[0x4f, 1, b'k', 1, 1, b'v'];
+        let member: &[u8] = &[0x6d, 1, b't', 3, 1, 1, b'k'];
+        let mut boss = vec![0x09];
+        boss.extend([0x24; 16]);
+        // Even effect flags are validated as metadata, not acted upon.
+        boss.extend([0, 8, 0, 1, b'B', 0x3f, 0, 0, 0, 2, 0, 7]);
+
+        for body in [objective, display, score, reset, member, &boss] {
+            let input = state.encode_body(body).unwrap();
+            let result = state.step(&input).unwrap();
+            assert_eq!(result.consumed, input.len());
+            assert!(result.send.is_empty());
+            assert_eq!(state.phase, Phase::Play);
+            assert_eq!(state.status_snapshot(), prior_status);
+            assert_eq!(state.play_entry().unwrap().position, prior_position);
+            assert!(state.take_scene_updates().is_empty());
+            assert!(state.take_combat_observations().is_empty());
+        }
+    }
 }
