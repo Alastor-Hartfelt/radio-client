@@ -331,9 +331,14 @@ enum FixtureTableAcquisition {
 enum FixtureDoorUse {
     #[default]
     Disabled,
-    Available,
+    Available(DoorHandSource),
     Pending(DoorUseAttempt),
     Terminal,
+}
+
+enum DoorHandSource {
+    LegacyEditable,
+    VerifiedReadonly,
 }
 
 struct DoorUseAttempt {
@@ -953,21 +958,50 @@ impl OfflineSession {
         if self.phase != Phase::Fresh || !matches!(self.fixture_door, FixtureDoorUse::Disabled) {
             return Err(SessionError::WrongPhase);
         }
-        self.fixture_door = FixtureDoorUse::Available;
+        self.fixture_door = FixtureDoorUse::Available(DoorHandSource::LegacyEditable);
+        Ok(())
+    }
+
+    /// Only the named Direct door profile opts into this exact combination.
+    /// Prevalidate all components so a rejected arm leaves none armed.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_door_use_readonly_chat(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh
+            || !matches!(self.fixture_door, FixtureDoorUse::Disabled)
+            || self.fixture_system_chat.is_some()
+            || self.fixture_sidebar.is_some()
+            || self.fixture_pickup
+            || self.fixture_head_yaw.is_some()
+            || self.fixture_mining.enabled
+        {
+            return Err(SessionError::WrongPhase);
+        }
+        self.arm_fixture_readonly_inventory()?;
+        self.fixture_system_chat = Some(FixtureSystemChat::default());
+        self.fixture_door = FixtureDoorUse::Available(DoorHandSource::VerifiedReadonly);
         Ok(())
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn fixture_door_use_ready(&self) -> bool {
+        let empty = match self.fixture_door {
+            FixtureDoorUse::Available(DoorHandSource::LegacyEditable) => {
+                self.readonly_inventory.is_none()
+                    && self.fixture_mining.menu_snapshot_seen
+                    && self.inventory.held().is_none()
+            }
+            FixtureDoorUse::Available(DoorHandSource::VerifiedReadonly) => self
+                .readonly_inventory
+                .as_ref()
+                .is_some_and(ReadonlyInventory::verified_selected_empty),
+            _ => false,
+        };
         self.phase == Phase::Play
-            && matches!(self.fixture_door, FixtureDoorUse::Available)
             && !self.bundle_open()
             && self.player_load.anchor.is_some()
             && self.scene_updates.is_empty()
-            && self.readonly_inventory.is_none()
             && !self.fixture_menu_unsafe
-            && self.fixture_mining.menu_snapshot_seen
-            && self.inventory.held().is_none()
+            && empty
             && self.interactions.idle()
     }
 
