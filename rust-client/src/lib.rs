@@ -86,3 +86,5 @@ pub mod play_liveness;
 pub mod entity_target;
 
 pub mod entity_registry;
+
+pub mod entity_interaction;
