@@ -88,9 +88,10 @@ try {
   }
   const end = () => client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   async function close(session) {
+    assert.deepEqual(errors, [], "peer rejected a touch packet before close");
     session.socket.close(1000, 'touch fixture complete');
     assert.deepEqual(await page.evaluate(() => globalThis.touchResult),
-      { ok: 'Synthetic direct EaglerX interactive session completed' });
+      { ok: 'Synthetic direct EaglerX interactive session completed' }, errors.map(error => error.message).join("; "));
     await eventually(() => session.peer.closed?.code === 1000);
   }
 
@@ -105,10 +106,12 @@ try {
   await press(forwardButton);
   try {
     await eventually(() => forward.peer.forwardSamples.some(sample => sample.z < 11.25 && sample.z > 9.0));
+    // Arm the peer before dispatch: the browser can flush its final coherent
+    // pose before the CDP touchEnd command resolves on slower runners.
+    forward.peer.releaseForward();
   } finally {
     await end();
   }
-  forward.peer.releaseForward();
   await page.evaluate(() => new Promise(resolve => {
     const positions = [];
     const collect = () => {
