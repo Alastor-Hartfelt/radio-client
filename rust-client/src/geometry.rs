@@ -29,12 +29,37 @@ const LEAF_WIDTH: f32 = 1.0 / 4.0;
 pub(crate) fn quad_count(face: &impl Quad) -> usize {
     match face.surface() {
         FaceSurface::Opaque => 1,
-        FaceSurface::GlassFrame | FaceSurface::LeafCutout => 4,
+        FaceSurface::GlassFrame | FaceSurface::LeafCutout | FaceSurface::CrossedPlant => 4,
     }
 }
 
 pub(crate) fn visit_quad_vertices(quad: &impl Quad, mut visit: impl FnMut(Vertex)) {
     let f = quad.face();
+    if quad.surface() == FaceSurface::CrossedPlant {
+        let [min_y, max_y] = quad.y_span();
+        let [dx, dz] = quad.plant_offset();
+        // Original asset-free tapered blades rather than a filled unit cube.
+        // Two crossed planes, explicitly double-sided for existing culling.
+        const DIAGONAL: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        for (slope, normal) in [(1.0_f32, [-DIAGONAL, 0.0, DIAGONAL]), (-1.0, [DIAGONAL, 0.0, DIAGONAL])] {
+            let point = |u: f32, y: f32| [0.5 + u + dx, y, 0.5 + slope * u + dz];
+            let corners = [point(-0.38, min_y), point(0.38, min_y),
+                point(0.14, max_y), point(-0.14, max_y)];
+            for (winding, face_normal) in [
+                ([0, 1, 2, 0, 2, 3], normal),
+                ([0, 2, 1, 0, 3, 2], normal.map(|axis| -axis)),
+            ] {
+                for i in winding {
+                    visit(Vertex {
+                        position: std::array::from_fn(|axis| f.position[axis] as f32 + corners[i][axis]),
+                        normal: face_normal,
+                        state: f.state,
+                    });
+                }
+            }
+        }
+        return;
+    }
     let d = f.direction as usize;
     let Some(corners) = CORNERS.get(d) else { return; };
     let [min_y, max_y] = quad.y_span();
@@ -55,6 +80,7 @@ pub(crate) fn visit_quad_vertices(quad: &impl Quad, mut visit: impl FnMut(Vertex
         }
         FaceSurface::GlassFrame => FRAME_WIDTH,
         FaceSurface::LeafCutout => LEAF_WIDTH,
+        FaceSurface::CrossedPlant => unreachable!("crossed geometry handled separately"),
     };
     let inner = 1.0 - width;
     // Four disjoint strips; opposed strips own the corners once. Their
@@ -87,6 +113,31 @@ pub fn triangles(faces: &[impl Quad]) -> Vec<Vertex> {
 mod tests {
     use super::*;
     use crate::mesh::Face;
+    #[test]
+    fn crossed_proxy_emits_four_well_wound_quads_with_signed_offset_and_height() {
+        struct Plant;
+        impl Quad for Plant {
+            fn face(&self) -> Face { Face { position: [-2, -1, 8], direction: 0, state: 52 } }
+            fn y_span(&self) -> [f32; 2] { [0.0, 0.5] }
+            fn surface(&self) -> FaceSurface { FaceSurface::CrossedPlant }
+            fn plant_offset(&self) -> [f32; 2] { [0.125, -0.25] }
+        }
+        let vertices = triangles(&[Plant]);
+        assert_eq!(vertices.len(), 24);
+        assert_eq!(vertices.len(), quad_count(&Plant) * 6);
+        for tri in vertices.chunks_exact(3) {
+            let [a, b, c] = [tri[0].position, tri[1].position, tri[2].position];
+            let ab: [f32; 3] = std::array::from_fn(|i| b[i] - a[i]);
+            let ac: [f32; 3] = std::array::from_fn(|i| c[i] - a[i]);
+            let cross = [ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
+            assert!(cross.into_iter().zip(tri[0].normal).map(|(x, y)| x*y).sum::<f32>() > 0.0);
+            assert!(tri.iter().all(|vertex| vertex.state == 52 && (-1.0..=-0.5).contains(&vertex.position[1])));
+        }
+        assert!(vertices.iter().any(|v| v.position[2] < 8.0));
+        assert!(vertices.iter().all(|v| v.position[0] > -2.0));
+    }
+
     #[test]
     fn leaf_cutout_has_three_quarters_coverage_with_no_extra_quad_budget() {
         struct Leaf;

@@ -44,6 +44,7 @@ pub enum FaceSurface {
     Opaque,
     GlassFrame,
     LeafCutout,
+    CrossedPlant,
 }
 
 impl FaceSurface {
@@ -56,6 +57,8 @@ pub trait Quad {
     fn face(&self) -> Face;
     fn y_span(&self) -> [f32; 2];
     fn surface(&self) -> FaceSurface { FaceSurface::Opaque }
+    /// Render-only local X/Z shift; default keeps all existing voxel surfaces.
+    fn plant_offset(&self) -> [f32; 2] { [0.0; 2] }
 }
 
 impl Quad for Face {
