@@ -4,7 +4,10 @@
 //! -> ClientboundRecipeBookAddPacket and the notification/highlight flag bits.
 //! Wire layout: mc26-data v0.262.2 packet_schema.json and registries.json.
 //! No recipe data is retained or used to advertise crafting support.
-use crate::protocol::{decode_varint, DecodeError};
+use crate::{
+    network_nbt,
+    protocol::{decode_varint, DecodeError},
+};
 use std::collections::BTreeSet;
 
 pub const CLIENTBOUND_PLAY: i32 = 0x85;
@@ -24,6 +27,8 @@ const MAX_COMPONENT_ID: i32 = 110;
 const MAX_RECIPE_GRID_SIDE: usize = 16;
 const MAX_INGREDIENTS: usize = MAX_RECIPE_GRID_SIDE * MAX_RECIPE_GRID_SIDE;
 const RECIPE_CATEGORY_COUNT: i32 = 13;
+const MAX_TRIM_PATTERN_REFERENCE: i32 = 4096;
+const MAX_TRIM_TEXT_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecipeSyncError {
@@ -47,13 +52,14 @@ pub enum RecipeSyncError {
     UnknownRecipeCategory,
     InvalidRecipeFlags,
     InvalidFurnaceFields,
+    InvalidTrimPattern,
     TrailingBytes,
 }
 
 /// Validate the payload after separating its packet ID, then discard the fields.
 /// Includes component-free or removal-only stack displays and bounded composites.
-/// Smithing-trim displays and component additions are not decoded; neither is
-/// length-delimited in a way that allows their payload to be safely skipped.
+/// Component additions are not decoded and cannot be safely skipped in this
+/// unlength-prefixed format. Trim patterns are structurally validated only.
 pub fn validate_update_recipes(payload: &[u8]) -> Result<(), RecipeSyncError> {
     use RecipeSyncError::*;
     if payload.len() > MAX_BYTES {
@@ -91,7 +97,7 @@ pub fn validate_update_recipes(payload: &[u8]) -> Result<(), RecipeSyncError> {
 /// Validates a full unlocked Recipe Book Add packet, including its replace
 /// flag. No saved recipe progress, toast, highlight, or craft result is kept.
 /// SlotDisplay support is shared with Update Recipes: unknown unframed
-/// component additions and smithing-trim displays remain fail-closed.
+/// stack component additions remain fail-closed.
 pub fn discard_recipe_book_add(payload: &[u8]) -> Result<(), RecipeSyncError> {
     use RecipeSyncError::*;
     if payload.len() > MAX_BYTES {
@@ -276,6 +282,11 @@ impl<'a> Reader<'a> {
                 self.display(depth + 1)?;
                 self.display(depth + 1)?;
             } // dyed, with_remainder
+            8 => {
+                self.display(depth + 1)?; // Base
+                self.display(depth + 1)?; // Trim material
+                self.trim_pattern()?;
+            }
             10 => {
                 for _ in 0..self.count(MAX_COMPOSITE_CHILDREN)? {
                     self.display(depth + 1)?;
@@ -283,6 +294,36 @@ impl<'a> Reader<'a> {
             }
             id => return Err(UnsupportedDisplay(id)),
         }
+        Ok(())
+    }
+    fn trim_pattern(&mut self) -> Result<(), RecipeSyncError> {
+        use RecipeSyncError::*;
+        // Mojang 26.2 SlotDisplay$SmithingTrimDemoSlotDisplay composes base,
+        // material, and TrimPattern.STREAM_CODEC. ByteBufCodecs.holder encodes
+        // 0 = inline, positive = dynamic registry index + 1. We do not use or
+        // resolve the dynamic reference for any behavior.
+        match self.varint()? {
+            1..=MAX_TRIM_PATTERN_REFERENCE => return Ok(()),
+            0 => {}
+            _ => return Err(InvalidTrimPattern),
+        }
+        // TrimPattern.DIRECT_STREAM_CODEC: asset Identifier, Text, decal BOOL.
+        self.identifier()?;
+        let bounded = &self.bytes[..self.bytes.len().min(MAX_TRIM_TEXT_BYTES)];
+        if bounded.is_empty() {
+            return Err(Truncated);
+        }
+        if !matches!(bounded.first(), Some(8..=10)) {
+            return Err(InvalidTrimPattern);
+        }
+        let (_, consumed) = network_nbt::decode_prefix(bounded).map_err(|err| match err {
+            network_nbt::NbtError::Incomplete if self.bytes.len() <= MAX_TRIM_TEXT_BYTES => {
+                Truncated
+            }
+            _ => InvalidTrimPattern,
+        })?;
+        self.take(consumed)?;
+        self.byte()?; // Vanilla BOOL: nonzero means true.
         Ok(())
     }
     fn stack(&mut self) -> Result<(), RecipeSyncError> {
@@ -363,10 +404,7 @@ mod tests {
     #[test]
     fn rejects_unhandled_shapes_and_bad_ids() {
         use RecipeSyncError::*;
-        assert_eq!(
-            validate_update_recipes(&[0, 1, 2, 1, 8, 0]),
-            Err(UnsupportedDisplay(8))
-        );
+        assert_eq!(validate_update_recipes(&[0, 1, 2, 1, 8, 0]), Err(Truncated));
         assert_eq!(
             validate_update_recipes(&[0, 1, 2, 1, 11]),
             Err(UnsupportedDisplay(11))
@@ -504,13 +542,135 @@ mod recipe_book_add_tests {
         }
     }
 
+    fn tag(display: &mut Vec<u8>, name: &[u8]) {
+        display.extend([6, name.len() as u8]);
+        display.extend_from_slice(name);
+    }
+
+    // Stock display values independently checked in SHA-1 verified Mojang jar:
+    // data/minecraft/recipe/{iron_pickaxe,brick,coast_armor_trim_smithing_template_smithing_trim}.json,
+    // ShapedRecipe.display, AbstractCookingRecipe.display and SmithingTrimRecipe.display.
+    // Display IDs, optional requirements and flags are a synthetic Book envelope.
+    fn stock_shaped_pickaxe() -> Vec<u8> {
+        let mut display = vec![1, 3, 3, 9];
+        for _ in 0..3 {
+            tag(&mut display, b"minecraft:iron_tool_materials");
+        }
+        for _ in 0..2 {
+            // A direct singleton Ingredient becomes a Composite containing Item.
+            display.extend([0, 10, 1, 4, 0xce, 7, 0]); // Empty, stick 974, empty.
+        }
+        display.extend([5, 0xc1, 7, 1, 0, 0, 4, 0xe8, 2]); // Pickaxe 961, table 360.
+        display
+    }
+
+    fn stock_furnace_brick() -> Vec<u8> {
+        let mut display = vec![
+            2, 10, 1, 4, 0x9f, 8, 1, // Clay ball 1055, any fuel.
+            5, 0x9e, 8, 1, 0, 0, 4, 0xea, 2, // Brick 1054, furnace 362.
+            0xc8, 1, // Default smelting duration 200 ticks.
+        ];
+        display.extend(0.3f32.to_be_bytes());
+        display
+    }
+
+    fn coast_trim_book(inline_pattern: bool) -> Vec<u8> {
+        let mut display = vec![4, 10, 1, 4, 0xb5, 11]; // Smithing, template item 1461.
+        tag(&mut display, b"minecraft:trimmable_armor");
+        tag(&mut display, b"minecraft:trim_materials");
+        display.push(8);
+        tag(&mut display, b"minecraft:trimmable_armor");
+        tag(&mut display, b"minecraft:trim_materials");
+        if inline_pattern {
+            display.extend([0, 15]); // Inline TrimPattern, asset.
+            display.extend(b"minecraft:coast");
+            // The stock description is a translate component, not a flattened string.
+            display.extend([10, 8, 0, 9]);
+            display.extend(b"translate");
+            let description = b"trim_pattern.minecraft.coast";
+            display.extend((description.len() as u16).to_be_bytes());
+            display.extend(description);
+            display.extend([0, 0]); // End compound, decal=false.
+        } else {
+            display.push(1); // Structural dynamic-reference fixture, not stock Coast ID.
+        }
+        display.extend([4, 0xef, 10]); // Smithing table 1391.
+        display
+    }
+
+    #[test]
+    fn accepts_mixed_stock_shaped_and_furnace_and_trim_displays_through_play() {
+        let displays = [
+            stock_shaped_pickaxe(),
+            stock_furnace_brick(),
+            coast_trim_book(true),
+        ];
+        let mut body = vec![3];
+        for (index, display) in displays.iter().enumerate() {
+            body.push(7 + index as u8);
+            body.extend(display);
+            body.extend([0, [2, 6, 11][index], 0, 0]);
+        }
+        body.push(1);
+        assert_eq!(discard_recipe_book_add(&body), Ok(()));
+        assert_eq!(
+            crate::play::decode_clientbound_packet(0x4a, &body),
+            Ok(crate::play::PlayPacket::IgnoredMetadata)
+        );
+        for cut in 0..body.len() {
+            assert_eq!(
+                discard_recipe_book_add(&body[..cut]),
+                Err(RecipeSyncError::Truncated),
+                "cut {cut}"
+            );
+        }
+        body.push(0);
+        assert_eq!(
+            discard_recipe_book_add(&body),
+            Err(RecipeSyncError::TrailingBytes)
+        );
+    }
+
+    #[test]
+    fn trim_holder_grammar_is_bounded_and_non_executing() {
+        use RecipeSyncError::*;
+        assert_eq!(
+            discard_recipe_book_add(&packet_with_display(&coast_trim_book(false))),
+            Ok(())
+        );
+        let reader = |bytes| Reader {
+            bytes,
+            nodes: MAX_DISPLAY_NODES,
+        };
+        assert_eq!(reader(&[8, 0, 1, 1]).display(1), Ok(()));
+        assert_eq!(
+            reader(&[8, 0, 1, 0x81, 0x20]).display(1),
+            Err(InvalidTrimPattern)
+        ); // 4097
+        assert_eq!(
+            reader(&[8, 0, 1, 0, 1, b'a', 3]).display(1),
+            Err(InvalidTrimPattern)
+        ); // bad NBT Text root
+        assert_eq!(
+            reader(&[8, 0, 1, 0, 1, b'a', 8, 0, 0]).display(1),
+            Err(Truncated)
+        ); // no decal bool
+        assert_eq!(
+            reader(&[8, 0, 0, 1]).display(MAX_DISPLAY_DEPTH),
+            Err(DisplayLimit)
+        );
+        let mut minimal_inline = reader(&[8, 0, 0, 0, 1, b'a', 8, 0, 0, 1, 0x5a]);
+        assert_eq!(minimal_inline.display(1), Ok(()));
+        assert_eq!(minimal_inline.bytes, &[0x5a], "exact tail alignment");
+    }
+
     #[test]
     fn fails_closed_for_unverified_or_malformed_data() {
         use RecipeSyncError::*;
         for (display, error) in [
             ([5].as_slice(), UnsupportedRecipeDisplay),
             (&[1, 2, 2, 3], InvalidRecipeGrid),
-            (&[4, 8], UnsupportedDisplay(8)),
+            (&[4, 11], UnsupportedDisplay(11)),
             (&[3, 5, 1, 1, 1, 0], UnsupportedComponentAdditions),
             (&[2, 0, 0, 0, 0, 1, 0x7f, 0xc0, 0, 0], InvalidFurnaceFields),
         ] {
