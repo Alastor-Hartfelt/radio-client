@@ -31,7 +31,10 @@ if (!isLocalDoorPage(location.href)) {
       if (renderer.dataset.state !== "ready" ||
           canvas.dataset.fixtureRenderActive !== "true" ||
           status.dataset.state !== "connecting") return;
-      show("active", "Local world ready. Aim at the closed door and right-click once.");
+      const touch = document.getElementById("fixture-touch-use-door") !== null;
+      show("active", touch
+        ? "Local world ready. Aim at the closed door and tap Use door once."
+        : "Local world ready. Aim at the closed door and right-click once.");
       if (document.activeElement === document.body || document.activeElement === join) {
         canvas.focus({ preventScroll: true });
       }
