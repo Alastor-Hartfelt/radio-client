@@ -272,7 +272,7 @@ pub fn terrain_vertices() -> Vec<f32> {
 
 #[wasm_bindgen]
 pub fn start_webgl() -> Result<(), JsValue> {
-    start(None, None)
+    start(None, None, None)
 }
 
 #[wasm_bindgen]
@@ -287,6 +287,7 @@ pub fn start_webgpu(draw: js_sys::Function, count: u32) -> Result<(), JsValue> {
             count,
         }),
         None,
+        None,
     )
 }
 
@@ -300,16 +301,35 @@ struct Controls {
     jump_held: bool,
 }
 
+struct EventListener {
+    target: EventTarget,
+    name: &'static str,
+    callback: Closure<dyn FnMut(JsValue)>,
+}
+
+impl Drop for EventListener {
+    fn drop(&mut self) {
+        let _ = self
+            .target
+            .remove_event_listener_with_callback(self.name, self.callback.as_ref().unchecked_ref());
+    }
+}
+
 fn listen<E: JsCast + 'static>(
+    listeners: &mut Vec<EventListener>,
     target: &EventTarget,
-    name: &str,
+    name: &'static str,
     mut listener: impl FnMut(E) + 'static,
 ) -> Result<(), JsValue> {
-    let closure = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
-        listener(value.unchecked_into::<E>())
+    let callback = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+        listener(value.unchecked_into::<E>());
     });
-    target.add_event_listener_with_callback(name, closure.as_ref().unchecked_ref())?;
-    closure.forget(); // Each listener is attached once for the page lifetime.
+    target.add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())?;
+    listeners.push(EventListener {
+        target: target.clone(),
+        name,
+        callback,
+    });
     Ok(())
 }
 
@@ -318,10 +338,11 @@ fn attach_controls(
     controls: &Rc<RefCell<Controls>>,
     interactive: bool,
     jump_enabled: bool,
+    listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
     for (name, pressed) in [("keydown", true), ("keyup", false)] {
         let control = controls.clone();
-        listen(canvas, name, move |event: KeyboardEvent| {
+        listen(listeners, canvas, name, move |event: KeyboardEvent| {
             let code = event.code();
             if matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
                 control.borrow_mut().input.key(&code, pressed);
@@ -339,7 +360,7 @@ fn attach_controls(
     }
 
     let control = controls.clone();
-    listen(canvas, "blur", move |_: Event| {
+    listen(listeners, canvas, "blur", move |_: Event| {
         let mut control = control.borrow_mut();
         control.input.clear();
         control.pointer = None;
@@ -351,57 +372,67 @@ fn attach_controls(
 
     let control = controls.clone();
     let target = canvas.clone();
-    listen(canvas, "pointerdown", move |event: PointerEvent| {
-        if !matches!(event.button(), 0 | 2) || control.borrow().pointer.is_some() {
-            return;
-        }
-        if event.button() == 2 && !interactive {
-            return;
-        }
-        let _ = target.focus();
-        let _ = target.set_pointer_capture(event.pointer_id());
-        let mut state = control.borrow_mut();
-        state.pointer = Some((event.pointer_id(), event.client_x(), event.client_y()));
-        if interactive {
-            let action = if event.button() == 0 {
-                FixtureAction::Break
-            } else {
-                FixtureAction::Use
-            };
-            state.click_origin = Some((
-                event.pointer_id(),
-                event.client_x(),
-                event.client_y(),
-                action,
-            ));
-        }
-        event.prevent_default();
-    })?;
+    listen(
+        listeners,
+        canvas,
+        "pointerdown",
+        move |event: PointerEvent| {
+            if !matches!(event.button(), 0 | 2) || control.borrow().pointer.is_some() {
+                return;
+            }
+            if event.button() == 2 && !interactive {
+                return;
+            }
+            let _ = target.focus();
+            let _ = target.set_pointer_capture(event.pointer_id());
+            let mut state = control.borrow_mut();
+            state.pointer = Some((event.pointer_id(), event.client_x(), event.client_y()));
+            if interactive {
+                let action = if event.button() == 0 {
+                    FixtureAction::Break
+                } else {
+                    FixtureAction::Use
+                };
+                state.click_origin = Some((
+                    event.pointer_id(),
+                    event.client_x(),
+                    event.client_y(),
+                    action,
+                ));
+            }
+            event.prevent_default();
+        },
+    )?;
 
     let control = controls.clone();
-    listen(canvas, "pointermove", move |event: PointerEvent| {
-        let mut state = control.borrow_mut();
-        if let Some((id, x, y)) = state.pointer {
-            if id == event.pointer_id() {
-                let (new_x, new_y) = (event.client_x(), event.client_y());
-                state.input.mouse_delta(
-                    f64::from(new_x) - f64::from(x),
-                    f64::from(new_y) - f64::from(y),
-                );
-                state.pointer = Some((id, new_x, new_y));
+    listen(
+        listeners,
+        canvas,
+        "pointermove",
+        move |event: PointerEvent| {
+            let mut state = control.borrow_mut();
+            if let Some((id, x, y)) = state.pointer {
+                if id == event.pointer_id() {
+                    let (new_x, new_y) = (event.client_x(), event.client_y());
+                    state.input.mouse_delta(
+                        f64::from(new_x) - f64::from(x),
+                        f64::from(new_y) - f64::from(y),
+                    );
+                    state.pointer = Some((id, new_x, new_y));
+                }
             }
-        }
-    })?;
+        },
+    )?;
 
     if interactive {
-        listen(canvas, "contextmenu", move |event: Event| {
+        listen(listeners, canvas, "contextmenu", move |event: Event| {
             event.prevent_default()
         })?;
     }
 
     for name in ["pointerup", "pointercancel", "lostpointercapture"] {
         let control = controls.clone();
-        listen(canvas, name, move |event: PointerEvent| {
+        listen(listeners, canvas, name, move |event: PointerEvent| {
             let mut state = control.borrow_mut();
             if state
                 .pointer
@@ -428,8 +459,106 @@ fn set_failed(status: &Element, message: &str) {
 }
 
 type Frame = Closure<dyn FnMut(f64)>;
+
+#[derive(Default)]
+struct DiagnosticNodes(Vec<Element>);
+impl Drop for DiagnosticNodes {
+    fn drop(&mut self) {
+        for node in &self.0 {
+            node.remove();
+        }
+    }
+}
+
+struct FixtureResources {
+    canvas: HtmlCanvasElement,
+    controls: Rc<RefCell<Controls>>,
+    audio: Option<(Element, Rc<RefCell<PreviewAudio>>)>,
+}
+
+struct RunningFrame {
+    owner: Rc<()>,
+    callback: Rc<Frame>,
+    pending: Option<i32>,
+    window: web_sys::Window,
+    listeners: Vec<EventListener>,
+    touch: Option<TouchControls>,
+    diagnostics: DiagnosticNodes,
+    fixture: Option<FixtureResources>,
+}
+
 thread_local! {
-    static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
+    static FRAME: RefCell<Option<RunningFrame>> = const { RefCell::new(None) };
+    static RETIRED_DEBUG: RefCell<Option<DiagnosticNodes>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct LiveFixtureHandle(Rc<()>);
+
+impl LiveFixtureHandle {
+    pub(crate) fn stop(&self) {
+        retire_fixture(&self.0);
+    }
+}
+
+impl Drop for LiveFixtureHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn frame_is_current(owner: &Rc<()>) -> bool {
+    FRAME.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|f| Rc::ptr_eq(&f.owner, owner))
+    })
+}
+
+fn retire_fixture(owner: &Rc<()>) {
+    let retired = FRAME.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|f| f.fixture.is_some() && Rc::ptr_eq(&f.owner, owner))
+        {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    let Some(mut retired) = retired else {
+        return;
+    };
+    if let Some(id) = retired.pending.take() {
+        let _ = retired.window.cancel_animation_frame(id);
+    }
+    retired.listeners.clear();
+    drop(retired.touch.take());
+    let fixture = retired.fixture.take().unwrap();
+    let controls = std::mem::take(&mut *fixture.controls.borrow_mut());
+    let _ = fixture
+        .canvas
+        .set_attribute("data-fixture-render-active", "false");
+    if fixture.canvas.has_attribute("data-touch-active") {
+        let _ = fixture.canvas.set_attribute("data-touch-active", "false");
+    }
+    if let Some((button, sink)) = fixture.audio {
+        let _ = sink.borrow_mut().disable();
+        let _ = button.set_attribute("disabled", "");
+        let _ = button.set_attribute("data-state", "disabled");
+        button.set_text_content(Some("Enable preview sound"));
+    }
+    RETIRED_DEBUG.with(|debug| {
+        *debug.borrow_mut() = Some(std::mem::take(&mut retired.diagnostics));
+    });
+    // A fixture send hook can settle synchronously from inside this very frame.
+    // Keep that callable alive until JS unwinds it, but never schedule it again.
+    let callback = std::panic::AssertUnwindSafe(retired.callback.clone());
+    let release = Closure::once_into_js(move || drop(callback));
+    retired.window.queue_microtask(release.unchecked_ref());
+    if let Some((id, _, _)) = controls.pointer {
+        let _ = fixture.canvas.release_pointer_capture(id);
+    }
 }
 
 pub(crate) struct LiveTerrain {
@@ -690,7 +819,7 @@ pub(crate) fn start_live_fixture(
     motion: MotionHook,
     action: ActionHook,
     select: SelectionHook,
-) -> Result<(), JsValue> {
+) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
     if FRAME.with(|frame| frame.borrow().is_some()) {
@@ -720,6 +849,7 @@ pub(crate) fn start_live_fixture(
     } else {
         None
     };
+    let owner = Rc::new(());
     start(
         renderer,
         Some(NetworkPreview {
@@ -736,7 +866,9 @@ pub(crate) fn start_live_fixture(
             mesh_cache: Some((mesh_cache, column_cache)),
             camera,
         }),
-    )
+        Some(owner.clone()),
+    )?;
+    Ok(LiveFixtureHandle(owner))
 }
 
 pub(crate) fn start_network_fixture(
@@ -760,10 +892,15 @@ pub(crate) fn start_network_fixture(
             mesh_cache: None,
             camera,
         }),
+        None,
     )
 }
 
-fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Result<(), JsValue> {
+fn start(
+    renderer: Option<Renderer>,
+    mut preview: Option<NetworkPreview>,
+    live_owner: Option<Rc<()>>,
+) -> Result<(), JsValue> {
     if FRAME.with(|frame| frame.borrow().is_some()) {
         return Err(err("Terrain preview is already running."));
     }
@@ -794,6 +931,8 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
         }
     };
     let controls = Rc::new(RefCell::new(Controls::default()));
+    let mut listeners = Vec::new();
+    let mut diagnostics = DiagnosticNodes::default();
     let interactive = preview
         .as_ref()
         .is_some_and(|p| matches!(p.source, TerrainPreview::Live { .. }));
@@ -806,7 +945,13 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
             }
         )
     });
-    attach_controls(&canvas, &controls, interactive, jump_enabled)?;
+    attach_controls(
+        &canvas,
+        &controls,
+        interactive,
+        jump_enabled,
+        &mut listeners,
+    )?;
 
     let touch_controls = if preview.as_ref().is_some_and(|p| {
         matches!(
@@ -844,6 +989,7 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
         bar.set_id("fixture-hotbar");
         bar.set_attribute("aria-label", "Fixture hotbar")?;
         canvas.after_with_node_1(&bar)?;
+        diagnostics.0.push(bar.clone());
         Some(bar)
     } else {
         None
@@ -853,6 +999,7 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
         output.set_id("fixture-player-status");
         output.set_attribute("aria-label", "Fixture player status")?;
         canvas.before_with_node_1(&output)?;
+        diagnostics.0.push(output.clone());
         Some(output)
     } else {
         None
@@ -865,22 +1012,28 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
         button.set_attribute("data-played", "0")?;
         button.set_attribute("data-discarded", "0")?;
         canvas.after_with_node_1(&button)?;
+        diagnostics.0.push(button.clone());
         let sink = Rc::new(RefCell::new(PreviewAudio::default()));
         let sink_for_click = Rc::clone(&sink);
         let state = Rc::clone(state);
         let feedback = button.clone();
-        listen(button.as_ref(), "click", move |event: Event| {
-            let mut audio = sink_for_click.borrow_mut();
-            if !state.borrow().connected {
-                let _ = feedback.set_attribute("data-state", "disabled");
-                return;
-            }
-            if audio.state() == AudioState::Ready {
-                let _ = audio.disable();
-            } else if audio.enable_from_gesture(&event).is_err() {
-                let _ = feedback.set_attribute("data-state", "locked");
-            }
-        })?;
+        listen(
+            &mut listeners,
+            button.as_ref(),
+            "click",
+            move |event: Event| {
+                let mut audio = sink_for_click.borrow_mut();
+                if !state.borrow().connected {
+                    let _ = feedback.set_attribute("data-state", "disabled");
+                    return;
+                }
+                if audio.state() == AudioState::Ready {
+                    let _ = audio.disable();
+                } else if audio.enable_from_gesture(&event).is_err() {
+                    let _ = feedback.set_attribute("data-state", "locked");
+                }
+            },
+        )?;
         Some((button, sink))
     } else {
         None
@@ -906,9 +1059,26 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
     };
     let mut last_time = None::<f64>;
     let mut frame_index = 0_u64;
+    let mounted_canvas = canvas.clone();
+    let fixture = live_owner.as_ref().map(|_| FixtureResources {
+        canvas: canvas.clone(),
+        controls: Rc::clone(&controls),
+        audio: audio.clone(),
+    });
+    let owner = live_owner.unwrap_or_else(|| Rc::new(()));
+    let frame_owner = owner.clone();
     let browser = window.clone();
     let callback = Frame::new(move |timestamp| {
-        let _keep_controls_mounted = &touch_controls;
+        let Some(active_callback) = FRAME.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let frame = slot
+                .as_mut()
+                .filter(|f| Rc::ptr_eq(&f.owner, &frame_owner))?;
+            frame.pending = None;
+            Some(frame.callback.clone())
+        }) else {
+            return;
+        };
         let elapsed_ms = last_time
             .replace(timestamp)
             .map_or(0.0, |last| timestamp - last);
@@ -938,6 +1108,9 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
         };
         if let (Some(slot), Some(TerrainPreview::Live { select, .. })) = (selection, &mut terrain) {
             select(slot);
+            if !frame_is_current(&frame_owner) {
+                return;
+            }
         }
         let mut refreshed = false;
         if let Some(TerrainPreview::Live {
@@ -1166,6 +1339,9 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                 }
             }
         }
+        if !frame_is_current(&frame_owner) {
+            return;
+        }
         if let Some(TerrainPreview::Live {
             state,
             action,
@@ -1196,6 +1372,9 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                     action(target, command);
                 }
             }
+        }
+        if !frame_is_current(&frame_owner) {
+            return;
         }
         if let (Some((cache, columns)), Some(TerrainPreview::Live { state, .. })) =
             (&mut live_mesh_cache, &terrain)
@@ -1248,8 +1427,12 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                         Ok(())
                     })
                 });
+                if !frame_is_current(&frame_owner) {
+                    return;
+                }
                 if let Err(error) = updated {
                     set_failed(&status, &error.as_string().unwrap_or_default());
+                    retire_fixture(&frame_owner);
                     return;
                 }
                 if work.rebuild_terrain {
@@ -1271,7 +1454,11 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                 canvas.set_width(width);
                 canvas.set_height(height);
             }
-            if let Err(error) = renderer.draw(&camera, width, height, frame_index == 0) {
+            let drawn = renderer.draw(&camera, width, height, frame_index == 0);
+            if !frame_is_current(&frame_owner) {
+                return;
+            }
+            if let Err(error) = drawn {
                 set_failed(
                     &status,
                     &format!(
@@ -1279,6 +1466,7 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                         error.as_string().unwrap_or_default()
                     ),
                 );
+                retire_fixture(&frame_owner);
                 return;
             }
             if frame_index == 0 {
@@ -1367,20 +1555,76 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                 ),
             );
         }
-        FRAME.with(|frame| {
-            if let Some(next) = frame.borrow().as_ref() {
-                if browser
-                    .request_animation_frame(next.as_ref().unchecked_ref())
-                    .is_err()
-                {
-                    set_failed(&status, "The browser stopped scheduling terrain frames.");
+        if !frame_is_current(&frame_owner) {
+            return;
+        }
+        match browser.request_animation_frame(active_callback.as_ref().as_ref().unchecked_ref()) {
+            Ok(id) => {
+                let kept = FRAME.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if let Some(frame) =
+                        slot.as_mut().filter(|f| Rc::ptr_eq(&f.owner, &frame_owner))
+                    {
+                        frame.pending = Some(id);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !kept {
+                    let _ = browser.cancel_animation_frame(id);
                 }
             }
+            Err(_) => {
+                if frame_is_current(&frame_owner) {
+                    set_failed(&status, "The browser stopped scheduling terrain frames.");
+                    retire_fixture(&frame_owner);
+                }
+            }
+        }
+    });
+    let pending = window.request_animation_frame(callback.as_ref().unchecked_ref())?;
+    if fixture.is_some() {
+        let retired = RETIRED_DEBUG.with(|debug| debug.borrow_mut().take());
+        drop(retired);
+        for attr in [
+            "data-frame",
+            "data-camera",
+            "data-vertices",
+            "data-terrain-source",
+            "data-terrain-revision",
+            "data-terrain-remesh-serial",
+            "data-terrain-column-builds",
+            "data-terrain-remeshed-columns",
+            "data-terrain-mesh-cache",
+            "data-terrain-mesh-builds",
+            "data-bundle-open",
+            "data-entities",
+            "data-entity-lead-x",
+            "data-entity-render-x",
+            "data-entity-hurt-id",
+            "data-touch-active",
+            "data-selected",
+            "data-residency-blocked",
+            "data-grounded",
+            "data-collision",
+            "data-placement-outline",
+        ] {
+            let _ = mounted_canvas.remove_attribute(attr);
+        }
+        let _ = mounted_canvas.set_attribute("data-fixture-render-active", "true");
+    }
+    FRAME.with(|slot| {
+        *slot.borrow_mut() = Some(RunningFrame {
+            owner,
+            callback: Rc::new(callback),
+            pending: Some(pending),
+            window,
+            listeners,
+            touch: touch_controls,
+            diagnostics,
+            fixture,
         });
     });
-    FRAME.with(|frame| {
-        window.request_animation_frame(callback.as_ref().unchecked_ref())?;
-        *frame.borrow_mut() = Some(callback);
-        Ok(())
-    })
+    Ok(())
 }
