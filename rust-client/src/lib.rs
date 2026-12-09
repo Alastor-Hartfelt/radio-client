@@ -46,6 +46,8 @@ pub mod chunk_sections;
 
 pub mod voxel_collision;
 pub mod fixture_vertical;
+pub mod fixture_placement;
+pub mod fixture_held;
 
 pub mod block_registry;
 
