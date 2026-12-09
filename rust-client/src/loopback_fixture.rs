@@ -30,6 +30,10 @@ pub(crate) fn creative_roundtrip_target_from_href(href: &str) -> Option<String> 
     fixed_page_target(href, "/local-creative-roundtrip.html", "/local-direct-creative-roundtrip")
 }
 
+pub(crate) fn survival_dirt_target_from_href(href: &str) -> Option<String> {
+    fixed_page_target(href, "/local-survival-dirt.html", "/local-direct-survival-dirt")
+}
+
 pub(crate) fn door_target_from_href(href: &str) -> Option<String> {
     fixed_page_target(href, "/local-door.html", "/local-direct-door")
 }
@@ -100,6 +104,18 @@ fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn survival_dirt_accepts_only_its_fixed_same_origin_owned_page() {
+        use super::survival_dirt_target_from_href as target;
+        assert_eq!(target("http://127.0.0.1:1234/local-survival-dirt.html").as_deref(),
+            Some("ws://127.0.0.1:1234/local-direct-survival-dirt"));
+        for href in ["http://localhost:1234/local-survival-dirt.html",
+            "http://127.0.0.1:1234/local-preview.html", "http://127.0.0.1:1234/local-survival-dirt.html#x",
+            "http://127.0.0.1:1234/local-survival-dirt.html?proxy=123", "http://127.0.0.1:0/local-survival-dirt.html"] {
+            assert_eq!(target(href), None, "{href}");
+        }
+    }
+
     use super::*;
 
     #[test]
