@@ -374,7 +374,7 @@ try {
     compositor: {
       frames: compositorAfter.length, masks: compositorAfter,
       minGold: compositorAfter.length ? Math.min(...compositorAfter.map(frame => frame.gold)) : null,
-      clean: compositorAfter.some(({ gold, pink, grass }) => gold === 0 && pink > 100 && grass > 100),
+      zeroBroadGold: compositorAfter.some(({ gold, pink, grass }) => gold === 0 && pink > 100 && grass > 100),
     },
     screenAfter,
   };
