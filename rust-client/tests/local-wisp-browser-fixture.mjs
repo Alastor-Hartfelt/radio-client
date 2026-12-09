@@ -174,7 +174,7 @@ try {
       }
       const value = await within(page.evaluate(() => globalThis.wispProbe), `Wasm ${mode} probe timed out`);
       if (malformed) {
-        assert.match(value.error ?? '', /invalid Wisp fixture exchange/i);
+        assert.equal(value.error, 'invalid login fixture exchange: Play(CommandTree(Truncated))');
         assert.doesNotMatch(value.error, /Radio|help|overworld/);
       } else {
         assert.deepEqual(value, { ok: terrain ? 'Synthetic network terrain loaded' : 'Configuration finished (not in play)' });
@@ -210,7 +210,7 @@ try {
       }
       if (metadataOnly) {
         assert.equal(await page.locator('a, dialog, input, [role="dialog"]').count(), 0);
-        assert.doesNotMatch(await page.locator('body').innerText(), /help|Radio|radio:fixture|minecraft:overworld/i);
+        assert.doesNotMatch(await page.locator('body').innerText(), /help|Radio|radio:fixture|minecraft:overworld|Welcome/i);
         if (malformed) assert.equal(await page.locator('#game').getAttribute('data-frame'), null);
       }
     } finally {

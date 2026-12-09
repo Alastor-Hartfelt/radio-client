@@ -11,6 +11,8 @@ export function wispMetadataBodies(malformed = false) {
     Buffer.from('220000001718', 'hex'),
     Buffer.from('4c0100000100000000', 'hex'),
     Buffer.from('61136d696e6563726166743a6f766572776f726c6400000000000000400000000000000000', 'hex'),
+    // Anonymous NBT plain-text System Chat (no overlay), discarded on receipt.
+    Buffer.from('7908000757656c636f6d6500', 'hex'),
     // Entity 23; max-health and movement-speed attributes with an inert fixture modifier.
     Buffer.from('83011702173ff0000000000000010d726164696f3a666978747572653fc0000000000000011a3fb999999999999a00', 'hex'),
   ];
