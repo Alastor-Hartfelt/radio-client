@@ -2,7 +2,7 @@
 //! Separate bounded horizontal and vertical sweeps and one opt-in dry slab
 //! step for known fixture terrain. No gravity, jumping, or fluid simulation.
 use crate::{
-    block_shapes::{lookup_block_shape, Aabb, ShapeLookup},
+    block_shapes::{dry_straight_oak_stair, lookup_block_shape, Aabb, ShapeLookup},
     world::{BlockState, World},
 };
 
@@ -118,7 +118,7 @@ fn stance_clearance_with_tolerance(
                     unknown = true;
                     continue;
                 }
-                if solid_bounds(state, cell).is_some_and(|shape| body.overlaps(shape)) {
+                if collision_parts(state, cell).into_iter().flatten().any(|shape| body.overlaps(shape)) {
                     return Obstructed;
                 }
             }
@@ -279,31 +279,31 @@ pub fn move_horizontal_stance(
                 for z in lower[2]..=upper[2] {
                     for x in lower[0]..=upper[0] {
                         let cell = [x, y, z];
-                        let (bounds, reason) = match loaded_bounds(world, cell, &mut loaded) {
-                            Some(pair) => pair,
-                            None => continue,
-                        };
-                        let lo = bounds.min();
-                        let hi = bounds.max();
-                        if (0..3).any(|other| other != axis &&
-                            (lo[other] >= max[other] || hi[other] <= min[other]))
+                        for (bounds, reason) in loaded_collision_parts(world, cell, &mut loaded)
+                            .into_iter().flatten()
                         {
-                            continue;
-                        }
-                        if body.overlaps(bounds) {
-                            match reason {
-                                HorizontalBlocker::Solid => start_solid = true,
-                                HorizontalBlocker::Unknown => start_unknown = true,
+                            let lo = bounds.min();
+                            let hi = bounds.max();
+                            if (0..3).any(|other| other != axis &&
+                                (lo[other] >= max[other] || hi[other] <= min[other]))
+                            {
+                                continue;
                             }
-                            continue;
-                        }
-                        let gap = if forward { lo[axis] - leading } else { leading - hi[axis] };
-                        if gap >= 0.0 && (gap < closest ||
-                            (gap == closest && hit == Some(HorizontalBlocker::Unknown)
-                                && reason == HorizontalBlocker::Solid))
-                        {
-                            closest = gap;
-                            hit = Some(reason);
+                            if body.overlaps(bounds) {
+                                match reason {
+                                    HorizontalBlocker::Solid => start_solid = true,
+                                    HorizontalBlocker::Unknown => start_unknown = true,
+                                }
+                                continue;
+                            }
+                            let gap = if forward { lo[axis] - leading } else { leading - hi[axis] };
+                            if gap >= 0.0 && (gap < closest ||
+                                (gap == closest && hit == Some(HorizontalBlocker::Unknown)
+                                    && reason == HorizontalBlocker::Solid))
+                            {
+                                closest = gap;
+                                hit = Some(reason);
+                            }
                         }
                     }
                 }
@@ -452,30 +452,44 @@ fn horizontal_body([x, y, z]: [f32; 3], stance: PlayerStance) -> Aabb {
     .expect("bounded, finite horizontal player body")
 }
 
-fn loaded_bounds(
+fn loaded_collision_parts(
     world: &World,
-    [x, y, z]: [i32; 3],
+    pos: [i32; 3],
     loaded: &mut impl FnMut([i32; 3]) -> bool,
-) -> Option<(Aabb, HorizontalBlocker)> {
-    let pos = [x, y, z];
+) -> [Option<(Aabb, HorizontalBlocker)>; 2] {
+    let [x, y, z] = pos;
+    let offset = pos.map(f64::from);
     if loaded(pos) {
         let state = world.block(x, y, z);
+        if let Some(stair) = dry_straight_oak_stair(state) {
+            return stair.boxes().map(|part| {
+                part.translated(offset).map(|bounds| (bounds, HorizontalBlocker::Solid))
+            });
+        }
         // The projected World still has five legacy synthetic full-block
-        // tokens. In particular 5 is projected stone, not the raw registry's
-        // polished diorite. A strict raw lookup must not mark it unknown.
+        // tokens. In particular 5 is projected stone, not raw polished diorite.
         if (1..=crate::terrain_view::PreviewMaterial::Stone as u32).contains(&state) {
-            return Some((solid_bounds(state, pos)?, HorizontalBlocker::Solid));
+            return [solid_bounds(state, pos).map(|b| (b, HorizontalBlocker::Solid)), None];
         }
         match lookup_block_shape(state) {
-            ShapeLookup::Empty | ShapeLookup::Water(_) => return None,
+            ShapeLookup::Empty | ShapeLookup::Water(_) => return [None; 2],
             ShapeLookup::Solid(shape) => {
-                return Some((shape.collision_bounds()?.translated(pos.map(f64::from))?, HorizontalBlocker::Solid));
+                let bounds = shape.collision_bounds().and_then(|part| part.translated(offset));
+                return [bounds.map(|b| (b, HorizontalBlocker::Solid)), None];
             }
             ShapeLookup::Unverified | ShapeLookup::InvalidState => {}
         }
     }
-    let unknown = Aabb::new([0.0; 3], [1.0; 3])?.translated(pos.map(f64::from))?;
-    Some((unknown, HorizontalBlocker::Unknown))
+    let unknown = Aabb::new([0.0; 3], [1.0; 3])
+        .and_then(|cell| cell.translated(offset));
+    [unknown.map(|b| (b, HorizontalBlocker::Unknown)), None]
+}
+
+fn collision_parts(state: BlockState, pos: [i32; 3]) -> [Option<Aabb>; 2] {
+    match dry_straight_oak_stair(state) {
+        Some(stair) => stair.boxes().map(|part| part.translated(pos.map(f64::from))),
+        None => [solid_bounds(state, pos), None],
+    }
 }
 
 
@@ -507,8 +521,8 @@ fn overlaps(world: &World, eye: [f32; 3]) -> bool {
     for wy in lower[1]..=upper[1] {
         for wz in lower[2]..=upper[2] {
             for wx in lower[0]..=upper[0] {
-                if solid_bounds(world.block(wx, wy, wz), [wx, wy, wz])
-                    .is_some_and(|bounds| body.overlaps(bounds))
+                if collision_parts(world.block(wx, wy, wz), [wx, wy, wz])
+                    .into_iter().flatten().any(|bounds| body.overlaps(bounds))
                 {
                     return true;
                 }
@@ -598,8 +612,8 @@ pub fn move_vertical_stance(
                 if !loaded(block) {
                     return stopped(VerticalContact::Unloaded);
                 }
-                if solid_bounds(world.block(bx, by, bz), block)
-                    .is_some_and(|solid| body.overlaps(solid))
+                if collision_parts(world.block(bx, by, bz), block)
+                    .into_iter().flatten().any(|solid| body.overlaps(solid))
                 {
                     return stopped(VerticalContact::Overlapping);
                 }
@@ -621,30 +635,29 @@ pub fn move_vertical_stance(
         for bz in zs.clone() {
             for bx in xs.clone() {
                 let block = [bx, by, bz];
-                let unknown = !loaded(block);
-                let surface = if unknown {
-                    // Treat unknown cells only as coverage barriers, never ground.
-                    if moving_up { f64::from(by) } else { f64::from(by) + 1.0 }
-                } else {
-                    let Some(shape) = solid_bounds(world.block(bx, by, bz), block) else {
-                        continue;
-                    };
+                if !loaded(block) {
+                    // Coverage barriers are never physical floors or ceilings.
+                    let surface = f64::from(by) + if moving_up { 0.0 } else { 1.0 };
+                    let offset = if moving_up { surface - edge } else { edge - surface };
+                    if offset >= -epsilon && offset <= budget {
+                        unknown_distance = unknown_distance.min(offset.max(0.0));
+                    }
+                    continue;
+                }
+                for shape in collision_parts(world.block(bx, by, bz), block).into_iter().flatten() {
                     let lo = shape.min();
                     let hi = shape.max();
                     if lo[0] >= max[0] || hi[0] <= min[0] || lo[2] >= max[2] || hi[2] <= min[2] {
                         continue;
                     }
-                    if moving_up { lo[1] } else { hi[1] }
-                };
-                let offset = if moving_up { surface - edge } else { edge - surface };
-                if offset < -epsilon || offset > budget {
-                    continue;
-                }
-                let distance = offset.max(0.0);
-                if unknown {
-                    unknown_distance = unknown_distance.min(distance);
-                } else if solid_hit.is_none_or(|(best, _)| distance < best) {
-                    solid_hit = Some((distance, surface));
+                    let surface = if moving_up { lo[1] } else { hi[1] };
+                    let offset = if moving_up { surface - edge } else { edge - surface };
+                    if offset >= -epsilon && offset <= budget {
+                        let distance = offset.max(0.0);
+                        if solid_hit.is_none_or(|(best, _)| distance < best) {
+                            solid_hit = Some((distance, surface));
+                        }
+                    }
                 }
             }
         }
@@ -673,6 +686,61 @@ pub fn move_vertical_stance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn straight_oak_stairs_horizontal_respects_exact_riser_and_open_quadrant() {
+        let mut world = World::default();
+        let stair = [-2, -2, -3];
+        world.set_block(stair[0], stair[1], stair[2], 3978); // east bottom
+        let feet = -1.5;
+        let hit = move_horizontal_loaded(&world, [-2.5, feet + EYE_HEIGHT, -2.5], [1.5, 0.0], |_| true);
+        assert!(hit.horizontal_collision && !hit.blocked_by_unknown);
+        assert!((hit.eye[0] - -1.8).abs() < 0.002);
+        let unoccupied = [-1.9, -1.45 + EYE_HEIGHT, -3.5];
+        let passed = move_horizontal_loaded(&world, unoccupied, [0.0, 2.0], |_| true);
+        assert!(!passed.horizontal_collision && !passed.blocked_by_unknown);
+        assert!((passed.eye[2] - -1.5).abs() < 0.002);
+        let unknown = move_horizontal_loaded(&world, unoccupied, [0.0, 2.0], |cell| cell != stair);
+        assert!(unknown.blocked_by_unknown && !unknown.horizontal_collision);
+        let occupied = [-1.1, feet + EYE_HEIGHT, -2.5];
+        let overlap = move_horizontal_loaded(&world, occupied, [0.1, 0.0], |_| true);
+        assert_eq!(overlap.eye, occupied);
+        assert!(overlap.horizontal_collision);
+        assert_eq!(
+            stance_clearance(&world, [-1.9, -1.45, -2.5], PlayerStance::Standing, |_| true),
+            StanceClearance::Fits,
+        );
+        assert_eq!(
+            stance_clearance(&world, [-1.1, -1.45, -2.5], PlayerStance::Standing, |_| true),
+            StanceClearance::Obstructed,
+        );
+    }
+
+    #[test]
+    fn straight_oak_stairs_vertical_uses_nearest_exact_tread_and_ceiling_with_no_slab_step() {
+        let mut world = World::default();
+        world.set_block(-2, -2, -3, 3978); // east bottom
+        for (x, foot) in [(-1.9, -1.5), (-1.1, -1.0)] {
+            let floor = move_vertical(&world, [x, 0.25 + EYE_HEIGHT, -2.5], -2.5, |_| true);
+            assert_eq!(floor.contact, VerticalContact::Floor);
+            assert!((floor.eye[1] - (foot + EYE_HEIGHT)).abs() < 0.00001);
+        }
+        let overlap = move_vertical(&world, [-1.1, -1.25 + EYE_HEIGHT, -2.5], 0.5, |_| true);
+        assert_eq!(overlap.contact, VerticalContact::Overlapping);
+        world.set_block(-2, -2, -3, 3968); // east top
+        for (x, head) in [(-1.9, -1.5), (-1.1, -2.0)] {
+            let ceiling = move_vertical(&world, [x, -3.0, -2.5], 2.0, |_| true);
+            assert_eq!(ceiling.contact, VerticalContact::Ceiling);
+            assert!((ceiling.eye[1] - (head - HEAD_ABOVE_EYES)).abs() < 0.00001);
+        }
+
+        let mut world = step_floor();
+        world.set_block(1, 1, 0, 3978);
+        let start = [0.65, 1.0 + EYE_HEIGHT, 0.5];
+        let delta = [0.2, 0.0];
+        assert!(move_horizontal_loaded(&world, start, delta, |_| true).horizontal_collision);
+        assert!(try_step_half_block(&world, start, delta, |_| true).is_none());
+    }
 
     const STEP_STONE: u32 = crate::terrain_view::PreviewMaterial::Stone as u32;
 
@@ -1070,7 +1138,7 @@ mod tests {
         world.set_block(-2, -2, -2, 5);
         world.set_block(-2, -1, -2, 6_919);
         assert_eq!(solid_bounds(6_919, snow), None);
-        assert!(loaded_bounds(&world, snow, &mut |_| true).is_none());
+        assert!(loaded_collision_parts(&world, snow, &mut |_| true).into_iter().all(|p| p.is_none()));
         let bottom = move_vertical(&world, [-1.5, 2.0, -1.5], -2.0, |_| true);
         assert_eq!(bottom.contact, VerticalContact::Floor);
         assert!((bottom.eye[1] - (EYE_HEIGHT - 1.0)).abs() < 0.001);
