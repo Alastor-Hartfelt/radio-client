@@ -168,12 +168,27 @@ The strict 26.2 preview recognizes dry straight oak stairs in all four
 facings and both halves. Their two-part shape determines collision and
 targeting. The renderer draws the outside faces with an original oak-colored
 swatch, not Mojang textures. Corner stairs, waterlogged stairs, placement
-and stair-specific auto-step remain outside this slice.
+and automatic movement remain outside this passive slice.
 
 After packaging, run `node tests/direct-oak-stair-fixture.mjs` to check the
 south-facing top and east-facing bottom variants through actual Chromium
 pixels, targets and collision on the local Direct fixture. This does not
 verify real-server compatibility or hardware WebGPU.
+
+### Grounded straight oak stair ascent test
+
+A separate Direct test allows grounded walking in the rising cardinal
+direction of a verified dry bottom straight oak stair. Each of the two
+half-block rises requires a loaded, unobstructed path and is reported as a
+separate grounded movement. The test then continues onto the adjacent
+plateau without jumping or a server position correction. The existing slab
+test still has its own isolated behavior.
+
+Run `node tests/direct-oak-stair-ascent-fixture.mjs stair` after packaging.
+The `legacy`, `cube`, `ceiling` and `backward` cases are negative
+controls. In the `--bundled` case, the terrain affects movement only after
+its server bundle closes. This is not general stair prediction or real
+server compatibility proof.
 
 ### Repeated survival mining test
 
