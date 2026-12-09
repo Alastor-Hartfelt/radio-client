@@ -387,3 +387,22 @@ Record the exact Rust commit, test account type (never credentials), transport a
 4. Report desktop Chromium, Chromebook and Android browser results separately. Do not infer touch controls, WebGPU, or hardware performance from one desktop test.
 
 The first stable playable alert requires steps 1–3 passing without blocking failures. It does not imply shipping the full rewrite or authorization to deploy.
+
+## Independent Java 26.2 evidence
+
+The [disposable Minestom fixture](../tests/minestom-interop/README.md) is
+independent of the JavaScript protocol peers. The Rust browser reached rendered
+Play over Wisp on the pinned 26.2 server, observed five minutes of server
+heartbeats, collided with the wall, and reconnected on a fresh socket. The
+separate one-shot Creative test used the same server implementation. It
+verified one trusted break after collision, the server's matching
+acknowledgment and authoritative AIR update, visible terrain change, and a
+fresh movement through the opening on the same socket. Next-tick server
+readback verified only the intended cell changed.
+
+Scripted clicking, early trusted clicking, secondary clicking and a number
+key did not write actions in this witness. These are constrained results on
+an owner-controlled fixture with one column, one profile, and no egress.
+Normal CI exercises an independent synthetic TCP peer and does not install
+Minestom. Neither result establishes Minecraft's full gameplay, an original
+Direct EaglerX deployment, account sign-in, or a stable playable release.
