@@ -15,12 +15,13 @@ pub struct WispOutboxFull;
 enum PendingWrite {
     Tcp(Vec<u8>),
     PlayerLoaded(Vec<u8>),
+    LocalMovement(Vec<u8>),
 }
 
 impl PendingWrite {
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Tcp(bytes) | Self::PlayerLoaded(bytes) => bytes,
+            Self::Tcp(bytes) | Self::PlayerLoaded(bytes) | Self::LocalMovement(bytes) => bytes,
         }
     }
 }
@@ -73,27 +74,58 @@ impl WispOutbox {
     /// Keep the framed readiness acknowledgement in one cancellable DATA
     /// payload. Its caller has already validated the render proof.
     pub fn push_player_loaded(&mut self, bytes: Vec<u8>) -> Result<(), WispOutboxFull> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        if bytes.len() > MAX_DATA_BYTES {
+        self.push_complete(PendingWrite::PlayerLoaded(bytes))
+    }
+
+    /// Only for one complete session-framed tick movement. Do not tag an
+    /// aggregate write or a teleport echo, even if it contains a movement ID.
+    /// Keeping it in exactly one DATA payload makes cancellation all-or-nothing.
+    pub(crate) fn push_local_movement(&mut self, bytes: Vec<u8>) -> Result<(), WispOutboxFull> {
+        // Only inspect the outer length: framing stays identical whether its
+        // payload is plain or negotiated-compressed. Reject fragments and
+        // aggregates rather than accidentally making them cancellable.
+        if !bytes.is_empty()
+            && !crate::protocol::decode_varint(&bytes)
+                .is_ok_and(|(len, used)| len > 0 && len as usize == bytes.len() - used)
+        {
             return Err(WispOutboxFull);
         }
-        self.check_capacity(bytes.len(), 1)?;
-        self.bytes += bytes.len();
-        self.pending.push_back(PendingWrite::PlayerLoaded(bytes));
+        self.push_complete(PendingWrite::LocalMovement(bytes))
+    }
+
+    fn push_complete(&mut self, write: PendingWrite) -> Result<(), WispOutboxFull> {
+        let len = write.bytes().len();
+        if len == 0 {
+            return Ok(());
+        }
+        if len > MAX_DATA_BYTES {
+            return Err(WispOutboxFull);
+        }
+        self.check_capacity(len, 1)?;
+        self.bytes += len;
+        self.pending.push_back(write);
         Ok(())
     }
 
-    /// A committed scene reset invalidates readiness that has not been
-    /// pulled for send. Ordinary writes retain their position and contents.
+    /// A committed scene reset invalidates readiness not yet pulled for send.
     pub fn discard_player_loaded(&mut self) {
+        self.discard_unsent(|message| matches!(message, PendingWrite::PlayerLoaded(_)));
+    }
+
+    /// Retire old-world tick movement not yet pulled for send. Ordinary
+    /// writes retain position and contents, including any split-TCP tail.
+    pub fn discard_local_movement(&mut self) {
+        self.discard_unsent(|message| matches!(message, PendingWrite::LocalMovement(_)));
+    }
+
+    fn discard_unsent(&mut self, stale: impl Fn(&PendingWrite) -> bool) {
         let mut discarded = 0;
-        self.pending.retain(|write| match write {
-            PendingWrite::Tcp(_) => true,
-            PendingWrite::PlayerLoaded(bytes) => {
-                discarded += bytes.len();
+        self.pending.retain(|write| {
+            if stale(write) {
+                discarded += write.bytes().len();
                 false
+            } else {
+                true
             }
         });
         self.bytes -= discarded;
@@ -291,6 +323,112 @@ mod tests {
         assert_eq!(stream.credits(), 1);
         assert_eq!(queue.pending_bytes(), 0);
         assert!(queue.is_empty());
+    }
+
+    fn movement_frame(x: f64, compression: bool) -> Vec<u8> {
+        use crate::{
+            framing::FrameCodec,
+            play::{self, Movement, MovementChange, Rotation},
+        };
+        let mut framing = FrameCodec::new();
+        if compression {
+            assert!(framing.set_compression(8));
+        }
+        let (id, body) = play::encode_movement(Movement {
+            change: MovementChange::PositionRotation(
+                [x, 64.0, -4.5],
+                Rotation {
+                    yaw: 180.0,
+                    pitch: 0.0,
+                },
+            ),
+            on_ground: true,
+            horizontal_collision: false,
+        })
+        .unwrap();
+        assert_eq!(id, 0x1f);
+        framing.encode(id, &body).unwrap()
+    }
+
+    #[test]
+    fn world_reset_discards_zero_credit_tick_motion_but_not_sent_motion_or_mandatory_bytes() {
+        for compression in [false, true] {
+            let mut queue = WispOutbox::new();
+            let mut stream = stream(2);
+            let old_motion = movement_frame(2.0, compression);
+            queue.push_local_movement(old_motion.clone()).unwrap();
+            expect_message(&mut queue, &mut stream, &old_motion); // Already pulled, never retract.
+
+            // One mandatory TCP write is only partially flushed. Its tail
+            // must survive even though it cannot be parsed as a fresh frame.
+            let mut ordinary = vec![0x4d; MAX_DATA_BYTES];
+            ordinary.extend(b"mandatory-split-tail");
+            queue.push(&ordinary).unwrap();
+            expect_message(&mut queue, &mut stream, &ordinary[..MAX_DATA_BYTES]);
+            assert_eq!(stream.credits(), 0);
+            let loaded = [1, 0x2c];
+            queue.push_player_loaded(loaded.to_vec()).unwrap();
+            queue.push_local_movement(old_motion.clone()).unwrap();
+            // A teleport acknowledgement+echo is ordinary, even where the
+            // echo's bytes happen to be identical to a tagged movement.
+            let ack_and_echo = [[2, 0, 4].as_slice(), old_motion.as_slice()].concat();
+            queue.push(&ack_and_echo).unwrap();
+            queue
+                .push_local_movement(movement_frame(2.5, compression))
+                .unwrap();
+            let control = [2, 0x2d, 7];
+            queue.push(&control).unwrap();
+            assert_eq!(queue.next_message(&mut stream), Ok(None));
+            queue.discard_player_loaded();
+            queue.discard_local_movement();
+            queue.discard_local_movement();
+            assert_eq!(stream.credits(), 0);
+            assert_eq!(queue.pending_messages(), 3);
+            assert_eq!(
+                queue.pending_bytes(),
+                b"mandatory-split-tail".len() + ack_and_echo.len() + control.len()
+            );
+
+            let fresh_motion = movement_frame(5.0, compression);
+            queue.push_local_movement(fresh_motion.clone()).unwrap();
+            queue.push_player_loaded(loaded.to_vec()).unwrap();
+            resume(&mut stream, 5);
+            expect_message(&mut queue, &mut stream, b"mandatory-split-tail");
+            expect_message(&mut queue, &mut stream, &ack_and_echo);
+            expect_message(&mut queue, &mut stream, &control);
+            expect_message(&mut queue, &mut stream, &fresh_motion);
+            expect_message(&mut queue, &mut stream, &loaded);
+            assert_eq!(stream.credits(), 0);
+            assert!(queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn local_motion_tag_requires_one_complete_bounded_frame_and_shares_caps() {
+        let body = movement_frame(2.0, true);
+        let mut queue = WispOutbox::new();
+        queue.push_player_loaded(vec![1, 0x2c]).unwrap();
+        assert_eq!(
+            queue.push_local_movement(body[..body.len() - 1].to_vec()),
+            Err(WispOutboxFull)
+        );
+        assert_eq!(
+            queue.push_local_movement([body.as_slice(), body.as_slice()].concat()),
+            Err(WispOutboxFull)
+        );
+        let mut oversize = Vec::new();
+        crate::protocol::encode_varint(MAX_DATA_BYTES as i32, &mut oversize);
+        oversize.extend(vec![0; MAX_DATA_BYTES]);
+        assert_eq!(queue.push_local_movement(oversize), Err(WispOutboxFull));
+        assert_eq!(queue.pending_messages(), 1);
+        assert_eq!(queue.pending_bytes(), 2);
+        for _ in 1..MAX_PENDING_MESSAGES {
+            queue.push_local_movement(body.clone()).unwrap();
+        }
+        assert_eq!(queue.push_local_movement(body), Err(WispOutboxFull));
+        queue.discard_local_movement();
+        assert_eq!(queue.pending_messages(), 1);
+        assert_eq!(queue.pending_bytes(), 2);
     }
 
     #[test]
