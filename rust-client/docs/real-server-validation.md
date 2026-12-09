@@ -31,6 +31,17 @@ Start with a configuration or first-column smoke test through the selected trans
 
 A pass through Wisp does not verify Direct EaglerX. Keep the two results separate and record the first unsupported packet or block state by numeric ID if a check stops. Never relax the normal protocol checks just to make a smoke result pass. A placeholder-render test, if explicitly requested, is separate from block-for-block accuracy.
 
+## Terrain scope
+
+The strict preview recognizes dry and moist farmland states 5319–5326 and
+dirt path 14815. Their opaque preview spans 15/16 of a block vertically,
+with a full footprint. The source for the shape is the pinned Java 26.2
+[block behavior extraction](https://github.com/mj41/mc26-data/blob/e8fe67509133c2999aaf40fa810f3b6a4a8c2a58/block_behaviour.json#L197);
+the official client models independently agree with that extent. The
+preview uses original flat colors, not copied textures. A moisture update
+does not prove hydration, trampling, crop growth, or placement rules.
+Snow, glass and ice are not covered by this slice.
+
 ## Evidence to collect
 
 Record the exact Rust commit, test account type (never credentials), transport and verified protocol number. Use a disposable world. Restrict logs to packet type, size, and actionable errors, not chat, cookies or credentials.
