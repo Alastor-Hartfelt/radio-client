@@ -93,12 +93,11 @@ test('the packaged door page and Wasm deny altered or unrelated routes', () => c
   failure: 'door requires the exact loopback fixture page',
 }));
 
-test('the opt-in half-step Wasm denies mismatched page, socket and profile before dialing', async () => {
-  const path = '/local-half-step.html';
+async function checkScopedMovement({ path, socket, sibling, exportName, rejection }) {
   let upgrades = 0;
   const site = createServer(async (request, reply) => {
     const { pathname } = new URL(request.url, 'http://127.0.0.1');
-    if (pathname === path || pathname === '/other.html') {
+    if (pathname === path || pathname === sibling || pathname === '/other.html') {
       return reply.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html>');
     }
     if (!pathname.startsWith('/pkg/') || !source.has(pathname)) {
@@ -117,7 +116,7 @@ test('the opt-in half-step Wasm denies mismatched page, socket and profile befor
   });
   await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
   const origin = 'http://127.0.0.1:' + site.address().port;
-  const endpoint = origin.replace(/^http:/, 'ws:') + '/local-direct-half-step';
+  const endpoint = origin.replace(/^http:/, 'ws:') + socket;
   let browser;
   try {
     browser = await chromium.launch();
@@ -127,7 +126,7 @@ test('the opt-in half-step Wasm denies mismatched page, socket and profile befor
       globalThis.WebSocket = new Proxy(WebSocket, {
         construct() {
           ++globalThis.stepDials;
-          throw new Error('an invalid half-step route tried to dial');
+          throw new Error('an invalid scoped movement route tried to dial');
         },
       });
     });
@@ -135,21 +134,22 @@ test('the opt-in half-step Wasm denies mismatched page, socket and profile befor
       [origin + path + '?other=1', endpoint, 'Radio'],
       [origin + path + '#other', endpoint, 'Radio'],
       [origin + '/other.html', endpoint, 'Radio'],
+      [origin + sibling, endpoint, 'Radio'],
       [origin + path, endpoint + '?other=1', 'Radio'],
-      [origin + path, endpoint.replace('/local-direct-half-step', '/other'), 'Radio'],
+      [origin + path, endpoint.replace(socket, '/other'), 'Radio'],
       [origin + path, endpoint.replace('127.0.0.1', 'localhost'), 'Radio'],
       [origin + path, endpoint, 'Alternate'],
     ]) {
       await page.goto(pageUrl);
-      const result = await page.evaluate(async ([url, name]) => {
+      const result = await page.evaluate(async ([url, name, exportName]) => {
         const wasm = await import('/pkg/radio_rust_web.js');
         await wasm.default();
         let failure = '';
-        try { await wasm.probe_eagler_local_half_step(url, name); }
+        try { await wasm[exportName](url, name); }
         catch (error) { failure = String(error); }
         return { failure, dials: globalThis.stepDials };
-      }, [socketUrl, username]);
-      assert.match(result.failure, /half-step requires its exact loopback page, peer and Radio profile/);
+      }, [socketUrl, username, exportName]);
+      assert.equal(result.failure, rejection);
       assert.equal(result.dials, 0, 'invalid probe attempted a WebSocket connection');
     }
     assert.equal(upgrades, 0);
@@ -157,4 +157,18 @@ test('the opt-in half-step Wasm denies mismatched page, socket and profile befor
     await browser?.close();
     await new Promise(resolve => site.close(resolve));
   }
-});
+}
+test('the half-step Wasm denies mismatched page, socket and profile before dialing', () => checkScopedMovement({
+  path: '/local-half-step.html',
+  socket: '/local-direct-half-step',
+  sibling: '/local-stair-ascent.html',
+  exportName: 'probe_eagler_local_half_step',
+  rejection: 'half-step requires its exact loopback page, peer and Radio profile',
+}));
+test('the stair-ascent Wasm denies sibling routes and wrong profile before dialing', () => checkScopedMovement({
+  path: '/local-stair-ascent.html',
+  socket: '/local-direct-stair-ascent',
+  sibling: '/local-half-step.html',
+  exportName: 'probe_eagler_local_stair_ascent',
+  rejection: 'stair ascent requires its exact loopback page, peer and Radio profile',
+}));
