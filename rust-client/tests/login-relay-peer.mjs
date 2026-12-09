@@ -1,0 +1,206 @@
+// Independent wire peer for a synthetic protocol-776 exchange; not Eaglercraft or a server.
+import assert from 'node:assert/strict';
+import { deflateSync, inflateSync } from 'node:zlib';
+
+export const loginUsername = 'RadioFixture';
+const protocol776 = Buffer.from([0x88, 0x06]);
+const fixtureLimit = 4096;
+const sessionUuid = Buffer.alloc(16, 0x42);
+const keepAlive = Buffer.alloc(9);
+keepAlive[0] = 4;
+keepAlive.writeBigInt64BE(-0x1234567890abcdefn, 1);
+const ping = Buffer.alloc(5);
+ping[0] = 5;
+ping.writeInt32BE(-2147483611, 1);
+
+function varint(value) {
+  assert.ok(Number.isSafeInteger(value) && value >= 0);
+  const bytes = [];
+  do {
+    bytes.push((value & 127) | (value > 127 ? 128 : 0));
+    value >>>= 7;
+  } while (value);
+  return Buffer.from(bytes);
+}
+
+function readLength(data, cap) {
+  let length = 0;
+  for (let i = 0; i < 3; i++) {
+    if (i === data.length) return null;
+    const byte = data[i];
+    length |= (byte & 127) << (7 * i);
+    if (!(byte & 128)) {
+      assert.ok(length <= cap, 'fixture length limit');
+      return [length, i + 1];
+    }
+  }
+  assert.fail('more than 3 VarInt length bytes');
+}
+
+function string(value) {
+  const bytes = Buffer.from(value);
+  return Buffer.concat([varint(bytes.length), bytes]);
+}
+
+function outer(body) {
+  return Buffer.concat([varint(body.length), body]);
+}
+
+function packet(body, threshold) {
+  if (threshold === null) return outer(body);
+  return outer(body.length < threshold
+    ? Buffer.concat([Buffer.from([0]), body])
+    : Buffer.concat([varint(body.length), deflateSync(body)]));
+}
+
+function packetBody(frame, threshold) {
+  if (threshold === null) return frame;
+  const field = readLength(frame, fixtureLimit);
+  assert.ok(field, 'missing compression length field');
+  const [declared, prefix] = field;
+  const data = frame.subarray(prefix);
+  if (declared === 0) {
+    assert.ok(data.length > 0 && data.length < threshold, 'illegal uncompressed packet');
+    return data;
+  }
+  assert.ok(declared >= threshold, 'compressed packet below threshold');
+  const inflated = inflateSync(data, { maxOutputLength: declared, info: true });
+  assert.equal(inflated.buffer.length, declared, 'zlib result must match declared length');
+  assert.equal(inflated.engine.bytesWritten, data.length, 'compressed frame cannot contain extra bytes');
+  return inflated.buffer;
+}
+
+function handshake(port) {
+  const portBytes = Buffer.alloc(2);
+  portBytes.writeUInt16BE(port);
+  return Buffer.concat([Buffer.from([0]), protocol776, string('127.0.0.1'), portBytes, Buffer.from([2])]);
+}
+
+function loginFinished(profileUuid, wideFrame) {
+  const properties = wideFrame
+    ? Buffer.concat([Buffer.from([1]), string('fixture'), string('x'.repeat(160)), Buffer.from([0])])
+    : Buffer.from([0]);
+  return Buffer.concat([Buffer.from([2]), profileUuid, string(loginUsername), properties, sessionUuid]);
+}
+
+const knownPacks = Buffer.concat([
+  Buffer.from([0x0e, 1]), string('minecraft'), string('core'), string('26.2'),
+]);
+
+const modes = {
+  '/compression-zero': { threshold: 0, terminal: false },
+  '/compression-mixed': { threshold: 8, terminal: false },
+  '/uncompressed': { threshold: null, terminal: false },
+  '/trailing-zlib': { threshold: 0, terminal: true },
+  '/encryption': { threshold: null, terminal: true },
+};
+
+export const loginModes = Object.freeze(Object.keys(modes));
+
+export function expectedTrace(mode) {
+  assert.ok(Object.hasOwn(modes, mode));
+  const open = ['handshake-776-login', 'login-start'];
+  return modes[mode].terminal ? open
+    : [...open, 'login-ack', 'empty-known-packs', 'keep-alive', 'pong', 'configuration-finish-ack'];
+}
+
+export function createLoginPeer(mode, port, send) {
+  assert.ok(Object.hasOwn(modes, mode));
+  const options = modes[mode];
+  const trace = [];
+  let threshold = null;
+  let pending = Buffer.alloc(0);
+
+  function handle(body) {
+    switch (trace.length) {
+      case 0:
+        assert.deepEqual(body, handshake(port), 'handshake enters login on protocol 776');
+        trace.push('handshake-776-login');
+        break;
+      case 1: {
+        const prefix = Buffer.concat([Buffer.from([0]), string(loginUsername)]);
+        assert.equal(body.length, prefix.length + 16, 'Login Start includes 16-byte profile ID');
+        assert.deepEqual(body.subarray(0, prefix.length), prefix);
+        trace.push('login-start');
+        if (mode === '/encryption') {
+          // Empty server ID, two-byte dummy key, one-byte challenge, requires authentication.
+          send(outer(Buffer.from([1, 0, 2, 0xaa, 0xbb, 1, 0xcc, 1])));
+          break;
+        }
+        const finished = loginFinished(body.subarray(prefix.length), options.threshold === null);
+        threshold = options.threshold;
+        if (mode === '/trailing-zlib') {
+          send(Buffer.concat([
+            outer(Buffer.from([3, 0])),
+            outer(Buffer.concat([varint(finished.length), deflateSync(finished), Buffer.from([0])])),
+          ]));
+          break;
+        }
+        const response = packet(finished, threshold);
+        if (threshold === null) {
+          assert.ok(response[0] & 128, 'exercise a split multi-byte length');
+          send(response.subarray(0, 1));
+          send(response.subarray(1, 16));
+          send(response.subarray(16));
+        } else {
+          // Put a complete Set Compression and a partial compressed login packet into
+          // one WebSocket message. Mode must change before processing that packet.
+          send(Buffer.concat([outer(Buffer.from([3, threshold])), response.subarray(0, 7)]));
+          send(response.subarray(7));
+        }
+        break;
+      }
+      case 2:
+        assert.ok(!options.terminal, 'must not acknowledge failed login');
+        assert.deepEqual(body, Buffer.from([3]), 'Login Acknowledgement');
+        trace.push('login-ack');
+        // Three distinct configuration packets, coalesced over two WebSocket messages.
+        // At threshold 8, the known packs and Keep Alive compress, but Ping does not.
+        {
+          const batch = Buffer.concat([packet(knownPacks, threshold), packet(keepAlive, threshold), packet(ping, threshold)]);
+          send(batch.subarray(0, batch.length - 2));
+          send(batch.subarray(batch.length - 2));
+        }
+        break;
+      case 3:
+        assert.deepEqual(body, Buffer.from([7, 0]), 'client cannot claim cached packs');
+        trace.push('empty-known-packs');
+        break;
+      case 4:
+        assert.deepEqual(body, keepAlive, 'Keep Alive echoes signed 64-bit value');
+        trace.push('keep-alive');
+        break;
+      case 5:
+        assert.deepEqual(body, ping, 'Pong echoes signed 32-bit value');
+        trace.push('pong');
+        send(packet(Buffer.from([3]), threshold));
+        break;
+      case 6:
+        assert.deepEqual(body, Buffer.from([3]), 'Configuration Finish Acknowledgement');
+        trace.push('configuration-finish-ack');
+        break;
+      default:
+        assert.fail('unexpected packet after leaving configuration');
+    }
+  }
+
+  return {
+    trace,
+    receive(chunk, binary) {
+      assert.ok(binary, 'only binary messages are accepted');
+      assert.ok(pending.length + chunk.length <= fixtureLimit, 'fixture input cap');
+      pending = Buffer.concat([pending, chunk]);
+      while (pending.length) {
+        const length = readLength(pending, fixtureLimit);
+        if (!length) break;
+        const [size, prefix] = length;
+        assert.ok(size, 'empty packet');
+        const end = prefix + size;
+        if (end > pending.length) break;
+        const frame = pending.subarray(prefix, end);
+        pending = pending.subarray(end);
+        handle(packetBody(frame, threshold));
+      }
+    },
+  };
+}
