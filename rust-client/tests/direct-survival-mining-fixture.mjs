@@ -48,13 +48,14 @@ const startDirt = action(0, dirt, faces.south, 1);
 const stopDirt = action(2, dirt, faces.south, 2);
 const startStone = action(0, stone, faces.south, 3);
 const abortStone = action(1, stone, faces.down, 0);
+const retryStone = action(0, stone, faces.south, 4);
 const swing = Buffer.from([0x3f, 0]);
-const expected = [startDirt, swing, stopDirt, startStone, swing, abortStone];
+const expected = [startDirt, swing, stopDirt, startStone, swing, abortStone, retryStone, swing, abortStone];
 
 const failures = [];
 const server = createServer(async ({ url }, response) => {
   if (url === '/') return response.writeHead(200, { 'Content-Type': 'text/html' }).end(
-    '<!doctype html><p id="status"></p><canvas id="game" tabindex="0" style="display:block;width:640px;height:400px"></canvas>',
+    '<!doctype html><p id="status"></p><canvas id="game" tabindex="0" style="display:block;width:640px;height:400px"></canvas><button id="outside">Outside fixture canvas</button>',
   );
   if (!mime.has(url)) return response.writeHead(404).end();
   try {
@@ -89,7 +90,10 @@ wsServer.on('connection', socket => {
     },
     onPlayMessage(bytes) {
       const index = packets.length;
-      const phaseByPacket = ['dirt-held', 'dirt-held', 'dirt-acked', 'stone-held', 'stone-held', 'stone-released'];
+      const phaseByPacket = [
+        'dirt-held', 'dirt-held', 'dirt-acked', 'stone-held', 'stone-held', 'stone-released',
+        'stone-focus-held', 'stone-focus-held', 'stone-focus-lost',
+      ];
       assert.equal(phase, phaseByPacket[index], 'unexpected action, early STOP or stale packet after release');
       assert.deepEqual(bytes, expected[index], 'one exact raw Direct Player Action or main-hand swing');
       if (index === 2) assert.ok(performance.now() - startAckAt >= 650,
@@ -127,6 +131,12 @@ wsServer.on('connection', socket => {
       peer.sendPlay(Buffer.from([0x04, 3]));
     },
     releaseStone() { phase = 'stone-released'; },
+    retryStone() { phase = 'stone-focus-held'; },
+    acknowledgeRetry() {
+      assert.equal(packets.length, 8);
+      peer.sendPlay(Buffer.from([0x04, 4]));
+    },
+    focusLost() { phase = 'stone-focus-lost'; },
   };
   socket.on('error', error => failures.push(error.message));
   socket.on('message', (data, binary) => {
@@ -193,6 +203,16 @@ try {
     session.peer.keepAlive();
     await until(() => session.peer.keepAliveReplies === count, 'missing exact Play heartbeat response');
   };
+  const inputTicks = async () => {
+    const ticked = await page.evaluate(() => new Promise(resolve => {
+      let frame;
+      const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 2000);
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(true); });
+      });
+    }));
+    assert.ok(ticked, 'trusted held input did not reach a browser input frame');
+  };
   const position = await canvas.boundingBox();
   assert.ok(position);
   await page.mouse.move(position.x + position.width / 2, position.y + position.height / 2);
@@ -206,14 +226,7 @@ try {
   await page.mouse.down(primary);
   try {
     assert.deepEqual(await page.evaluate(() => globalThis.firstMiningPress), [true, 'mouse', 0]);
-    const ticked = await page.evaluate(() => new Promise(resolve => {
-      let frame;
-      const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 2000);
-      frame = requestAnimationFrame(() => {
-        frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(true); });
-      });
-    }));
-    assert.ok(ticked, 'trusted held input did not reach a browser input frame');
+    await inputTicks();
     await fence();
     assert.equal(session.packets.length, 0);
   } finally { await page.mouse.up(primary); }
@@ -252,9 +265,33 @@ try {
   await until(() => session.packets.length === 6, 'early release did not emit exact ABORT/DOWN/seq0');
   await delay(250);
   await fence();
-  assert.deepEqual(session.packets, expected);
+  assert.deepEqual(session.packets, expected.slice(0, 6));
   assert.equal(await revision(), stoneRevision, 'early release must not change the stone');
   assert.equal(changedPixels(stonePixels, await screenshot()), 0, 'cancelled stone remains visibly intact');
+
+  session.retryStone();
+  await page.mouse.down(primary);
+  try {
+    await until(() => session.packets.length === 8, 'new native press did not use next sequence after ABORT');
+    session.acknowledgeRetry();
+    await fence();
+    await canvas.evaluate(element => element.addEventListener('blur', event => {
+      globalThis.miningBlurTrusted = event.isTrusted;
+    }, { once: true }));
+    session.focusLost();
+    await page.locator('#outside').focus();
+    assert.equal(await page.evaluate(() => globalThis.miningBlurTrusted), true, 'browser-generated focus loss');
+    await until(() => session.packets.length === 9, 'focus lost with primary held did not abort exactly once');
+    await canvas.focus();
+    await inputTicks();
+    await fence();
+    assert.deepEqual(session.packets, expected, 'refocusing must not reuse the same physically held primary');
+  } finally { await page.mouse.up(primary); }
+  await inputTicks();
+  await fence();
+  assert.deepEqual(session.packets, expected, 'release after focus abort cannot send a second ABORT');
+  assert.equal(await revision(), stoneRevision, 'focus interruption must not change the stone');
+  assert.equal(changedPixels(stonePixels, await screenshot()), 0, 'focus-interrupted stone remains visibly intact');
 
   await page.keyboard.down('w');
   try { await until(() => session.peer.movement.length > 0, 'trusted movement after mining not observed'); }
