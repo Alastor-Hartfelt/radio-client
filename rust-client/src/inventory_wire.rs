@@ -330,6 +330,296 @@ impl ReceiptInput<'_> {
     }
 }
 
+/// Numeric view only. Raw component bytes remain private and cannot be
+/// converted to the simple sendable ItemStack used by the older fixtures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReadonlyInventoryView {
+    pub revision: i32,
+    pub occupied_slots: usize,
+    pub component_slots: usize,
+    pub total_items: u32,
+    pub selected_hotbar: Option<u8>,
+    pub cursor_count: u32,
+    pub cursor_has_components: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadonlyInventoryError {
+    Inventory(InventoryError),
+    Stack(StackReceiptError),
+    InvalidMenu,
+    InvalidRevision,
+    Budget,
+}
+
+const PLAYER_MENU_SLOTS: usize = 46;
+const READONLY_BUDGET: usize = 64 * 1024;
+const MAX_REVISION: i32 = crate::client_inventory::MAX_CONTAINER_REVISION;
+
+struct ReadonlyStack<'a> {
+    wire: &'a [u8],
+    count: u32,
+    has_components: bool,
+}
+
+struct StoredStack {
+    wire: Box<[u8]>,
+    count: u32,
+    has_components: bool,
+}
+
+impl ReadonlyStack<'_> {
+    fn owned(self) -> StoredStack {
+        StoredStack {
+            wire: self.wire.into(),
+            count: self.count,
+            has_components: self.has_components,
+        }
+    }
+}
+
+enum ReadonlyUpdate<'a> {
+    Full {
+        menu: i32,
+        revision: i32,
+        slots: Vec<Option<ReadonlyStack<'a>>>,
+        cursor: Option<ReadonlyStack<'a>>,
+    },
+    Slot {
+        menu: i32,
+        revision: i32,
+        slot: i16,
+        stack: Option<ReadonlyStack<'a>>,
+    },
+    Cursor(Option<ReadonlyStack<'a>>),
+    Selected(u8),
+    PlayerSlot(i32, Option<ReadonlyStack<'a>>),
+}
+
+fn decode_readonly(id: i32, fields: &[u8]) -> Result<ReadonlyUpdate<'_>, ReadonlyInventoryError> {
+    use ReadonlyInventoryError::*;
+    if fields.len() > READONLY_BUDGET {
+        return Err(Budget);
+    }
+    let mut input = Input(fields);
+    let result = match id {
+        CLIENTBOUND_CONTAINER_CONTENT => {
+            let menu = input.varint().map_err(Inventory)?;
+            let revision = input.varint().map_err(Inventory)?;
+            let count = usize::try_from(input.varint().map_err(Inventory)?)
+                .map_err(|_| Inventory(InventoryError::InvalidSlotCount))?;
+            if count > MAX_CONTAINER_SLOTS || (menu == 0 && count != PLAYER_MENU_SLOTS) {
+                return Err(Inventory(InventoryError::InvalidSlotCount));
+            }
+            if input.0.len() <= count {
+                return Err(Inventory(InventoryError::Incomplete));
+            }
+            let slots = (0..count)
+                .map(|_| input.readonly_stack())
+                .collect::<Result<_, _>>()?;
+            ReadonlyUpdate::Full {
+                menu,
+                revision,
+                slots,
+                cursor: input.readonly_stack()?,
+            }
+        }
+        CLIENTBOUND_CONTAINER_SLOT => ReadonlyUpdate::Slot {
+            menu: input.varint().map_err(Inventory)?,
+            revision: input.varint().map_err(Inventory)?,
+            slot: input.short().map_err(Inventory)?,
+            stack: input.readonly_stack()?,
+        },
+        CLIENTBOUND_CURSOR_ITEM => ReadonlyUpdate::Cursor(input.readonly_stack()?),
+        CLIENTBOUND_HELD_SLOT => {
+            ReadonlyUpdate::Selected(hotbar(input.varint().map_err(Inventory)?).map_err(Inventory)?)
+        }
+        CLIENTBOUND_PLAYER_INVENTORY => {
+            ReadonlyUpdate::PlayerSlot(input.varint().map_err(Inventory)?, input.readonly_stack()?)
+        }
+        _ => return Err(Inventory(InventoryError::UnsupportedPacket(id))),
+    };
+    if !input.0.is_empty() {
+        return Err(Inventory(InventoryError::TrailingBytes));
+    }
+    Ok(result)
+}
+
+impl<'a> Input<'a> {
+    fn readonly_stack(&mut self) -> Result<Option<ReadonlyStack<'a>>, ReadonlyInventoryError> {
+        let wire = validate_received_stack_prefix(self.0).map_err(ReadonlyInventoryError::Stack)?;
+        let mut header = ReceiptInput(wire);
+        let count = header.varint().map_err(ReadonlyInventoryError::Stack)?;
+        let result = if count == 0 {
+            None
+        } else {
+            header.varint().map_err(ReadonlyInventoryError::Stack)?; // Item ID is already validated.
+            let add = header.varint().map_err(ReadonlyInventoryError::Stack)?;
+            let remove = header.varint().map_err(ReadonlyInventoryError::Stack)?;
+            Some(ReadonlyStack {
+                wire,
+                count: count as u32,
+                has_components: add != 0 || remove != 0,
+            })
+        };
+        self.0 = &self.0[wire.len()..];
+        Ok(result)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ReadonlyInventory {
+    snapshot: Option<ReadonlySnapshot>,
+    selected: Option<u8>,
+}
+
+struct ReadonlySnapshot {
+    revision: i32,
+    slots: Vec<Option<StoredStack>>,
+    cursor: Option<StoredStack>,
+    bytes: usize,
+}
+
+impl ReadonlyInventory {
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn view(&self) -> Option<ReadonlyInventoryView> {
+        let snapshot = self.snapshot.as_ref()?;
+        let mut result = ReadonlyInventoryView {
+            revision: snapshot.revision,
+            occupied_slots: 0,
+            component_slots: 0,
+            total_items: 0,
+            selected_hotbar: self.selected,
+            cursor_count: snapshot.cursor.as_ref().map_or(0, |s| s.count),
+            cursor_has_components: snapshot.cursor.as_ref().is_some_and(|s| s.has_components),
+        };
+        for slot in snapshot.slots.iter().flatten() {
+            result.occupied_slots += 1;
+            result.component_slots += usize::from(slot.has_components);
+            result.total_items += slot.count;
+        }
+        Some(result)
+    }
+
+    /// Parse the entire packet before touching the retained snapshot, then
+    /// validate revision, indices and memory budget before any replacement.
+    pub(crate) fn observe(&mut self, id: i32, fields: &[u8]) -> Result<(), ReadonlyInventoryError> {
+        use ReadonlyInventoryError::*;
+        match decode_readonly(id, fields)? {
+            ReadonlyUpdate::Full {
+                menu,
+                revision,
+                slots,
+                cursor,
+            } => {
+                if menu < 0 {
+                    return Err(InvalidMenu);
+                }
+                validate_readonly_revision(None, revision)?;
+                if menu != 0 {
+                    self.clear();
+                    return Ok(());
+                }
+                validate_readonly_revision(self.snapshot.as_ref().map(|s| s.revision), revision)?;
+                let bytes = slots.iter().flatten().map(|s| s.wire.len()).sum::<usize>()
+                    + cursor.as_ref().map_or(0, |s| s.wire.len());
+                if bytes > READONLY_BUDGET {
+                    return Err(Budget);
+                }
+                self.snapshot = Some(ReadonlySnapshot {
+                    revision,
+                    slots: slots
+                        .into_iter()
+                        .map(|s| s.map(ReadonlyStack::owned))
+                        .collect(),
+                    cursor: cursor.map(ReadonlyStack::owned),
+                    bytes,
+                });
+            }
+            ReadonlyUpdate::Slot {
+                menu,
+                revision,
+                slot,
+                stack,
+            } => {
+                if menu < 0 {
+                    return Err(InvalidMenu);
+                }
+                validate_readonly_revision(None, revision)?;
+                if menu != 0 {
+                    self.clear();
+                    return Ok(());
+                }
+                let index = usize::try_from(slot)
+                    .ok()
+                    .filter(|i| *i < PLAYER_MENU_SLOTS)
+                    .ok_or(Inventory(InventoryError::InvalidSlotCount))?;
+                if let Some(snapshot) = self.snapshot.as_mut() {
+                    validate_readonly_revision(Some(snapshot.revision), revision)?;
+                    replace_readonly_stack(&mut snapshot.slots[index], &mut snapshot.bytes, stack)?;
+                    snapshot.revision = revision;
+                }
+            }
+            ReadonlyUpdate::Cursor(stack) => {
+                if let Some(snapshot) = self.snapshot.as_mut() {
+                    replace_readonly_stack(&mut snapshot.cursor, &mut snapshot.bytes, stack)?;
+                }
+            }
+            ReadonlyUpdate::Selected(slot) => self.selected = Some(slot),
+            ReadonlyUpdate::PlayerSlot(slot, stack) => {
+                // The existing native model only verifies dedicated hotbar
+                // indices. Do not guess the mapping of a more general update:
+                // hide this snapshot until another authoritative full packet.
+                if !((0..=40).contains(&slot)) {
+                    return Err(Inventory(InventoryError::InvalidSlotCount));
+                }
+                if slot >= 9 {
+                    self.clear();
+                } else if let Some(snapshot) = self.snapshot.as_mut() {
+                    replace_readonly_stack(
+                        &mut snapshot.slots[36 + slot as usize],
+                        &mut snapshot.bytes,
+                        stack,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_readonly_revision(
+    current: Option<i32>,
+    revision: i32,
+) -> Result<(), ReadonlyInventoryError> {
+    let valid = (0..=MAX_REVISION).contains(&revision)
+        && current.is_none_or(|old| ((revision - old) & MAX_REVISION) < (MAX_REVISION + 1) / 2);
+    if valid {
+        Ok(())
+    } else {
+        Err(ReadonlyInventoryError::InvalidRevision)
+    }
+}
+
+fn replace_readonly_stack(
+    destination: &mut Option<StoredStack>,
+    bytes: &mut usize,
+    stack: Option<ReadonlyStack<'_>>,
+) -> Result<(), ReadonlyInventoryError> {
+    let before = destination.as_ref().map_or(0, |s| s.wire.len());
+    let after = stack.as_ref().map_or(0, |s| s.wire.len());
+    let next = *bytes - before + after;
+    if next > READONLY_BUDGET {
+        return Err(ReadonlyInventoryError::Budget);
+    }
+    *destination = stack.map(ReadonlyStack::owned);
+    *bytes = next;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +628,130 @@ mod tests {
         item_id: 300,
         count: 64,
     });
+
+    const COMPONENT_STACK: &[u8] =
+        b"\x01\xbf\x07\x04\x01\x03\x07\x04\x06\x08\0\x01X\x0b\x01\x08\0\x01L\0";
+
+    fn readonly_full(revision: i32) -> Vec<u8> {
+        let mut fields = vec![0];
+        encode_varint(revision, &mut fields);
+        fields.push(46);
+        fields.extend([0; 36]);
+        fields.extend(COMPONENT_STACK);
+        fields.extend([0; 9]);
+        fields.push(0);
+        fields
+    }
+
+    #[test]
+    fn readonly_snapshot_keeps_exact_patch_and_count_without_editable_conversion() {
+        let mut inv = ReadonlyInventory::default();
+        assert!(inv.view().is_none());
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[8]).unwrap();
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(0x7fff))
+            .unwrap();
+        assert_eq!(
+            inv.view(),
+            Some(ReadonlyInventoryView {
+                revision: 0x7fff,
+                occupied_slots: 1,
+                component_slots: 1,
+                total_items: 1,
+                selected_hotbar: Some(8),
+                cursor_count: 0,
+                cursor_has_components: false,
+            })
+        );
+        let mut stack = COMPONENT_STACK.to_vec();
+        stack[0] = 2;
+        let mut slot = vec![0, 0, 0, 36]; // Revision wraps to zero.
+        slot.extend(&stack);
+        inv.observe(CLIENTBOUND_CONTAINER_SLOT, &slot).unwrap();
+        inv.observe(CLIENTBOUND_CURSOR_ITEM, COMPONENT_STACK)
+            .unwrap();
+        let snapshot = inv.snapshot.as_ref().unwrap();
+        assert_eq!(&*snapshot.slots[36].as_ref().unwrap().wire, &stack);
+        assert_eq!(&*snapshot.cursor.as_ref().unwrap().wire, COMPONENT_STACK);
+        assert_eq!(inv.view().unwrap().total_items, 2);
+        assert_eq!(inv.view().unwrap().cursor_count, 1);
+        assert!(inv.view().unwrap().cursor_has_components);
+        assert_eq!(
+            decode_clientbound(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(0)),
+            Err(InventoryError::UnsupportedComponents)
+        );
+    }
+
+    #[test]
+    fn invalid_readonly_updates_are_atomic_and_foreign_menu_hides_view() {
+        let mut inv = ReadonlyInventory::default();
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(5))
+            .unwrap();
+        let prior = inv.view();
+        let mut malformed = readonly_full(6);
+        // The full payload is otherwise correct, but cursor uses an unknown
+        // un-delimited component. A preceding valid slot cannot be committed.
+        malformed.pop();
+        malformed.extend([1, 1, 1, 0, 1]);
+        assert_eq!(
+            inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &malformed),
+            Err(ReadonlyInventoryError::Stack(
+                StackReceiptError::UnsupportedComponents
+            ))
+        );
+        assert_eq!(
+            inv.observe(CLIENTBOUND_CONTAINER_SLOT, &[0, 4, 0, 36, 0]),
+            Err(ReadonlyInventoryError::InvalidRevision)
+        );
+        assert_eq!(
+            inv.observe(CLIENTBOUND_CONTAINER_SLOT, &[0, 6, 0, 46, 0]),
+            Err(ReadonlyInventoryError::Inventory(
+                InventoryError::InvalidSlotCount
+            ))
+        );
+        assert_eq!(
+            inv.observe(CLIENTBOUND_CURSOR_ITEM, &[0, 0]),
+            Err(ReadonlyInventoryError::Inventory(
+                InventoryError::TrailingBytes
+            ))
+        );
+        assert_eq!(inv.view(), prior);
+        assert_eq!(
+            &*inv.snapshot.as_ref().unwrap().slots[36]
+                .as_ref()
+                .unwrap()
+                .wire,
+            COMPONENT_STACK
+        );
+        assert_eq!(
+            inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &[2, 0, 1, 0, 0]),
+            Ok(())
+        );
+        assert!(inv.view().is_none());
+    }
+
+    #[test]
+    fn incremental_packets_cannot_outgrow_the_readonly_budget() {
+        let mut inv = ReadonlyInventory::default();
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(1))
+            .unwrap();
+        let large_name = 14_000_u16;
+        let large = large_name.to_be_bytes();
+        for index in 0..5 {
+            let mut slot = vec![0, 1, 0, index, 1, 1, 1, 0, 6, 8, large[0], large[1]];
+            slot.resize(slot.len() + usize::from(large_name), b'x');
+            let before = inv.view();
+            let result = inv.observe(CLIENTBOUND_CONTAINER_SLOT, &slot);
+            if index < 4 {
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_eq!(result, Err(ReadonlyInventoryError::Budget));
+                assert_eq!(inv.view(), before);
+                assert!(inv.snapshot.as_ref().unwrap().slots[usize::from(index)].is_none());
+            }
+        }
+        inv.clear();
+        assert!(inv.view().is_none());
+    }
 
     #[test]
     fn receipt_preserves_exact_supported_component_bytes_and_stops_before_next_field() {
