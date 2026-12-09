@@ -565,6 +565,16 @@ impl Probe {
             return;
         }
         self.direct_preview_leaving = Some(true);
+        if let Some(live) = &self.live {
+            {
+                let mut world = live.terrain.borrow_mut();
+                world.preview_audio_retired = true;
+                world.sounds.clear();
+            }
+            if let Some(renderer) = &live.renderer {
+                renderer.mute_preview_audio();
+            }
+        }
         if let Err(error) = self.socket.close_with_code(1000) {
             self.settle(Err(error));
             return;
