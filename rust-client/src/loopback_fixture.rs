@@ -26,6 +26,10 @@ pub(crate) fn craft_target_from_href(href: &str) -> Option<String> {
     fixed_page_target(href, "/local-craft.html", "/local-direct-craft")
 }
 
+pub(crate) fn creative_roundtrip_target_from_href(href: &str) -> Option<String> {
+    fixed_page_target(href, "/local-creative-roundtrip.html", "/local-direct-creative-roundtrip")
+}
+
 pub(crate) fn door_target_from_href(href: &str) -> Option<String> {
     fixed_page_target(href, "/local-door.html", "/local-direct-door")
 }
@@ -97,6 +101,25 @@ fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creative_roundtrip_derives_only_its_exact_same_origin_target() {
+        assert_eq!(creative_roundtrip_target_from_href("http://127.0.0.1:1234/local-creative-roundtrip.html").as_deref(),
+            Some("ws://127.0.0.1:1234/local-direct-creative-roundtrip"));
+        for outside in [
+            "https://127.0.0.1:1234/local-creative-roundtrip.html",
+            "http://localhost:1234/local-creative-roundtrip.html",
+            "http://127.0.0.1:01234/local-creative-roundtrip.html",
+            "http://127.0.0.1:1234/local-creative-roundtrip.html?port=1235",
+            "http://127.0.0.1:1234/local-creative-roundtrip.html#next",
+            "http://127.0.0.1:1234/local-preview.html",
+            "http://127.0.0.1:1234/local-play.html",
+            "http://127.0.0.1:1234/local-direct-creative.html",
+        ] {
+            assert_eq!(creative_roundtrip_target_from_href(outside), None, "{outside}");
+        }
+    }
+
 
     #[test]
     fn local_preview_is_same_exact_loopback_origin_and_fixed_path() {
