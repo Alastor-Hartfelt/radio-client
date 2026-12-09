@@ -138,6 +138,24 @@ a live world, arbitrary menu types, other recipes, or touch interactions.
 The ordinary Rust preview and the separate read-only Local Play page are
 not made into crafting clients by this test.
 
+## Independent Java 26.2 ordering check
+
+The [optional local Minestom test scene](../tests/minestom-interop/README.md)
+runs a separate Apache-2.0 implementation of protocol 776 in an isolated
+loopback namespace. Its Configuration exchange and first rendered column
+were exercised through the existing Wisp operator. The server sends a
+validated Chunk With Light and finishes its batch **before** the first
+absolute Player Position. Radio acknowledges the batch without exposing
+the scenery, and only renders after position establishes the current
+dimension's camera.
+
+Unanchored scene events share normal memory limits and are discarded on
+invalid state, connection close or Respawn. A relative first position does
+not qualify. Standard CI repeats those guarantees with a controlled peer,
+including a real packaged Chromium frame after the late absolute position.
+The independent backend is optional; it does not add a Java dependency to
+the client or prove stock server, Direct EaglerX or full playability.
+
 ## Separate transport smoke from playability
 
 Start with a configuration or first-column smoke test through the selected transport. A successful configuration proves only that the offline login and configuration exchange completed. The first-column probe closes once it can render one recognized world column; moving afterward is local and does not prove the server accepted movement. The ordinary interactive fixture has a short timeout. The separate observer can verify a longer route and reconnect, but its no-item-action scope cannot establish the full playability check below.
