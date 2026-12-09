@@ -8,7 +8,9 @@ const controlHint = document.getElementById("local-preview-controls");
 const keyboardHint = controlHint?.innerHTML;
 const status = document.getElementById("local-preview-status");
 const renderer = document.getElementById("status");
-const canvas = document.getElementById("game");
+let canvas = document.getElementById("game");
+let canvasBackend;
+let preferWebGl = false;
 const REJOIN_DELAY_MS = 5_000;
 const CLEAN_LEAVE = "Direct local preview left";
 let wasm;
@@ -19,6 +21,30 @@ let retryTimer;
 function isLocalPreview() {
   const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/local-preview\.html$/.exec(location.href);
   return match !== null && Number(match[1]) <= 65535;
+}
+
+function freshCanvas() {
+  // A canvas can only have one context type. Probe on a fresh detached
+  // clone and never hand a failed WebGPU canvas to the WebGL2 renderer.
+  const replacement = canvas.cloneNode(true);
+  for (const name of replacement.getAttributeNames()) {
+    if (name.startsWith("data-")) replacement.removeAttribute(name);
+  }
+  return replacement;
+}
+
+function useCanvas(replacement, backend) {
+  if (replacement !== canvas) {
+    const restoreFocus = document.activeElement === canvas;
+    canvas.replaceWith(replacement);
+    canvas = replacement;
+    if (restoreFocus) canvas.focus({preventScroll: true});
+  }
+  canvasBackend = backend;
+}
+
+function disposeGpu(gpu) {
+  try { gpu?.dispose(); } catch { /* Renderer cleanup must not unlock or redial a live session. */ }
 }
 
 function show(state, message) {
@@ -69,6 +95,9 @@ function finish(current, state, message) {
   current.observer?.disconnect();
   current.noticeObserver?.disconnect();
   hidePreviewExtras();
+  current.ended = true;
+  disposeGpu(current.gpu);
+  current.gpu = undefined;
   attempt = undefined;
   retryAt = performance.now() + REJOIN_DELAY_MS;
   refreshControls();
@@ -76,19 +105,41 @@ function finish(current, state, message) {
   releaseAfterCooldown();
 }
 
+function stopForWebGpuLoss(current) {
+  if (attempt !== current || current.ended || current.leaveRequested) return;
+  if (!current.dialStarted) {
+    current.startupGpuLost = true;
+    return;
+  }
+  preferWebGl = true;
+  current.rendererFailed = true;
+  current.leaveRequested = true;
+  current.noticeObserver?.disconnect();
+  hidePreviewExtras();
+  show("error", "WebGPU stopped. Waiting for the local session to close…");
+  refreshControls();
+  // Native settlement retires input/render owners; this is not a normal Leave.
+  current.gpuAbort.abort();
+}
+
 function inspectFrame(current) {
   if (attempt !== current || current.leaveRequested || !current.session) return;
   if (renderer.dataset.state === "error") {
+    if (current.gpu) {
+      stopForWebGpuLoss(current);
+      return;
+    }
     current.rendererFailed = true;
     show("error", "The renderer stopped. Closing the local session…");
     requestLeave(current, false);
     return;
   }
   if (status.dataset.state !== "connecting" || renderer.dataset.state !== "ready" ||
-      renderer.dataset.renderer !== "webgl2" || canvas.dataset.fixtureRenderActive !== "true" ||
+      renderer.dataset.renderer !== current.backend || canvas.dataset.fixtureRenderActive !== "true" ||
       !(Number(canvas.dataset.vertices) > 0)) return;
   current.active = true;
-  show("active", "Local preview active · WebGL2.");
+  const backendLabel = current.backend === "webgpu" ? "WebGPU" : "WebGL2";
+  show("active", `Local preview active · ${backendLabel}.`);
   refreshNotices(current);
   if (inventory) inventory.hidden = false;
   if (touchPanel?.querySelector('[data-mode="readonly-preview"]')) {
@@ -110,8 +161,8 @@ function requestLeave(current, byUser) {
   hidePreviewExtras();
   if (byUser) show("leaving", current.active ? "Leaving the local preview…" : "Canceling Join…");
   refreshControls();
-  // During Wasm preparation there is no socket. start() observes leaveRequested
-  // before calling the binding. After that point, native owns socket teardown.
+  // During Wasm and renderer preparation there is no socket. start()
+  // observes leaveRequested before the binding; after that, native owns teardown.
   if (!current.session) return;
   try {
     current.session.leave();
@@ -121,6 +172,33 @@ function requestLeave(current, byUser) {
     current.leaveFailed = true;
     show("error", "Couldn’t request a clean leave. Waiting for the local session to close…");
   }
+}
+
+async function prepareWebGpu(current) {
+  if (preferWebGl || !globalThis.navigator?.gpu ||
+      typeof wasm.probe_eagler_local_preview_webgpu !== "function") return;
+  let gpu;
+  try {
+    const candidate = freshCanvas();
+    const { makeWebGpuRenderer } = await import("./webgpu.js");
+    if (attempt !== current || current.leaveRequested || !isLocalPreview()) return;
+    gpu = await makeWebGpuRenderer(candidate, () => new Float32Array(0), () => stopForWebGpuLoss(current));
+    if (attempt !== current || current.leaveRequested || !isLocalPreview()) return;
+    if (current.startupGpuLost) return;
+    useCanvas(candidate, "webgpu");
+    current.gpu = gpu;
+    gpu = undefined;
+  } catch {
+    // A failed or timed-out startup has not dialed. Use WebGL2 below once.
+  } finally {
+    disposeGpu(gpu);
+  }
+}
+
+function rendererFailureMessage(current) {
+  return current.backend === "webgpu"
+    ? "WebGPU stopped. The next Join will use WebGL2."
+    : "The WebGL2 renderer stopped.";
 }
 
 async function start(current) {
@@ -135,6 +213,24 @@ async function start(current) {
       return;
     }
     if (!isLocalPreview()) throw new Error("Not the local preview page.");
+    await prepareWebGpu(current);
+    if (attempt !== current) return;
+    if (current.leaveRequested) {
+      finish(current, "closed", "Join canceled before connecting.");
+      return;
+    }
+    if (!isLocalPreview()) throw new Error("Not the local preview page.");
+    // A loss callback can land after the helper returned but before this
+    // continuation runs. The unused GPU canvas is still replaceable here.
+    if (current.gpu && current.startupGpuLost) {
+      disposeGpu(current.gpu);
+      current.gpu = undefined;
+    }
+    if (!current.gpu) {
+      if (canvasBackend === "webgpu") useCanvas(freshCanvas(), "webgl2");
+      else canvasBackend = "webgl2";
+    }
+    current.backend = canvasBackend;
     show("connecting", "Connecting to the local test harness…");
     current.observer = new MutationObserver(() => inspectFrame(current));
     if (notices) {
@@ -143,11 +239,21 @@ async function start(current) {
     }
     current.observer.observe(renderer, {attributes: true, attributeFilter: ["data-state", "data-renderer"]});
     current.observer.observe(canvas, {attributes: true, attributeFilter: ["data-vertices", "data-fixture-render-active"]});
-    current.session = wasm.probe_eagler_local_preview();
+    // Exactly one binding may be invoked per trusted Join. Any native
+    // rejection or renderer failure from this point is terminal, not fallback.
+    if (current.gpu) {
+      current.gpuAbort = new AbortController();
+      current.dialStarted = true;
+      current.session = wasm.probe_eagler_local_preview_webgpu(
+        current.gpu.draw, current.gpu.replaceMesh, current.gpuAbort.signal);
+    } else {
+      current.dialStarted = true;
+      current.session = wasm.probe_eagler_local_preview();
+    }
     inspectFrame(current);
     const result = await current.session.done;
     if (current.rendererFailed) {
-      finish(current, "error", "The WebGL2 renderer stopped.");
+      finish(current, "error", rendererFailureMessage(current));
     } else if (current.userLeave && !current.leaveFailed && result === CLEAN_LEAVE) {
       finish(current, "closed", current.active ? "You left the local preview." : "Join canceled.");
     } else {
@@ -155,7 +261,7 @@ async function start(current) {
     }
   } catch {
     if (current.rendererFailed) {
-      finish(current, "error", "The WebGL2 renderer stopped.");
+      finish(current, "error", rendererFailureMessage(current));
     } else if (current.userLeave) {
       finish(current, "error", current.active
         ? "The local session disconnected before confirming Leave."
@@ -163,7 +269,7 @@ async function start(current) {
     } else {
       finish(current, "error", current.active
         ? "The local session disconnected unexpectedly."
-        : "Couldn’t join. Check that the local test harness is running and WebGL2 is available.");
+        : "Couldn’t join. Check that the local test harness is running and WebGPU or WebGL2 is available.");
     }
   }
 }
