@@ -60,7 +60,7 @@ pub trait Quad {
     fn y_span(&self) -> [f32; 2];
     fn surface(&self) -> FaceSurface { FaceSurface::Opaque }
     /// Render-only local X/Z shift; default keeps all existing voxel surfaces.
-    fn plant_offset(&self) -> [f32; 2] { [0.0; 2] }
+    fn plant_offset(&self) -> [f32; 3] { [0.0; 3] }
 }
 
 impl Quad for Face {
@@ -80,6 +80,9 @@ impl Quad for MeshFace {
         self.y.map(|units| f32::from(units) / f32::from(CELL_Y))
     }
     fn surface(&self) -> FaceSurface { self.surface }
+    fn plant_offset(&self) -> [f32; 3] {
+        plant_kind(self.face.state).map_or([0.0; 3], |plant| plant.visual_offset(self.face.position).map(|v| v as f32))
+    }
 }
 
 const CELL_Y: u8 = 16;

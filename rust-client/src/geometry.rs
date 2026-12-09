@@ -37,12 +37,12 @@ pub(crate) fn visit_quad_vertices(quad: &impl Quad, mut visit: impl FnMut(Vertex
     let f = quad.face();
     if quad.surface() == FaceSurface::CrossedPlant {
         let [min_y, max_y] = quad.y_span();
-        let [dx, dz] = quad.plant_offset();
+        let [dx, dy, dz] = quad.plant_offset();
         // Original asset-free tapered blades rather than a filled unit cube.
         // Two crossed planes, explicitly double-sided for existing culling.
         const DIAGONAL: f32 = std::f32::consts::FRAC_1_SQRT_2;
         for (slope, normal) in [(1.0_f32, [-DIAGONAL, 0.0, DIAGONAL]), (-1.0, [DIAGONAL, 0.0, DIAGONAL])] {
-            let point = |u: f32, y: f32| [0.5 + u + dx, y, 0.5 + slope * u + dz];
+            let point = |u: f32, y: f32| [0.5 + u + dx, y + dy, 0.5 + slope * u + dz];
             let corners = [point(-0.38, min_y), point(0.38, min_y),
                 point(0.14, max_y), point(-0.14, max_y)];
             for (winding, face_normal) in [
@@ -120,7 +120,7 @@ mod tests {
             fn face(&self) -> Face { Face { position: [-2, -1, 8], direction: 0, state: 52 } }
             fn y_span(&self) -> [f32; 2] { [0.0, 0.5] }
             fn surface(&self) -> FaceSurface { FaceSurface::CrossedPlant }
-            fn plant_offset(&self) -> [f32; 2] { [0.125, -0.25] }
+            fn plant_offset(&self) -> [f32; 3] { [0.125, 0.0, -0.25] }
         }
         let vertices = triangles(&[Plant]);
         assert_eq!(vertices.len(), 24);

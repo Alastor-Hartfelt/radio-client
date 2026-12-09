@@ -144,6 +144,20 @@ impl BlockShape {
         self.visual
     }
 
+    /// Flowers move their selection outline horizontally with the visual
+    /// hash. Grass/fern keep the centered target despite visual offsets.
+    pub fn outline_at(self, block: [i32; 3]) -> Option<Aabb> {
+        let mut shift = block.map(f64::from);
+        if let ShapeMaterial::Plant(plant) = self.material {
+            if plant.is_flower() {
+                let offset = plant.visual_offset(block);
+                shift[0] += offset[0];
+                shift[2] += offset[2];
+            }
+        }
+        self.bounds.translated(shift)
+    }
+
     pub fn overlaps_world(self, block_pos: [i32; 3], query: Aabb) -> Option<bool> {
         self.collision.map_or(Some(false), |local| {
             Some(local.translated(block_pos.map(f64::from))?.overlaps(query))
@@ -213,10 +227,11 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
     if let Some(kind) = plant_kind(state) {
         // Pinned 26.2 collision index 0 (empty), static outline index 20.
         // Grass/fern model randomization does not move this hit outline.
+        let (margin, height) = if kind.is_flower() { (5.0 / 16.0, 10) } else { (2.0 / 16.0, 13) };
         return ShapeLookup::Solid(BlockShape {
-            bounds: Aabb { min: [2.0 / 16.0, 0.0, 2.0 / 16.0], max: [14.0 / 16.0, 13.0 / 16.0, 14.0 / 16.0] },
+            bounds: Aabb { min: [margin, 0.0, margin], max: [1.0 - margin, f64::from(height) / 16.0, 1.0 - margin] },
             collision: None,
-            visual: full_width_height(13),
+            visual: full_width_height(height),
             material: ShapeMaterial::Plant(kind),
             occlusion: SolidOcclusion::NonOpaque,
             slab: None,
@@ -360,10 +375,29 @@ mod tests {
             assert_eq!(network_preview_voxel(raw).unwrap().world_state(), raw);
             assert!(!projected_state_blocks_motion(raw));
         }
-        for raw in [2_247, 2_251, 2_321, 2_324, 2_325, 2_333, 86] {
+        for raw in [2_247, 2_251, 2_320, 2_322, 2_326, 2_334, 86] {
             assert_eq!(plant_kind(raw), None);
             assert_eq!(network_preview_voxel(raw), None);
         }
+    }
+
+    #[test]
+    fn flower_targets_move_but_grass_target_and_all_collisions_stay_distinct() {
+        for raw in [2_321, 2_324, 2_325, 2_333] {
+            let ShapeLookup::Solid(shape) = lookup_block_shape(raw) else { panic!("flower {raw}"); };
+            assert_eq!(shape.collision_bounds(), None);
+            assert_eq!(shape.outline_at([0, 0, 0]).unwrap().min(), [1.0 / 16.0, 0.0, 1.0 / 16.0]);
+            assert_eq!(shape.outline_at([0, 0, 0]).unwrap().max(), [7.0 / 16.0, 10.0 / 16.0, 7.0 / 16.0]);
+            for [x, y, z] in [[-30000000, -64, 29999999], [-23, 301, -11], [31, 0, 18]] {
+                let shifted = shape.outline_at([x, y, z]).unwrap();
+                for axis in [0, 2] {
+                    assert!(shifted.min()[axis] >= f64::from([x, y, z][axis]));
+                    assert!(shifted.max()[axis] <= f64::from([x, y, z][axis]) + 1.0);
+                }
+            }
+        }
+        let ShapeLookup::Solid(grass) = lookup_block_shape(2_248) else { panic!("grass"); };
+        assert_eq!(grass.outline_at([0, 0, 0]), Some(grass.bounds));
     }
 
     #[test]

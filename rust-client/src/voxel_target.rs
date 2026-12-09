@@ -3,12 +3,12 @@
 use crate::{block_shapes::{lookup_block_shape, Aabb, ShapeLookup}, world::{BlockState, World}};
 
 fn outline_bounds(state: BlockState, position: [i32; 3]) -> Option<Aabb> {
-    let local = match lookup_block_shape(state) {
-        ShapeLookup::Solid(shape) => shape.bounds,
-        ShapeLookup::Empty => return None,
-        ShapeLookup::Unverified | ShapeLookup::InvalidState => Aabb::new([0.0; 3], [1.0; 3])?,
-    };
-    local.translated(position.map(f64::from))
+    match lookup_block_shape(state) {
+        ShapeLookup::Solid(shape) => shape.outline_at(position),
+        ShapeLookup::Empty => None,
+        ShapeLookup::Unverified | ShapeLookup::InvalidState =>
+            Aabb::new([0.0; 3], [1.0; 3])?.translated(position.map(f64::from)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

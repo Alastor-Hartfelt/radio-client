@@ -134,14 +134,42 @@ pub enum PlantKind {
     ShortGrass,
     Fern,
     DeadBush,
+    Dandelion,
+    Poppy,
+    BlueOrchid,
+    Cornflower,
+}
+
+impl PlantKind {
+    pub const fn is_flower(self) -> bool {
+        matches!(self, Self::Dandelion | Self::Poppy | Self::BlueOrchid | Self::Cornflower)
+    }
+
+    /// Pinned Mojang 26.2 Mth.getSeed / plant offset; y is deliberately zero.
+    /// Promotion order matters for negative positions and large coordinates:
+    /// Java x first wraps as signed i32, z as signed i64, then the hash wraps i64.
+    pub fn visual_offset(self, [x, _, z]: [i32; 3]) -> [f64; 3] {
+        if self == Self::DeadBush { return [0.0; 3]; }
+        let mix = i64::from(x.wrapping_mul(3_129_871)) ^ i64::from(z).wrapping_mul(116_129_781);
+        let seed = mix.wrapping_mul(mix).wrapping_mul(42_317_861)
+            .wrapping_add(mix.wrapping_mul(11)) >> 16;
+        let unit = |bit: u32| f64::from(((seed >> bit) & 15) as f32 / 15.0_f32);
+        let horizontal = |bit| ((unit(bit) - 0.5) * 0.5).clamp(-0.25, 0.25);
+        let y = if self.is_flower() { 0.0 } else { (unit(4) - 1.0) * f64::from(0.2_f32) };
+        [horizontal(0), y, horizontal(8)]
+    }
 }
 
 pub const fn plant_kind(raw: u32) -> Option<PlantKind> {
-    // Pinned Java 26.2 block_behaviour.json L1042–1044; flower offsets are separate.
+    // Pinned Java 26.2 block_behaviour.json rows 1042–1044 and 1069–1083.
     match raw {
         2_248 => Some(PlantKind::ShortGrass),
         2_249 => Some(PlantKind::Fern),
         2_250 => Some(PlantKind::DeadBush),
+        2_321 => Some(PlantKind::Dandelion),
+        2_324 => Some(PlantKind::Poppy),
+        2_325 => Some(PlantKind::BlueOrchid),
+        2_333 => Some(PlantKind::Cornflower),
         _ => None,
     }
 }
