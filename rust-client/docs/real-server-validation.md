@@ -552,3 +552,21 @@ upstream normal close. The separate strict Direct observer still keeps
 the actual proxy's previously observed abnormal close visible.
 This is not a hosted release, general server picker, account flow,
 editable Creative/Survival UI, or full rewrite.
+
+## Read-only local touchscreen pass
+
+The existing fixed local Direct preview now offers a four-direction touch
+pad once its current world has rendered. Both a real touch-point capability
+and a coarse pointer are required. In packaged Chromium at an emulated
+390 × 760 mobile viewport, a genuine browser touch held a direction,
+produced grounded position updates at the wall through the independent
+EaglerXServer/Velocity → Minestom stack, and cleared on cancellation.
+Programmatic touch did not move the avatar. Leaving and a second explicit
+Join rendered a fresh session on a second socket; no editing, chat,
+inventory writes, or automatic reconnect were observed.
+
+The portable protocol fixture separately observes focus-loss retirement,
+the absence of a touch pad on either single capability, and layout,
+read-only transport, and reconnect behavior. These tests are not physical
+Android or Chromebook results. They do not certify authentication,
+general gameplay, or the upstream proxy's normal close behavior.
