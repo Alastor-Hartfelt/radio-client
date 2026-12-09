@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+import { chromium } from 'playwright';
+import { PNG } from 'pngjs';
+
+const site = path.resolve('site');
+const allowed = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/pkg/radio_rust_web.js', ['pkg/radio_rust_web.js', 'text/javascript; charset=utf-8']],
+  ['/pkg/radio_rust_web_bg.wasm', ['pkg/radio_rust_web_bg.wasm', 'application/wasm']]
+]);
+const server = http.createServer(async (req, res) => {
+  const file = allowed.get(new URL(req.url, 'http://localhost').pathname);
+  if (!file) { res.writeHead(404).end(); return; }
+  try {
+    const body = await readFile(path.join(site, file[0]));
+    res.writeHead(200, { 'Content-Type': file[1] }).end(body);
+  } catch {
+    res.writeHead(500).end();
+  }
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+let browser;
+try {
+  browser = await chromium.launch({
+    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
+  });
+  const page = await browser.newPage({ viewport: { width: 1000, height: 750 } });
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  await page.goto('http://127.0.0.1:' + server.address().port, { waitUntil: 'load' });
+  const status = page.locator('#status');
+  await page.waitForFunction(() => ['ready','error'].includes(document.querySelector('#status')?.dataset.state), null, { timeout: 15000 });
+  assert.equal(await status.getAttribute('data-state'), 'ready', await status.textContent());
+  assert.equal(await status.getAttribute('data-renderer'), 'webgl2');
+  const canvas = page.locator('#game');
+  assert.ok(Number(await canvas.getAttribute('data-vertices')) > 0, 'no generated voxel triangles');
+  const before = PNG.sync.read(await canvas.screenshot());
+  let groundPixels = 0;
+  for (let i = 0; i < before.data.length; i += 4) {
+    const [r, g, b] = [before.data[i], before.data[i + 1], before.data[i + 2]];
+    if (g > b + 14 && g > r + 8) groundPixels++;
+  }
+  assert.ok(groundPixels > 50, 'expected terrain pixels, not just a clear sky');
+  await canvas.focus();
+  const camera = await canvas.getAttribute('data-camera');
+  const frame = Number(await canvas.getAttribute('data-frame'));
+  assert.ok(camera, 'missing camera startup state');
+  await page.keyboard.down('w');
+  try {
+    await page.waitForFunction(({ camera, frame }) => {
+      const canvas = document.querySelector('#game');
+      return canvas?.dataset.camera !== camera && Number(canvas?.dataset.frame) > frame;
+    }, { camera, frame }, { timeout: 4000 });
+  } finally {
+    await page.keyboard.up('w');
+  }
+  const after = PNG.sync.read(await canvas.screenshot());
+  assert.equal(after.width, before.width);
+  assert.equal(after.height, before.height);
+  assert.ok(!after.data.equals(before.data), 'W input changed state but did not change the rendered image');
+  assert.deepEqual(errors, [], 'uncaught browser errors');
+  console.log('Chromium rendered the Rust voxel fixture and W moved the camera.');
+} finally {
+  await browser?.close();
+  await new Promise(resolve => server.close(resolve));
+}

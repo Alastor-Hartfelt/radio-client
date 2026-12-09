@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Isolated, deployable static directory. Never invokes the legacy TeaVM build.
+cargo build --locked --release --target wasm32-unknown-unknown
+mkdir -p site/pkg
+wasm-bindgen --target web --out-dir site/pkg target/wasm32-unknown-unknown/release/radio_rust_web.wasm
+cp index.html site/index.html

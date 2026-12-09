@@ -5,14 +5,37 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: radio-rust-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   build:
+    if: github.ref_name == 'rust-rewrite'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: rust-client
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - run: rustup target add wasm32-unknown-unknown
-      - run: cargo test
-      - run: cargo build --release --target wasm32-unknown-unknown
+      - run: cargo test --locked
+      - name: Install matching Wasm bindings tool
+        run: |
+          VERSION=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/,"",$3); print $3; exit}' Cargo.lock)
+          test -n "$VERSION"
+          cargo install --locked wasm-bindgen-cli --version "$VERSION"
+      - name: Package standalone Rust browser preview
+        run: bash scripts/package-browser.sh
+      - name: Chromium rendering and camera smoke test
+        run: |
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium
+          npm run test:browser
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: radio-rust-browser-preview
+          path: rust-client/site/
+          if-no-files-found: error

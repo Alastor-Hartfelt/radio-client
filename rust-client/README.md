@@ -1,36 +1,41 @@
-# Radio Client 26.2 — Rust browser rewrite
+# Radio Client 26.2: Rust browser rewrite
 
-**Target:** Radio Client / Eaglercraft Minecraft 26.2. The Minecraft 1.21.11 Rust project is separate.
+Target: the Eaglercraft 26.2 Radio client. The Starling 1.21.11 work and the original Java/TeaVM Radio deployment are separate.
 
-**Status:** Experimental scaffold only. Not yet compiled, browser-tested, or playable.
+## Current milestone
 
-## Chosen architecture
+The browser preview is a standalone Rust/Wasm voxel fixture, not Minecraft gameplay. Rust owns sparse world storage, visible-face meshing, geometry and first-person camera state. CI tests native Rust, packages the Wasm modules and checks a rendered scene and movement in Chromium with software WebGL2. The preview has no runtime dependency on the Java engine. That claim applies only to the isolated preview, not the full Radio replacement.
 
-- **Rust + WebAssembly** for portable client logic.
-- **wgpu / WebGPU** as the primary browser 3D rendering backend.
-- **WebGL2 fallback** where supported by the chosen wgpu version, for devices or browsers without working WebGPU.
-- **JavaScript/TypeScript browser shell** for startup, compatibility checks, input and browser APIs.
-- **WebSocket multiplayer transport**, subject to implementing/testing compatibility with the existing Radio/Eagler 26.2 network protocol.
+WebGPU, real world loading, login, multiplayer play, inventory and the original Radio controls and interface are not verified or complete. A compile is not a play test.
 
-WebGPU is not universally available and does not guarantee higher FPS than WebGL2. Test performance and renderer behavior on target devices before making performance claims.
+## Build and test the preview
 
-## Build existing scaffold
-
-Install Rust and wasm-pack, then from `rust-client`:
+From `rust-client`, with Rust, Node and Python installed:
 
 ```sh
-wasm-pack build --target web --release
-python3 -m http.server 8080
+rustup target add wasm32-unknown-unknown
+cargo test --locked
+# Install the exact wasm-bindgen-cli version listed for wasm-bindgen in Cargo.lock.
+bash scripts/package-browser.sh
+npm ci --ignore-scripts
+npx playwright install chromium
+npm run test:browser
+python3 -m http.server 8080 --directory site
 ```
 
-Open http://localhost:8080/.
+Open http://localhost:8080/. The package is ordinary static HTML, JS and Wasm. It is suitable for a separate static preview, not a Vercel production deployment. The Rust workflow uploads a preview artifact; it does not publish Pages or move the production alias.
 
-## Implementation roadmap
+## Roadmap and acceptance checks
 
-1. CI build and smoke test of current Rust/WASM scaffold.
-2. Add a minimal wgpu renderer with WebGPU-first adapter selection and a supported WebGL2 fallback.
-3. Add assets, input, and frame scheduling.
-4. Port/reimplement 26.2 world, gameplay, and compatible WebSocket networking.
-5. Verify actual multiplayer playability and benchmark mobile and desktop browsers.
+1. **Platform:** render a Rust-generated fixture, prove camera input with browser pixels, and establish repeatable isolated CI. Next: WebGPU-first selection, fallback coverage, pointer/touch and performance baselines.
+2. **Transport:** verify vanilla Java 26.2 protocol 776 packet framing against a local relay fixture, including split/combined WebSocket binary messages. Then confirm supported routes against the original Radio client independently. A status/pong is not login or play. Direct EaglerX handshake is a separate route; do not assume legacy Eagler 1.8 protocol or use Java 26.3 IDs.
+3. **World and play:** local chunk decode, blocks and lighting, movement/collision, entity state, inventory/crafting, combat, audio/animation and stable multiplayer join. Test each through browser or server behavior. Replace legacy engine runtime dependencies as these features become usable.
+4. **Radio parity:** use independently owned or licensed assets and restore Radio branding/layout, settings, modules and keybinds. Verify on desktop, Chromebook and Android with representative controls and worlds; measure startup, transfer size, frame times and memory.
+5. **Release gate:** compare behavior side by side against original Radio. Keep the original branch and deployment intact. Only replace production after verification and Christopher’s approval.
 
-Keep the original `radio-client` branch unchanged. Do not claim that a Rust renderer alone makes Minecraft playable.
+## References and license boundaries
+
+- [Incari’s Rust browser architecture](https://github.com/incari-client/incari-client/blob/main/rust/README.md) and [pinned versions](https://github.com/incari-client/incari-client/blob/main/incari.properties): useful for shared modules and backend structure, but targets 26.3. [Incari’s license](https://github.com/incari-client/incari-client/blob/main/LICENSE) is GPL; its [Minecraft exception](https://github.com/incari-client/incari-client/blob/main/LICENSE-EXCEPTION.txt) is not an asset redistribution grant. No source copied.
+- [Starling’s current license](https://github.com/Alastor-Hartfelt/starling/blob/main/LICENSE) is not treated as permissive. A [historical MIT snapshot](https://github.com/Alastor-Hartfelt/starling/blob/97dd36553a67cbd7af3038603464f7725b9efaa0/LICENSE) may be evaluated separately with its third-party notices; source from later revisions is not covered just because that snapshot is. No code imported into this milestone.
+- [Java 26.2 extracted packet schemas](https://github.com/mj41/mc26-data/tree/mc-26.2) and [the o_xer relay](https://github.com/NullClock/eagler-java-relay) are references for protocol/transport verification, not substitutes for a play test.
+- See [the original engine audit](../radio/ENGINE_AUDIT.md) for unresolved legacy origin and redistribution questions. Do not copy or publish legacy proprietary assets with Rust previews.
