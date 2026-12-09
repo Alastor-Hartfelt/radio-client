@@ -27,6 +27,8 @@ pub struct VerticalFrame {
     /// Latest observed contact, or Clear while paused without a terrain query.
     pub contact: VerticalContact,
     pub ticks: u8,
+    /// A sampled jump edge actually lifted the player off verified support.
+    pub(crate) jump_started: bool,
 }
 
 impl VerticalFrame {
@@ -83,6 +85,11 @@ impl FixtureVertical {
     /// bounds. Unloaded/invalid/overlapping terrain suspends vertical velocity
     /// without asserting ground or queuing a jump. Focus loss pauses everything
     /// and requires an observed release before accepting another key press.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn cancel_pending_jump(&mut self) {
+        self.jump_pending = false;
+    }
+
     pub fn advance(
         &mut self,
         world: &World,
@@ -105,12 +112,12 @@ impl FixtureVertical {
     ) -> VerticalFrame {
         if !input.focused {
             self.reset();
-            return self.frame(eye, 0);
+            return self.frame(eye, 0, false);
         }
         if !elapsed_ms.is_finite() || elapsed_ms < 0.0 {
             self.reset();
             self.contact = VerticalContact::Invalid;
-            return self.frame(eye, 0);
+            return self.frame(eye, 0, false);
         }
 
         if input.jump_held {
@@ -125,10 +132,13 @@ impl FixtureVertical {
         let max_elapsed = TICK_MS * f64::from(MAX_TICKS_PER_FRAME);
         self.elapsed_ms += elapsed_ms.min(max_elapsed);
         let mut ticks = 0;
+        let mut jump_started = false;
         while ticks < MAX_TICKS_PER_FRAME && self.elapsed_ms >= TICK_MS {
             self.elapsed_ms -= TICK_MS;
             ticks += 1;
-            eye = self.tick(world, eye, stance, &mut loaded);
+            let (next_eye, tick_jump_started) = self.tick(world, eye, stance, &mut loaded);
+            eye = next_eye;
+            jump_started |= tick_jump_started;
             if matches!(
                 self.contact,
                 VerticalContact::Unloaded | VerticalContact::Invalid | VerticalContact::Overlapping
@@ -148,11 +158,11 @@ impl FixtureVertical {
                 self.stop();
             }
         }
-        self.frame(eye, ticks)
+        self.frame(eye, ticks, jump_started)
     }
 
-    fn frame(&self, eye: [f32; 3], ticks: u8) -> VerticalFrame {
-        VerticalFrame { eye, on_ground: self.on_ground, contact: self.contact, ticks }
+    fn frame(&self, eye: [f32; 3], ticks: u8, jump_started: bool) -> VerticalFrame {
+        VerticalFrame { eye, on_ground: self.on_ground, contact: self.contact, ticks, jump_started }
     }
 
     fn stop(&mut self) {
@@ -167,11 +177,12 @@ impl FixtureVertical {
         mut eye: [f32; 3],
         stance: PlayerStance,
         loaded: &mut impl FnMut([i32; 3]) -> bool,
-    ) -> [f32; 3] {
+    ) -> ([f32; 3], bool) {
         // This is a single sampled edge, never a hold-to-repeat or jump buffer
         // that could trigger on a later landing.
         let jump = std::mem::take(&mut self.jump_pending);
         self.on_ground = false;
+        let mut takeoff = false;
         if self.velocity <= 0.0 {
             let support = move_vertical_stance(world, eye, -SUPPORT_PROBE, stance, &mut *loaded);
             match support.contact {
@@ -180,10 +191,11 @@ impl FixtureVertical {
                     self.velocity = 0.0;
                     if jump {
                         self.velocity = JUMP_SPEED;
+                        takeoff = true;
                     } else {
                         self.on_ground = true;
                         self.contact = VerticalContact::Floor;
-                        return eye;
+                        return (eye, false);
                     }
                 }
                 VerticalContact::Clear => {
@@ -194,7 +206,7 @@ impl FixtureVertical {
                 contact => {
                     self.contact = contact;
                     self.stop();
-                    return eye;
+                    return (eye, false);
                 }
             }
         }
@@ -214,10 +226,11 @@ impl FixtureVertical {
                 self.stop();
             }
         }
-        moved.eye
+        let jump_started = takeoff && moved.eye[1] > eye[1]
+            && matches!(moved.contact, VerticalContact::Clear | VerticalContact::Ceiling);
+        (moved.eye, jump_started)
     }
 }
-
 
 #[cfg(test)]
 mod tests {
