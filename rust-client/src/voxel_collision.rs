@@ -934,6 +934,24 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_stair_step_also_certifies_south_and_west_cardinal_stairs() {
+        for (raw, at, start, delta) in [
+            (3938, [0, 1, 1], [0.5, 1.0 + EYE_HEIGHT, 0.65], [0.0, 0.2]),
+            (3958, [1, 1, 0], [2.35, 1.0 + EYE_HEIGHT, 0.5], [-0.2, 0.0]),
+        ] {
+            let mut world = step_floor();
+            world.set_block(at[0], at[1], at[2], raw);
+            let low = try_step_dry_oak_stair(&world, start, delta, |_| true).unwrap();
+            let next = move_horizontal_loaded(&world, low.eye, delta, |_| true);
+            assert!(!next.horizontal_collision);
+            let high = try_step_dry_oak_stair(&world, next.eye, delta, |_| true).unwrap();
+            assert!((low.eye[1] - (1.5 + EYE_HEIGHT)).abs() < 0.00001);
+            assert!((high.eye[1] - (2.0 + EYE_HEIGHT)).abs() < 0.00001);
+            assert!(try_step_dry_oak_stair(&world, high.eye, delta, |_| true).is_none());
+        }
+    }
+
+    #[test]
     fn opt_in_stair_step_rejects_wrong_face_diagonal_coverage_airborne_and_unverified_states() {
         let mut world = step_floor();
         let east = [0.2, 0.0];
