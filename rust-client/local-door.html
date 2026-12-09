@@ -21,6 +21,8 @@
     #local-join:focus-visible, #game:focus-visible { outline:3px solid #fbd788; outline-offset:3px; }
     #local-session-status { margin:0; color:#d5e4f3; }
     #game { display:block; inline-size:100%; aspect-ratio:16/9; background:#131f32; border:1px solid #30465f; border-radius:.65rem; touch-action:none; }
+    #local-door-touch #fixture-touch-controls { position:static; margin-block:.65rem; gap:.5rem; }
+    #local-door-touch #fixture-touch-use-door { width:auto; min-width:5.25rem; padding-inline:.55rem; }
     #local-door-hud:not(:empty) { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(17rem,100%),1fr)); gap:.75rem; padding:.75rem; border:1px solid #30465f; border-radius:.65rem; }
     kbd { padding:.04em .26em; border:1px solid #536987; border-radius:.24rem; font-size:.85em; }
     @media (max-width:26rem) { #local-join { inline-size:100%; } }
@@ -42,7 +44,8 @@
     <canvas id="game" tabindex="0" aria-label="Radio Client local door test world" aria-describedby="local-controls">
       This door test requires a browser with WebGL2.
     </canvas>
-    <p id="local-controls">Focus the world and drag to aim. With your selected slot empty, right-click the closed door once. After the server opens it, press <kbd>W</kbd> again to walk through. Chat and inventory are read-only here.</p>
+    <div id="local-door-touch"></div>
+    <p id="local-controls">Drag the world to aim. With your selected slot empty, right-click the closed door or tap <strong>Use door</strong> if you’re using touch. Once it opens, press <kbd>W</kbd> or hold the forward arrow again. Chat and inventory are read-only here.</p>
     <section id="local-door-hud" aria-label="Server messages and read-only inventory"></section>
     <noscript>JavaScript is required to start the local session.</noscript>
   </main>
