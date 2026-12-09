@@ -51,3 +51,5 @@ pub mod terrain_view;
 pub mod chunk_wire;
 
 pub mod eagler_v5;
+
+pub mod network_chunk;
