@@ -114,6 +114,20 @@ execute an action, or trigger music, fog or screen darkening. The synthetic
 Chromium regression compares the resulting pixels against a baseline. An
 unknown mode, format or effect flag still causes a strict decoder error.
 
+## Explicit plain-text sidebar preview
+
+A separate synthetic Direct probe can render a read-only sidebar in normal
+page flow. The standard probe and packaged home page do not mount it.
+Only bounded literal titles and owner labels plus signed integer scores are
+shown, using text nodes. It does not interpret HTML, chat components, teams,
+custom formatting, or links, and scoreboard packets send no replies.
+
+The fixture sorts by descending score, then a deterministic owner comparison,
+hides internal owners, and caps visible rows at fifteen. Objective deletion,
+specific and all-objective score removal, sidebar clearing, and disconnect
+have separate lifecycles. This demonstrates a narrow preview, not exact
+vanilla rendering or a check on any live scoreboard.
+
 ## Evidence to collect
 
 Record the exact Rust commit, test account type (never credentials), transport and verified protocol number. Use a disposable world. Restrict logs to packet type, size, and actionable errors, not chat, cookies or credentials.
