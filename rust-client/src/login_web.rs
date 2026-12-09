@@ -87,6 +87,31 @@ struct LiveProbe {
     last_entity_action: Option<f64>,
 }
 
+impl LiveProbe {
+    fn new() -> Result<Self, JsValue> {
+        Ok(Self {
+            terrain: Rc::new(RefCell::new(LiveTerrain {
+                cache: TerrainCache::new(4)
+                    .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
+                revision: 0,
+                lighting: None,
+                hotbar: Default::default(),
+                player_status: Default::default(),
+                sounds: Vec::new(),
+                connected: true,
+                bundle_open: false,
+                entities: Vec::new(),
+                correction: None,
+            })),
+            started: false,
+            last_motion: None,
+            correction_revision: 0,
+            entities_revision: 0,
+            last_entity_action: None,
+        })
+    }
+}
+
 struct Probe {
     transport: Transport,
     test_spawn: bool,
@@ -624,35 +649,35 @@ fn local_login(
     } else {
         (Transport::Raw, Some(initial))
     };
-    let live = if interactive {
-        Some(LiveProbe {
-            terrain: Rc::new(RefCell::new(LiveTerrain {
-                cache: TerrainCache::new(4)
-                    .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
-                revision: 0,
-                lighting: None,
-                hotbar: Default::default(),
-                player_status: Default::default(),
-                sounds: Vec::new(),
-                connected: true,
-                bundle_open: false,
-                entities: Vec::new(),
-                correction: None,
-            })),
-            started: false,
-            last_motion: None,
-            correction_revision: 0,
-            entities_revision: 0,
-            last_entity_action: None,
-        })
-    } else {
-        None
-    };
+    let live = interactive.then(LiveProbe::new).transpose()?;
+    start_probe(
+        socket,
+        window,
+        session,
+        transport,
+        raw_initial,
+        live,
+        test_spawn,
+        test_terrain,
+    )
+}
+
+fn start_probe(
+    socket: WebSocket,
+    window: Window,
+    session: OfflineSession,
+    transport: Transport,
+    raw_initial: Option<Vec<u8>>,
+    live: Option<LiveProbe>,
+    test_spawn: bool,
+    test_terrain: bool,
+) -> Result<Promise, JsValue> {
     let mut initialized = Some((session, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
         let (session, transport, initial, live) = initialized
             .take()
             .expect("Promise initializer executes once");
+        let interactive = live.is_some();
         let probe = Rc::new(RefCell::new(Probe {
             transport,
             test_spawn,
