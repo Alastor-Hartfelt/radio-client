@@ -36,7 +36,8 @@ const UNIFORM_FLOATS = 20;
 const STRIDE = VERTEX_FLOATS * Float32Array.BYTES_PER_ELEMENT;
 const UNIFORM_BYTES = UNIFORM_FLOATS * Float32Array.BYTES_PER_ELEMENT;
 const DEPTH_FORMAT = 'depth24plus';
-const MAX_CANVAS_EDGE = 4096;
+const MAX_CANVAS_WIDTH = 2048;
+const MAX_CANVAS_HEIGHT = 1536;
 // Same frame-wide preview budget used by Rust: 65,536 quads with 6 vertices.
 export const MAX_PREVIEW_MESH_BYTES = 65_536 * 6 * STRIDE;
 
@@ -142,9 +143,10 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
         || !uniforms.every(Number.isFinite)) {
       throw new TypeError('Invalid WebGPU camera uniforms.');
     }
-    const maxEdge = Math.min(MAX_CANVAS_EDGE, device.limits.maxTextureDimension2D);
+    const maxWidth = Math.min(MAX_CANVAS_WIDTH, device.limits.maxTextureDimension2D);
+    const maxHeight = Math.min(MAX_CANVAS_HEIGHT, device.limits.maxTextureDimension2D);
     if (!Number.isInteger(width) || !Number.isInteger(height)
-        || width <= 0 || height <= 0 || width > maxEdge || height > maxEdge) {
+        || width <= 0 || height <= 0 || width > maxWidth || height > maxHeight) {
       throw new RangeError('WebGPU viewport exceeds the preview size budget.');
     }
     if (canvas.width !== width) canvas.width = width;

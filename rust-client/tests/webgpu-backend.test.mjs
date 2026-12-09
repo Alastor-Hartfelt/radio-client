@@ -130,6 +130,7 @@ test('entry remains compatible with the nonempty generated demo and detached cal
   assert.deepEqual(log.depths[1].size, [640, 480]);
   assert.equal(log.depths[0].destroyed, 1);
   assert.throws(() => draw(uniforms(), 2049, 480), /viewport/);
+  assert.throws(() => draw(uniforms(), 640, 1537), /viewport/);
   assert.throws(() => draw(new Float32Array(19), 640, 480), /uniforms/);
   dispose();
   dispose();
@@ -208,10 +209,20 @@ test('server-wide upload cap applies independently of the adapter limit', async 
 });
 
 test('adapter missing and canvas configuration failure reject for caller fallback', async t => {
+  await t.test('WebGPU absent', async child => {
+    const { canvas, log } = fixture(child, { noGpu: true });
+    await assert.rejects(makeWebGpuRenderer(canvas, () => mesh(0)), /WebGPU is unavailable/);
+    assert.equal(log.claimed, 0);
+  });
   await t.test('adapter missing', async child => {
     const { canvas, log } = fixture(child, { noAdapter: true });
     await assert.rejects(makeWebGpuRenderer(canvas, () => mesh(0)), /No WebGPU adapter/);
     assert.equal(log.claimed, 0);
+  });
+  await t.test('GPU validation captured before backend is ready', async child => {
+    const { canvas, log } = fixture(child, { validationError: 'validation rejected' });
+    await assert.rejects(makeWebGpuRenderer(canvas, () => mesh(1)), /WebGPU startup validation: validation rejected/);
+    assert.equal(log.destroyedDevice, 1);
   });
   await t.test('configuration failed after claiming canvas', async child => {
     const { canvas, log } = fixture(child, { configureError: true });
