@@ -952,6 +952,13 @@ impl OfflineSession {
             && self.inventory.held().is_none()
     }
 
+    /// Continuation cannot accrue before the server accounts for START.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn fixture_mining_continuation(&self) -> bool {
+        self.fixture_mining.active.as_ref().is_some_and(|active| !active.interrupted)
+            && self.interactions.idle()
+    }
+
     fn interrupt_fixture_mining_if_ineligible(&mut self) {
         let eligible = self.fixture_mining_empty_hand()
             && self.player_status.mode == Some(GameMode::Survival);
@@ -2065,11 +2072,14 @@ mod tests {
         mining_inventory(&mut state, false);
         assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap(),
             [12, 0x29, 0, 0, 0, 2, 0, 0, 0, 0x80, 2, 3, 1, 2, 0x3f, 0]);
+        assert!(!state.fixture_mining_continuation());
         assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
         assert!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap().is_empty());
         feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[0]);
+        assert!(!state.fixture_mining_continuation());
         assert!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap().is_empty());
         feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+        assert!(state.fixture_mining_continuation());
         let mut other = hit;
         other.position.z += 1;
         assert!(state.encode_fixture_mining(other, DigAction::Finish).unwrap().is_empty());

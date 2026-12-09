@@ -200,6 +200,7 @@ impl LiveProbe {
                 motion_epoch: 0,
                 player_load_request: None,
                 mining_empty_hand: false,
+                mining_continuation: false,
             })),
             renderer: None,
             started: false,
@@ -724,6 +725,8 @@ impl Probe {
             display.hotbar = self.engine.session().hotbar();
             display.mining_empty_hand = live.mining_probe
                 && self.engine.session().fixture_mining_empty_hand();
+            display.mining_continuation = live.mining_probe
+                && self.engine.session().fixture_mining_continuation();
             display.player_status = self.engine.session().status_snapshot();
             display.bundle_open = self.engine.session().bundle_open();
             display.layout = self.engine.session().play_entry().map(|entry| entry.layout);

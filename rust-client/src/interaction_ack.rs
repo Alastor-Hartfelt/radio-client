@@ -18,6 +18,11 @@ pub struct InteractionAck {
 }
 
 impl InteractionAck {
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn idle(&self) -> bool {
+        self.pending.is_none()
+    }
+
     pub fn issue(&mut self) -> Result<Option<u32>, AckError> {
         if self.pending.is_some() {
             return Ok(None);

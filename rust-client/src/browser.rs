@@ -353,19 +353,23 @@ struct MiningHold {
     hit: Hit,
     material: u32,
     elapsed_ms: f64,
+    continuation_observed: bool,
     cancel: bool,
 }
 
 impl MiningHold {
-    fn advance(&mut self, contact: Option<u64>, target: Option<(Hit, u32)>, gap: f64) {
+    fn advance(&mut self, contact: Option<u64>, target: Option<(Hit, u32)>, gap: f64, ready: bool) {
         let valid_target = target.is_some_and(|(hit, material)|
             hit.block == self.hit.block && hit.face == self.hit.face && material == self.material);
         self.cancel |= contact != Some(self.contact)
             || !valid_target
             || !(0.0..=MAX_MINING_FRAME_GAP_MS).contains(&gap);
-        if !self.cancel {
+        // A newly observed ACK cannot make the interval *before* this
+        // frame count toward the confirmed hold time.
+        if !self.cancel && ready && self.continuation_observed {
             self.elapsed_ms = (self.elapsed_ms + gap).min(MINING_DIRT_MS);
         }
+        self.continuation_observed = ready;
     }
 
     fn next(&self) -> Option<DigAction> {
@@ -796,6 +800,7 @@ pub(crate) struct LiveTerrain {
     pub motion_epoch: u64,
     pub player_load_request: Option<PlayerLoadRequest>,
     pub mining_empty_hand: bool,
+    pub mining_continuation: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1721,7 +1726,7 @@ fn start(
             let contact = controls.borrow().mining_contact;
             let focused = document.has_focus().unwrap_or(false)
                 && document.active_element().is_some_and(|element| element.is_same_node(Some(canvas.as_ref())));
-            let (can_send, target) = {
+            let (can_send, target, ready) = {
                 let world = state.borrow();
                 let can_send = world.connected && world.motion_anchor_ready && !world.bundle_open;
                 let target = if can_send && focused && contact.is_some()
@@ -1732,10 +1737,10 @@ fn start(
                 } else {
                     None
                 };
-                (can_send, target)
+                (can_send, target, world.mining_continuation)
             };
             if let Some(hold) = mining_hold.as_mut() {
-                hold.advance(contact, target, elapsed_ms);
+                hold.advance(contact, target, elapsed_ms, ready);
                 // A temporary open bundle may delay a cancellation. The
                 // contact is spent and can never return to the hold state.
                 if let Some(command) = hold.next().filter(|_| can_send) {
@@ -1749,7 +1754,7 @@ fn start(
                 consumed_contact = Some(contact);
                 if let Some((hit, material)) = target.filter(|_| (0.0..=MAX_MINING_FRAME_GAP_MS).contains(&elapsed_ms)) {
                     if mine(hit, DigAction::Start) {
-                        mining_hold = Some(MiningHold { contact, hit, material, elapsed_ms: 0.0, cancel: false });
+                        mining_hold = Some(MiningHold { contact, hit, material, elapsed_ms: 0.0, continuation_observed: false, cancel: false });
                     }
                 }
             }
@@ -2126,15 +2131,20 @@ mod mining_input_tests {
     fn synthetic_dirt_needs_fifteen_ticks_with_same_live_contact() {
         let hit = Hit { block: [2, 5, -3], face: Face::North, cursor: [0.5; 3], distance: 2.0 };
         let material = PreviewMaterial::Soil as u32;
-        let mut hold = MiningHold { contact: 1, hit, material, elapsed_ms: 0.0, cancel: false };
+        let mut hold = MiningHold { contact: 1, hit, material, elapsed_ms: 0.0, continuation_observed: false, cancel: false };
         let target = Some((hit, material));
-        for _ in 0..14 {
-            hold.advance(Some(1), target, 50.0);
+        for _ in 0..20 {
+            hold.advance(Some(1), target, 50.0, false);
             assert_eq!(hold.next(), None);
         }
-        hold.advance(Some(1), target, 50.0);
+        hold.advance(Some(1), target, 50.0, true); // first observed ACK, no accrual
+        for _ in 0..14 {
+            hold.advance(Some(1), target, 50.0, true);
+            assert_eq!(hold.next(), None);
+        }
+        hold.advance(Some(1), target, 50.0, true);
         assert_eq!(hold.next(), Some(DigAction::Finish));
-        hold.advance(None, target, 0.0);
+        hold.advance(None, target, 0.0, true);
         assert_eq!(hold.next(), Some(DigAction::Abort));
     }
 
@@ -2142,14 +2152,14 @@ mod mining_input_tests {
     fn stone_never_finishes_and_discontinuous_dirt_never_resumes() {
         let hit = Hit { block: [2, 5, -3], face: Face::North, cursor: [0.5; 3], distance: 2.0 };
         for (material, gap) in [(PreviewMaterial::Stone as u32, 50.0), (PreviewMaterial::Soil as u32, 201.0)] {
-            let mut hold = MiningHold { contact: 1, hit, material, elapsed_ms: 0.0, cancel: false };
+            let mut hold = MiningHold { contact: 1, hit, material, elapsed_ms: 0.0, continuation_observed: false, cancel: false };
             let target = Some((hit, material));
             for _ in 0..20 {
-                hold.advance(Some(1), target, gap);
+                hold.advance(Some(1), target, gap, true);
             }
             assert_eq!(hold.next(), if gap > 200.0 { Some(DigAction::Abort) } else { None });
-            hold.advance(Some(2), target, 16.0);
-            hold.advance(Some(1), target, 16.0);
+            hold.advance(Some(2), target, 16.0, true);
+            hold.advance(Some(1), target, 16.0, true);
             assert_eq!(hold.next(), Some(DigAction::Abort));
         }
     }
