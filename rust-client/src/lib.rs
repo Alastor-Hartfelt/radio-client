@@ -63,3 +63,5 @@ mod direct_web;
 pub mod wisp_outbox;
 
 pub mod play_updates;
+
+pub mod voxel_target;
