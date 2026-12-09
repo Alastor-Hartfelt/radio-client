@@ -193,6 +193,23 @@ const CLIENTBOUND_OPEN_SIGN_EDITOR: i32 = 0x3c;
 // Saturation fails closed rather than reusing an old renderer token.
 static NEXT_PLAYER_LOAD: AtomicU64 = AtomicU64::new(1);
 
+// 26.2 KEEP_ENTITY_DATA copies the old angles and delta movement into the
+// new LocalPlayer, not its world position. Stock Nether portal transitions
+// use relative angles and delta (including rotate-delta), but not relative XYZ.
+const RESPAWN_KEEP_ENTITY_DATA: u8 = 0x02;
+const RESPAWN_RELATIVE_ANGLES_AND_DELTA: u32 = play_updates::RELATIVE_YAW
+    | play_updates::RELATIVE_PITCH
+    | play_updates::RELATIVE_VELOCITY_X
+    | play_updates::RELATIVE_VELOCITY_Y
+    | play_updates::RELATIVE_VELOCITY_Z
+    | play_updates::ROTATE_VELOCITY;
+
+struct RespawnCorrection {
+    rotation: play::Rotation,
+    // Last tracked protocol velocity, not a prediction of vanilla momentum.
+    velocity: [f64; 3],
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PlayerLoadRequest {
     pub(crate) section: [i32; 3],
@@ -233,6 +250,7 @@ pub struct OfflineSession {
     projection_policy: ProjectionPolicy,
     scene_updates: Vec<SceneUpdate>,
     position_revision: u64,
+    respawn_correction: Option<RespawnCorrection>,
     player_load: PlayerLoad,
     interactions: InteractionAck,
     chunk_pacer: Option<ChunkPacer>,
@@ -1064,6 +1082,7 @@ impl OfflineSession {
     }
 
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
+        self.respawn_correction = None;
         self.player_load = PlayerLoad::default();
         self.disconnect_fixture_readonly_inventory();
         self.discard_combat_observations();
@@ -1617,6 +1636,7 @@ impl OfflineSession {
                     position: None,
                 });
                 self.phase = Phase::Play;
+                self.respawn_correction = None;
                 self.begin_player_load();
                 Ok(Vec::new())
             }
@@ -1629,7 +1649,13 @@ impl OfflineSession {
                 self.player_status.mode = spawn_game_mode(respawn.spawn.game_mode);
                 entry.dimension = respawn.spawn.dimension.to_owned();
                 entry.layout = layout;
-                entry.position = None;
+                self.respawn_correction = entry.position.take().and_then(|previous| {
+                    (respawn.data_to_keep & RESPAWN_KEEP_ENTITY_DATA != 0)
+                        .then_some(RespawnCorrection {
+                            rotation: previous.rotation,
+                            velocity: previous.delta_movement,
+                        })
+                });
                 self.begin_player_load();
 
                 // Old-world packets may already be queued, including before a
@@ -1640,7 +1666,7 @@ impl OfflineSession {
                 self.sounds.clear();
 
                 // Preserve ordinary inventory, health, XP, and connection-side
-                // pacing/ack bookkeeping. Do not infer the keep-mask semantics.
+                // pacing/ack bookkeeping. Other keep bits do not affect this preview.
                 self.reset_fixture_sidebar();
                 self.pickup_notice = None;
                 if let Some(notices) = self.fixture_head_yaw.as_mut() {
@@ -1658,16 +1684,24 @@ impl OfflineSession {
             }
             PlayPacket::Position(position) if self.phase == Phase::Play => {
                 let previous = self.play_entry().and_then(|entry| entry.position);
-                if previous.is_none() && position.relative_flags != 0 {
-                    return Err(SessionError::RelativePositionUnsupported(
-                        position.relative_flags,
-                    ));
-                }
-                let old = previous.map_or_else(Transform::default, |prior| Transform {
-                    position: prior.position,
-                    velocity: prior.delta_movement,
-                    rotation: prior.rotation,
-                });
+                let old = if let Some(prior) = previous {
+                    Transform {
+                        position: prior.position,
+                        velocity: prior.delta_movement,
+                        rotation: prior.rotation,
+                    }
+                } else if position.relative_flags == 0 {
+                    Transform::default()
+                } else {
+                    let retained = self.respawn_correction.as_ref().filter(|_| {
+                        position.relative_flags & !RESPAWN_RELATIVE_ANGLES_AND_DELTA == 0
+                    }).ok_or(SessionError::RelativePositionUnsupported(position.relative_flags))?;
+                    Transform {
+                        position: [0.0; 3], // XYZ must all be absolute here.
+                        velocity: retained.velocity,
+                        rotation: retained.rotation,
+                    }
+                };
                 let absolute = play_updates::resolve_teleport(old, position)
                     .map_err(SessionError::PlayUpdate)?;
                 let (id, body) =
@@ -1697,6 +1731,7 @@ impl OfflineSession {
                     relative_flags: 0,
                     ..position
                 });
+                self.respawn_correction = None;
                 self.player_load.anchor = Some(absolute.position);
                 self.position_revision = self.position_revision.wrapping_add(1);
                 Ok(reply)
@@ -1924,7 +1959,7 @@ mod tests {
         // no consumer drain between packets. Respawn itself emits no reply.
         feed_swap_fixture(&mut state, crate::play_bundle::BUNDLE_DELIMITER_ID, &[]);
         let mut respawn = respawn_test_spawn(1, "minecraft:the_nether");
-        respawn.push(3); // stock-layout keep byte; not interpreted by this core.
+        respawn.push(3); // Stock keep byte; the following correction is absolute.
         assert!(feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn).send.is_empty());
         assert!(feed_swap_fixture(&mut state, world_sounds::CLIENTBOUND_SOUND, &respawn_test_sound(24)).send.is_empty());
         assert!(feed_swap_fixture(&mut state, crate::play_bundle::BUNDLE_DELIMITER_ID, &[]).send.is_empty());
@@ -1992,6 +2027,80 @@ mod tests {
         assert_eq!(state.step(&frame), Err(SessionError::RelativePositionUnsupported(1)));
         assert_eq!(state.phase, Phase::Stopped);
         assert!(state.play_entry().unwrap().position.is_none());
+    }
+
+    #[test]
+    fn portal_respawn_uses_retained_angles_and_delta_but_fresh_xyz_and_load_proof() {
+        let mut state = respawn_test_session();
+        let old_pose = respawn_test_teleport(0);
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &old_pose);
+        feed_swap_fixture(&mut state, play_liveness::CLIENTBOUND_GAME_EVENT, LEVEL_CHUNKS_LOAD_START);
+        let old_proof = state.player_load_request().unwrap();
+        let mut respawn = respawn_test_spawn(1, "minecraft:the_nether");
+        respawn.push(3);
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn);
+        feed_swap_fixture(&mut state, play_liveness::CLIENTBOUND_GAME_EVENT, LEVEL_CHUNKS_LOAD_START);
+        assert!(state.play_entry().unwrap().position.is_none());
+        assert!(state.player_load_request().is_none());
+
+        let mut teleport = respawn_test_teleport(0x1f8);
+        // Use distinct absolute XYZ and a quarter turn on both axes.
+        for (index, coordinate) in [-16.25f64, 32.0, 17.0].into_iter().enumerate() {
+            let offset = 2 + index * 8;
+            teleport[offset..offset + 8].copy_from_slice(&coordinate.to_be_bytes());
+        }
+        teleport[50..54].copy_from_slice(&90.0f32.to_be_bytes());
+        teleport[54..58].copy_from_slice(&90.0f32.to_be_bytes());
+        let reply = feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &teleport).send;
+        let (ack, used) = decode_uncompressed_frame(&reply).unwrap();
+        assert_eq!(ack, [0, 0xac, 2]);
+        let (echo, next) = decode_uncompressed_frame(&reply[used..]).unwrap();
+        assert_eq!(used + next, reply.len());
+        let fresh = state.play_entry().unwrap().position.unwrap();
+        assert_eq!(fresh.position, [-16.25, 32.0, 17.0]);
+        // Old [1/4, 0, -1/4] rotated -90° about X gives [1/4, 1/4, 0],
+        // then -90° about Y gives [0, 1/4, 1/4]; add the packet's delta.
+        for (actual, expected) in fresh.delta_movement.into_iter().zip([0.25, 0.25, 0.0]) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        }
+        assert_eq!(fresh.rotation, play::Rotation { yaw: 184.0, pitch: 73.0 });
+        let mut expected_echo = vec![0x1f];
+        for coordinate in fresh.position {
+            expected_echo.extend(coordinate.to_be_bytes());
+        }
+        expected_echo.extend(184.0f32.to_be_bytes());
+        expected_echo.extend(73.0f32.to_be_bytes());
+        expected_echo.push(0);
+        assert_eq!(echo, expected_echo);
+        assert!(state.respawn_correction.is_none());
+        assert!(state.encode_player_loaded(old_proof).unwrap().is_empty());
+        let new_proof = state.player_load_request().unwrap();
+        assert_eq!(new_proof.section, [-2, 2, 1]);
+        assert_eq!(state.encode_player_loaded(new_proof).unwrap(), [1, 0x2c]);
+    }
+
+    #[test]
+    fn first_portal_correction_rejects_unproved_or_disallowed_relative_bases() {
+        for (keep, flags, second_respawn) in [
+            (3, 0x1f9, false), // absolute world point is mandatory
+            (3, 0x3f8, false), // unknown relative fields fail closed
+            (1, 0x1f8, false), // keep attributes alone has no transform
+            (3, 0x1f8, true), // a second unanchored respawn cannot inherit stale proof
+        ] {
+            let mut state = respawn_test_session();
+            let mut respawn = respawn_test_spawn(1, "minecraft:the_nether");
+            respawn.push(keep);
+            feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn);
+            if second_respawn {
+                feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn);
+            }
+            let frame = FrameCodec::new()
+                .encode(play::CLIENTBOUND_POSITION, &respawn_test_teleport(flags))
+                .unwrap();
+            assert_eq!(state.step(&frame), Err(SessionError::RelativePositionUnsupported(flags)));
+            assert!(state.play_entry().unwrap().position.is_none());
+            assert!(state.player_load_request().is_none());
+        }
     }
 
     const LEVEL_CHUNKS_LOAD_START: &[u8] = &[13, 0, 0, 0, 0];
