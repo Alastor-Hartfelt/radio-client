@@ -129,6 +129,23 @@ and wood also use full-cube flat proxies; log and wood axes share one bark
 color per species, not vanilla texture or rotation behavior. Ice, glass,
 stripped logs, leaves and fluids remain outside this slice. Soul sand keeps its full outline and mesh but its separate collision box is 14/16 high. Slowdown, Soul Speed, soul fire and textures are not simulated.
 
+## Survival dig acceptance boundary
+
+The desktop-only Direct fixture checks Java 26.2 Player Action (`0x29`):
+START and STOP use successive sequence values, while ABORT on release or
+focus loss uses face Down and sequence 0. The fixture waits for the START
+acknowledgement before counting the bounded dirt hold. Block Changed Ack
+(`0x04`) only accounts for a sequence; it does not authorize local block
+removal. The browser keeps the original pixels until a separate block update
+changes the target. An early stone release leaves its terrain intact.
+
+On an authorized disposable survival backend, verify a plain dirt target
+with empty hands and no movement or mining modifiers. Compare accepted
+start, release, and completion to visible server block updates. Keep logs to
+packet identifiers and pass/fail; do not treat a completed local stopwatch
+or sequence acknowledgement as server agreement. No drops, wear, tool
+modifiers, stone completion, or physical touch support is claimed here.
+
 ## Entity feedback scope
 
 The local Direct EaglerX test opt-in can show a brief warm tint on one
