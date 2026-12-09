@@ -88,3 +88,6 @@ pub mod entity_target;
 pub mod entity_registry;
 
 pub mod entity_interaction;
+
+pub mod entity_cache;
+pub mod entity_mesh;
