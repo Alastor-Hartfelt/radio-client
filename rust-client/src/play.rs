@@ -4,6 +4,8 @@
 use crate::{
     attribute_wire::{self, AttributeError},
     command_tree_wire::{self, CommandTreeError},
+    entity_metadata_wire::{self, EntityMetadataError},
+    equipment_wire::{self, EquipmentError},
     play_startup_wire::{self, PlayStartupError},
     system_chat_wire::{self, SystemChatError},
     framing::MAX_PACKET_BYTES,
@@ -40,6 +42,8 @@ pub enum PlayError {
     TrailingBytes,
     ServerLinks(ServerLinksError),
     CommandTree(CommandTreeError),
+    EntityMetadata(EntityMetadataError),
+    Equipment(EquipmentError),
     Attributes(AttributeError),
     StartupMetadata(PlayStartupError),
     SystemChat(SystemChatError),
@@ -149,6 +153,10 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             play_startup_wire::discard_startup_metadata(id, payload).map_err(PlayError::StartupMetadata)?,
         system_chat_wire::SYSTEM_CHAT_ID =>
             system_chat_wire::discard_system_chat(payload).map_err(PlayError::SystemChat)?,
+        entity_metadata_wire::SET_ENTITY_DATA_ID =>
+            entity_metadata_wire::discard_entity_metadata(payload).map_err(PlayError::EntityMetadata)?,
+        equipment_wire::PLAY_SET_EQUIPMENT_ID =>
+            equipment_wire::validate_set_equipment(payload).map_err(PlayError::Equipment)?,
         command_tree_wire::CLIENTBOUND_COMMANDS =>
             command_tree_wire::validate_commands(payload).map_err(PlayError::CommandTree)?,
         player_info_wire::PLAY_PLAYER_INFO_UPDATE_ID =>
