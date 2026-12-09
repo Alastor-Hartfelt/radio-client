@@ -392,6 +392,10 @@ fn network_color(state: u32) -> [f32; 3] {
             ShapeLookup::Solid(shape) if shape.material == ShapeMaterial::SnowLayer => {
                 [0.86, 0.92, 0.95]
             }
+            ShapeLookup::Solid(shape) => match shape.material {
+                ShapeMaterial::WoolCarpet(color) => color.preview_rgb(),
+                _ => [0.75, 0.36, 0.75],
+            },
             _ => [0.75, 0.36, 0.75],
         },
     }
@@ -972,6 +976,27 @@ mod tests {
         }
         assert_eq!(network_preview_voxel(136), network_preview_voxel(203));
         assert_ne!(network_preview_voxel(136), network_preview_voxel(15));
+    }
+
+    #[test]
+    fn wool_carpet_mesh_at_a_column_seam_uses_thin_top_and_exact_swatches() {
+        use crate::terrain_view::network_preview_voxel;
+        let mut world = World::default();
+        for (x, raw) in [(-1, 12_910), (0, 12_907)] {
+            world.set_block(x, 0, 0, network_preview_voxel(raw).unwrap().world_state());
+        }
+        let left = network_vertices(&world, None, [-1, 0], 0, 1).unwrap();
+        let right = network_vertices(&world, None, [0, 0], 0, 1).unwrap();
+        for (data, rgb, inside_x) in [
+            (&left, [0.72, 0.12, 0.15], 1.0),
+            (&right, [0.18, 0.33, 0.76], -1.0),
+        ] {
+            assert_eq!(data.len(), 5 * 6 * 9);
+            let verts = data.chunks_exact(9);
+            assert!(verts.clone().all(|v| v[6..9] == rgb && (0.0..=0.0625).contains(&v[1])));
+            assert_eq!(verts.clone().filter(|v| v[4] == 1.0 && v[1] == 0.0625).count(), 6);
+            assert!(!verts.clone().any(|v| v[3] == inside_x));
+        }
     }
 
     #[test]

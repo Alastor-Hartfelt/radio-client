@@ -13,9 +13,15 @@
 //! behaviour report. Visual geometry verified independently in the same
 //! checksummed 26.2 client: layers 1 through 7 use full-footprint elements
 //! of heights 2 through 14 in steps of two; layer 8 uses the full-cube model.
+//! Wool carpets (12896..=12911) have full-footprint 1/16 outline and
+//! collision (behavior index 79). Visual bounds independently verified for
+//! all dye defaults in the 26.2 client-derived carpet model at mcmeta
+//! a4151022c4c3870ac75e8d3a90e5c28e81137b60.
 //! No assets copied; no context-dependent collision or weather simulated.
 
-use crate::block_registry::{preview_block, FullTerrainMaterial, PreviewBlock};
+use crate::block_registry::{
+    preview_block, wool_carpet_color, CarpetColor, FullTerrainMaterial, PreviewBlock,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aabb {
@@ -63,6 +69,7 @@ pub enum ShapeMaterial {
     Farmland,
     DirtPath,
     SnowLayer,
+    WoolCarpet(CarpetColor),
     OakSlab,
     StoneSlab,
 }
@@ -107,7 +114,10 @@ impl BlockShape {
         self.slab.is_some()
             || matches!(
                 self.material,
-                ShapeMaterial::Farmland | ShapeMaterial::DirtPath | ShapeMaterial::SnowLayer
+                ShapeMaterial::Farmland
+                    | ShapeMaterial::DirtPath
+                    | ShapeMaterial::SnowLayer
+                    | ShapeMaterial::WoolCarpet(_)
             )
     }
 
@@ -187,6 +197,17 @@ fn full_width_height(height: u8) -> Aabb {
 
 /// Resolve a raw Java 26.2 state ID, not the renderer's local material IDs.
 pub fn lookup_block_shape(state: u32) -> ShapeLookup {
+    if let Some(color) = wool_carpet_color(state) {
+        let thin = full_width_height(1);
+        return ShapeLookup::Solid(BlockShape {
+            bounds: thin,
+            collision: Some(thin),
+            visual: thin,
+            material: ShapeMaterial::WoolCarpet(color),
+            occlusion: SolidOcclusion::PartialBlock,
+            slab: None,
+        });
+    }
     if let 6_919..=6_926 = state {
         let (visual, outline, collision) = SNOW_HEIGHTS[(state - 6_919) as usize];
         return ShapeLookup::Solid(BlockShape {
@@ -268,6 +289,25 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_wool_carpets_keep_exact_thin_bounds_without_claiming_neighbors() {
+        let expected = Aabb::new([0.0; 3], [1.0, 0.0625, 1.0]).unwrap();
+        for (offset, raw) in (12_896..=12_911).enumerate() {
+            let ShapeLookup::Solid(carpet) = lookup_block_shape(raw) else { panic!("carpet {raw}") };
+            let ShapeMaterial::WoolCarpet(color) = carpet.material else { panic!("carpet {raw} material") };
+            assert_eq!(color as usize, offset);
+            assert_eq!(carpet.bounds, expected);
+            assert_eq!(carpet.visual_bounds(), expected);
+            assert_eq!(carpet.collision_bounds(), Some(expected));
+            assert_eq!(carpet.occlusion, SolidOcclusion::PartialBlock);
+            assert!(carpet.preserves_raw_state());
+            assert_eq!(carpet.slab, None);
+        }
+        for raw in [12_895, 12_912, 30_306] {
+            assert_eq!(lookup_block_shape(raw), ShapeLookup::Unverified);
+        }
+    }
 
     fn shape(id: u32) -> BlockShape {
         let ShapeLookup::Solid(shape) = lookup_block_shape(id) else {
