@@ -265,6 +265,24 @@ mod tests {
     }
 
     #[test]
+    fn stock_crafting_max_container_id_keeps_the_exact_wire_byte() {
+        // Vanilla's positive container counter wraps at 100. The fixture
+        // reducer enforces that range; this generic codec preserves VarInts.
+        let mut open = OPEN.to_vec();
+        let mut ghost = GHOST.to_vec();
+        for id in [1, 2, 100] {
+            open[0] = id;
+            ghost[0] = id;
+            assert_eq!(decode_open_screen(&open).unwrap().container_id, i32::from(id));
+            assert_eq!(decode_ghost_recipe(&ghost).unwrap().container_id, i32::from(id));
+            assert_eq!(
+                encode_place_recipe_once(i32::from(id), 7),
+                Ok((SERVERBOUND_PLACE_RECIPE, vec![id, 7, 0]))
+            );
+        }
+    }
+
+    #[test]
     fn incomplete_or_unknown_ghost_data_never_partially_decodes() {
         assert_eq!(decode_ghost_recipe(&GHOST[..GHOST.len()-1]), Err(CraftingWireError::Truncated));
         assert_eq!(decode_ghost_recipe(b"\x02\x04"), Err(CraftingWireError::UnsupportedRecipeDisplay(4)));
