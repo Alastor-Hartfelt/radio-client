@@ -32,6 +32,23 @@ try {
   const page = await browser.newPage({ viewport: { width: 1000, height: 750 } });
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
+  // The packaged home page must be self-contained, even when WebGPU fails.
+  // Reject any new runtime asset before it can leave the fixture origin.
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const fetched = new Set();
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin || !allowed.has(url.pathname)) {
+      errors.push('unexpected standalone runtime request: ' + url.origin + url.pathname);
+      return route.abort();
+    }
+    fetched.add(url.pathname);
+    return route.continue();
+  });
+  await page.routeWebSocket('**/*', ws => {
+    errors.push('standalone preview opened an unexpected WebSocket');
+    return ws.close();
+  });
   // Register before navigation; this measures the browser's first observed
   // ready state, rather than including Playwright's polling and PNG readback.
   await page.addInitScript(() => {
@@ -69,7 +86,7 @@ try {
     });
   }
   const query = ['webgl2','webgpu'].includes(mode) ? '?renderer=' + mode : '';
-  await page.goto('http://127.0.0.1:' + server.address().port + '/' + query, { waitUntil: 'load' });
+  await page.goto(origin + '/' + query, { waitUntil: 'load' });
   const status = page.locator('#status');
   await page.waitForFunction(() => ['ready','error'].includes(document.querySelector('#status')?.dataset.state), null, { timeout: 15000 });
   assert.equal(await status.getAttribute('data-state'), 'ready', await status.textContent());
@@ -109,7 +126,9 @@ try {
   assert.equal(after.width, before.width);
   assert.equal(after.height, before.height);
   assert.ok(!after.data.equals(before.data), 'W input changed state but did not change the rendered image');
-  assert.deepEqual(errors, [], 'uncaught browser errors');
+  const expectedPaths = [...allowed.keys()].filter(name => mode !== 'webgl2' || name !== '/webgpu.js');
+  assert.deepEqual([...fetched].sort(), expectedPaths.sort(), 'standalone preview must fetch exactly its Rust/Wasm startup files');
+  assert.deepEqual(errors, [], 'startup or browser errors');
   console.log('Chromium ' + mode + ': Rust terrain rendered and W moved the camera.');
 } finally {
   await browser?.close();
