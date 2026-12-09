@@ -32,3 +32,5 @@ pub mod registry_catalog;
 pub mod dimension;
 
 pub mod config_extras;
+
+pub mod play;
