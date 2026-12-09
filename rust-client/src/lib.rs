@@ -55,6 +55,8 @@ pub mod chunk_sections;
 
 pub mod voxel_collision;
 pub mod fixture_vertical;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod fixture_mining_timing;
 pub mod fixture_placement;
 pub mod fixture_held;
 
