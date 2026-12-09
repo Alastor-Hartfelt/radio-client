@@ -17,4 +17,6 @@ web-sys = { version = "0.3", features = [
     "EventTarget", "KeyboardEvent", "MouseEvent", "PointerEvent", "WebGl2RenderingContext",
     "WebGlBuffer", "WebGlProgram", "WebGlShader", "WebGlUniformLocation",
     "BinaryType", "MessageEvent", "WebSocket",
+    "AudioContext", "AudioContextState", "AudioBuffer", "AudioBufferSourceNode",
+    "AudioDestinationNode", "AudioNode", "AudioScheduledSourceNode", "AudioParam", "GainNode",
 ] }

@@ -101,3 +101,5 @@ pub mod player_status;
 pub mod sound_registry;
 
 pub mod world_sounds;
+
+pub mod sound_preview;
