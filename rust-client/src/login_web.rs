@@ -19,6 +19,7 @@ use crate::{
     browser_system_chat::SystemChatPanel,
     camera::Camera,
     craft_lifetime::{self, CraftLifetime},
+    creative_roundtrip::{self, Click as RoundtripClick, Stage as RoundtripStage},
     direct_observer_policy::DirectObservationProof,
     direct_play::DirectPlay,
     direct_transport,
@@ -371,6 +372,7 @@ impl LiveProbe {
                 creative_break_open_drawn: false,
                 readonly_observer_drawn_at: None,
                 craft_lifetime_drawn_scene: None,
+                creative_roundtrip: None,
                 mining_hand: None,
                 mining_attempt_interrupted: false,
                 mining_continuation: false,
@@ -465,6 +467,7 @@ impl Probe {
                 display.connected = false;
                 display.readonly_observer_drawn_at = None;
                 display.craft_lifetime_drawn_scene = None;
+                if let Some(scope) = display.creative_roundtrip.as_mut() { scope.retire(); }
                 display.creative_break_open_ready = false;
                 display.creative_break_open_drawn = false;
                 if let Some(hurt) = display.hurt_flash.as_mut() {
@@ -520,6 +523,8 @@ impl Probe {
                         DIRECT_OBSERVATION_COMPLETE
                     } else if self.observation_minimum_ms.is_some() {
                         OBSERVATION_COMPLETE
+                    } else if self.live.as_ref().is_some_and(|live| live.terrain.borrow().creative_roundtrip.is_some()) {
+                        "Direct local Creative roundtrip completed with a clean close"
                     } else if let Some(trial) = self.live.as_ref().and_then(|live| live.creative_trial.as_ref()).filter(|trial| trial.finished) {
                         if trial.placement { DIRECT_CREATIVE_PLACEMENT } else if trial.direct_only { DIRECT_CREATIVE_PASSAGE } else { WISP_CREATIVE_PASSAGE }
                     } else if self.live.as_ref().and_then(|live| live.survival_stone_trial.as_ref()).is_some_and(|trial| trial.passed) {
@@ -742,6 +747,13 @@ impl Probe {
                 leaving || !(trusted_directional_attempt || trusted_preview_jump_motion)) {
             return Ok(());
         }
+        if let Some((view, serial)) = self.live.as_ref().and_then(|live| {
+            let world = live.terrain.borrow();
+            let scope = world.creative_roundtrip.as_ref()?;
+            Some((scope.view, scope.input().map(|(_, serial)| serial)))
+        }) {
+            if !trusted_directional_attempt || view.is_none() || serial.is_none() { return Ok(()); }
+        }
         let draw_mark = if self.direct_observation.is_some() {
             self.direct_draw_mark()
         } else {
@@ -816,6 +828,21 @@ impl Probe {
                         (f64::from(camera.position[0]) - x).abs() + (f64::from(camera.position[2]) - z).abs() > 0.002
                     });
                     observation.motion_sent(epoch, trusted_directional_attempt, displaced || collided);
+                }
+            }
+        }
+        if sent_or_queued_motion {
+            if let Some(live) = self.live.as_ref() {
+                let mut world = live.terrain.borrow_mut();
+                if let Some(scope) = world.creative_roundtrip.as_mut() {
+                    if let (Some(view), Some((_,serial)), Some(trial)) =
+                        (scope.view, scope.input(), scope.trial.as_mut())
+                    {
+                        trial.observe_motion(view, serial, creative_roundtrip::Pose {
+                            x: camera.position[0], feet_y: camera.position[1] - EYE_HEIGHT,
+                            z: camera.position[2], grounded: on_ground, collided,
+                        });
+                    }
                 }
             }
         }
@@ -921,6 +948,9 @@ impl Probe {
     }
 
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+        if self.live.as_ref().is_some_and(|live| live.terrain.borrow().creative_roundtrip.is_some()) {
+            return self.send_creative_roundtrip_action(target, command);
+        }
         if self.direct_preview_leaving.is_some() || self.live.as_ref().is_some_and(|live| live.survival_hotbar_trial.is_some()) {
             return Ok(());
         }
@@ -995,6 +1025,43 @@ impl Probe {
             self.send_session_frames(&bytes)?;
         }
         Ok(())
+    }
+
+    fn send_creative_roundtrip_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+        let ActionTarget::Block(hit) = target else { return Ok(()); };
+        if self.done || !matches!(self.transport, Transport::Direct) { return Ok(()); }
+        let session = self.engine.session();
+        let held = session.scoped_placement_has_authoritative_hotbar()
+            && session.hotbar().slots[0].is_some_and(|item|
+                item.item_id == crate::fixture_placement::STONE_ITEM_ID && item.count == 1);
+        let Some(live) = self.live.as_ref() else { return Ok(()); };
+        if !live.renderer.as_ref().is_some_and(LiveFixtureHandle::is_active) { return Ok(()); }
+        let requested = {
+            let mut world = live.terrain.borrow_mut();
+            let stamp = world.scene_stamp;
+            let Some(scope) = world.creative_roundtrip.as_mut().filter(|scope| scope.valid()) else { return Ok(()); };
+            let (Some(view), Some((button, serial, mut aim)), Some(trial)) =
+                (scope.view, scope.click.take(), scope.trial.as_mut()) else { return Ok(()); };
+            if !matches!((button, command), (RoundtripClick::Left, FixtureAction::Break) |
+                (RoundtripClick::Right, FixtureAction::Use)) || aim.block != hit.block
+            {
+                return Ok(());
+            }
+            aim.exact_plain_stone_selected = held;
+            trial.request(view, serial, button, true, scope.draw == Some(stamp), aim)
+        };
+        let Some(request) = requested else { return Ok(()); };
+        let (sequence, breaking) = match request {
+            creative_roundtrip::Request::Dig { sequence } => (sequence, true),
+            creative_roundtrip::Request::Place { sequence } => (sequence, false),
+        };
+        let session = self.engine.session_mut();
+        let bytes = session.encode_block_action(Self::block_action_hit(hit), breaking)
+            .map_err(|_| JsValue::from_str("could not encode scoped Creative action"))?;
+        if bytes.is_empty() || session.fixture_pending_action_sequence() != Some(sequence as u32) {
+            return Err(JsValue::from_str("unexpected scoped Creative action sequence"));
+        }
+        self.send_session_frames(&bytes)
     }
 
     fn send_scoped_creative_placement(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
@@ -1595,6 +1662,17 @@ impl Probe {
         };
         Self::sync_readonly_inventory(&self.window, self.engine.session(), live)?;
         let updates = self.engine.session_mut().take_scene_updates();
+        let roundtrip_mutations = live.terrain.borrow().creative_roundtrip.as_ref().and_then(|scope| {
+            scope.trial.as_ref()?;
+            let mut blocks = updates.iter().filter_map(|u| match u {
+                SceneUpdate::Blocks(changes) => Some(changes),
+                _ => None
+            });
+            let changes = blocks.next()?;
+            Some(if blocks.next().is_none() && changes.len() == 1
+                && matches!(changes[0].state_id, crate::block_registry::AIR | crate::block_registry::STONE)
+            { Some([changes[0].x, changes[0].y, changes[0].z]) } else { None })
+        });
         let reset_scene = updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
         let creative_authority = live.creative_trial.as_ref().is_some_and(|trial| updates.iter().any(|update| {
             let state = if trial.placement { crate::block_registry::STONE } else { crate::world::AIR };
@@ -1953,7 +2031,25 @@ impl Probe {
         let revision = self.engine.session().position_revision();
         let camera =
             browser::camera_from_spawn(spawn.position, spawn.rotation.yaw, spawn.rotation.pitch)?;
-        live.terrain.borrow_mut().motion_anchor_ready = true;
+        {
+            let mut world = live.terrain.borrow_mut();
+            world.motion_anchor_ready = true;
+            if world.creative_roundtrip.is_some() {
+                let view = browser::creative_roundtrip_view(&world, revision);
+                if let Some(scope) = world.creative_roundtrip.as_mut() {
+                    let same_view = scope.view == Some(view);
+                    scope.view = Some(view);
+                    if !same_view { scope.draw = None; }
+                    if let Some(trial) = scope.trial.as_mut() {
+                        match roundtrip_mutations {
+                            Some(Some(cell)) => trial.authoritative_change(view, &[cell]),
+                            Some(None) => trial.retire(),
+                            None => { trial.current_view(view); }
+                        }
+                    }
+                }
+            }
+        }
         if live.started && live.correction_revision != revision {
             live.door_passage = None;
             if live.combined_play {
@@ -2301,6 +2397,9 @@ impl Probe {
         let tcp_data = match &mut self.transport {
             Transport::Raw => bytes.as_slice(),
             Transport::Direct => {
+                let roundtrip_ack = self.live.as_ref().is_some_and(|live|
+                    live.terrain.borrow().creative_roundtrip.is_some())
+                    && self.engine.session().phase == Phase::Play && bytes.first() == Some(&4);
                 let Engine::Direct(direct) = &mut self.engine else {
                     return Err(JsValue::from_str("missing direct fixture engine"));
                 };
@@ -2311,6 +2410,27 @@ impl Probe {
                 }
                 let heartbeat_sent = direct.take_play_keep_alive_reply();
                 self.update_live(probe)?;
+                if let Some(live) = &self.live {
+                    let mut world = live.terrain.borrow_mut();
+                    if let Some(scope) = world.creative_roundtrip.as_mut() {
+                        if roundtrip_ack {
+                            let Ok((sequence, used)) = crate::protocol::decode_varint(&bytes[1..]) else {
+                                return Err(JsValue::from_str("invalid scoped Creative acknowledgment"));
+                            };
+                            if used + 1 != bytes.len() {
+                                return Err(JsValue::from_str("invalid scoped Creative acknowledgment width"));
+                            }
+                            if let (Some(view), Some(trial)) = (scope.view, scope.trial.as_mut()) {
+                                trial.acknowledge(view.anchor, sequence);
+                            } else {
+                                scope.retire();
+                            }
+                        }
+                        if !scope.valid() {
+                            return Err(JsValue::from_str("scoped Creative authority was lost"));
+                        }
+                    }
+                }
                 // The authority just accepted may retire the world that earned
                 // extra time. Never carry that deadline to a replacement world.
                 self.check_extended_craft_lifetime()?;
@@ -3094,8 +3214,36 @@ pub fn probe_eagler_local_placeholder_terrain(
     )
 }
 
+thread_local! {
+    static USED_CREATIVE_ROUNDTRIP_DOCUMENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// One fixed numeric same-origin owned operator. No target, account, options
+/// or gameplay action can be supplied to the binding.
+#[wasm_bindgen]
+pub fn probe_eagler_local_creative_roundtrip() -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Creative roundtrip requires its exact numeric loopback page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let url = crate::loopback_fixture::creative_roundtrip_target_from_href(&href).ok_or_else(invalid)?;
+    if USED_CREATIVE_ROUNDTRIP_DOCUMENT.with(|used| used.replace(true)) {
+        return Err(JsValue::from_str("Creative roundtrip allows one join per document"));
+    }
+    let output = Object::new();
+    let done = local_direct_live(&url, "RadioFixture", DirectFixtureOptions {
+        creative_roundtrip: true,
+        jump_probe: true, // Native grounded collision; scoped listeners never accept jump.
+        ..Default::default()
+    })?;
+    Reflect::set(&output, &JsValue::from_str("done"), &done)?;
+    Ok(output)
+}
+
 #[derive(Default)]
 struct DirectFixtureOptions {
+    creative_roundtrip: bool,
     creative_trial: bool,
     creative_place: bool,
     survival_hotbar: bool,
@@ -3222,6 +3370,14 @@ fn local_direct_live_impl(
             return Err(JsValue::from_str("Direct Creative witness cannot share a read-only operator"));
         }
         live.creative_trial = Some(CreativeTrial { direct_only: true, placement: options.creative_place, ..Default::default() });
+    }
+    if options.creative_roundtrip {
+        if options.creative_trial || options.creative_place || options.survival_hotbar || options.survival_stone
+            || options.gpu.is_some() || options.craft_probe || options.door_probe || observation.is_some() || preview.is_some()
+        {
+            return Err(JsValue::from_str("scoped Creative roundtrip cannot share another fixture"));
+        }
+        live.terrain.borrow_mut().creative_roundtrip = Some(creative_roundtrip::Surface::default());
     }
     live.gpu = options.gpu;
     live.inventory_probe = options.inventory_probe;
@@ -3370,8 +3526,10 @@ fn start_probe(
         let craft_lifetime = live.as_ref().filter(|live| live.craft_table_probe)
             .and_then(|_| window.performance().and_then(|clock| CraftLifetime::new(clock.now())));
         let observation_minimum_ms = observation.as_ref().map(|(_, ms)| *ms);
+        let creative_roundtrip = live.as_ref().is_some_and(|live| live.terrain.borrow().creative_roundtrip.is_some());
         let timeout_ms = observation_minimum_ms.map_or(
-            if craft_lifetime.is_some() { craft_lifetime::INITIAL_MS }
+            if creative_roundtrip { 60_000 }
+            else if craft_lifetime.is_some() { craft_lifetime::INITIAL_MS }
             else if interactive { 15_000 } else { DEADLINE_MS },
             |ms| ms + OBSERVATION_JOIN_GRACE_MS,
         );
@@ -3546,6 +3704,8 @@ fn start_probe(
                                 && terrain.door_open_proof == Some(passage.lower)
                                 && terrain.door_rendered_open == Some(passage.lower)
                         })
+                } else if let Some(scope) = &live.terrain.borrow().creative_roundtrip {
+                    scope.current_stage() == Some(RoundtripStage::GameplayVerified)
                 } else if live.combined_play {
                     live.combined_motion_observed
                         && live.system_chat_observed

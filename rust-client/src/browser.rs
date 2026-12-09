@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::{Rc, Weak}};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{
-    Element, Event, EventTarget, HtmlCanvasElement, KeyboardEvent, PointerEvent,
+    Element, Event, EventTarget, HtmlCanvasElement, KeyboardEvent, MouseEvent, PointerEvent,
     WebGl2RenderingContext as Gl, WebGlBuffer, WebGlProgram, WebGlShader, WebGlUniformLocation,
 };
 
@@ -16,6 +16,7 @@ use crate::{
     browser_system_chat::SystemChatPanel,
     browser_touch::{TouchControls, TouchInput},
     camera::Camera,
+    creative_roundtrip::{self, Click as RoundtripClick, Direction as RoundtripDirection, Stage as RoundtripStage},
     dimension::DimensionLayout,
     entity_cache::EntitySnapshot,
     entity_hurt_visual::{EntityHurtFlash, EntityLifetime},
@@ -353,6 +354,9 @@ struct Controls {
     preview_jump: ScopedPreviewJump,
     mining_contact: Option<u64>,
     mining_serial: u64,
+    roundtrip_serial: u64,
+    roundtrip_contact: Option<(i32, i32, i32, RoundtripClick, u64)>,
+    roundtrip_queued: Option<(RoundtripClick, u64)>,
 }
 
 struct EventListener {
@@ -421,6 +425,8 @@ fn clear_fixture_controls(control: &RefCell<Controls>) -> Option<u8> {
     control.click_origin = None;
     control.mining_contact = None;
     control.action = None;
+    control.roundtrip_contact = None;
+    control.roundtrip_queued = None;
     control.selection = None;
     control.jump_held = false;
     control.preview_jump.clear();
@@ -1105,6 +1111,14 @@ pub(crate) struct LiveTerrain {
     pub creative_break_open_drawn: bool,
     pub(crate) readonly_observer_drawn_at: Option<(u64, f64)>,
     pub(crate) craft_lifetime_drawn_scene: Option<(u64, SceneRevisions)>,
+    pub(crate) creative_roundtrip: Option<creative_roundtrip::Surface>,
+}
+
+#[path = "browser_roundtrip.rs"]
+mod roundtrip_browser;
+
+pub(crate) fn creative_roundtrip_view(world: &LiveTerrain, correction: u64) -> creative_roundtrip::View {
+    roundtrip_browser::authority_view(world, correction)
 }
 
 #[derive(Clone, Copy)]
@@ -1694,11 +1708,19 @@ fn start(
     {
         return Err(err("Invalid read-only Direct input configuration."));
     }
-    attach_controls(
-        &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
-        door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer,
-        desktop_preview_jump, scoped_survival_hotbar, scoped_survival_stone, input_intent.clone(), &mut listeners,
-    )?;
+    let roundtrip = preview.as_ref().and_then(|preview| match &preview.source {
+        TerrainPreview::Live { state, .. } if state.borrow().creative_roundtrip.is_some() => Some(state.clone()),
+        _ => None,
+    });
+    if let Some(state) = roundtrip.as_ref() {
+        roundtrip_browser::attach(&window, &canvas, &controls, state, &mut listeners)?;
+    } else {
+        attach_controls(
+            &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
+            door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer,
+            desktop_preview_jump, scoped_survival_hotbar, scoped_survival_stone, input_intent.clone(), &mut listeners,
+        )?;
+    }
 
     let touch_controls = if readonly_preview_touch {
         let parent = document.get_element_by_id("local-preview-touch")
@@ -2222,6 +2244,9 @@ fn start(
                 refreshed = true;
             }
         }
+        let (side, forward) = if let Some(state) = roundtrip.as_ref() {
+            (0.0, roundtrip_browser::direction(state, fixture_canvas_active(&document, &canvas), motion_ready))
+        } else { (side, forward) };
         let motion_held = side != 0.0 || forward != 0.0;
         if crouch_enabled && (sneak_held || stance == PlayerStance::Crouching || refreshed) {
             if let Some(TerrainPreview::Live { state, .. }) = &terrain {
@@ -2240,7 +2265,7 @@ fn start(
         motion_was_held = motion_held;
         let moved = motion_ready && ((dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0);
         let scoped_directional_focus = observer_focused
-            || ((creative_place_fixture || scoped_survival_stone) && fixture_canvas_active(&document, &canvas));
+            || ((creative_place_fixture || scoped_survival_stone || roundtrip.is_some()) && fixture_canvas_active(&document, &canvas));
         let trusted_directional_attempt = scoped_directional_focus && touch_ready && motion_ready && dt > 0.0 && motion_held;
         let mut stepped_up = false;
         if moved {
@@ -2248,6 +2273,7 @@ fn start(
             let mut target = camera;
             let speed = if stance == PlayerStance::Crouching { 1.5 } else { 5.0 };
             target.move_horizontal(side, forward, speed * dt);
+            if roundtrip.is_some() && forward < 0.0 { target.position[2] = target.position[2].min(12.5); }
             let delta = [
                 target.position[0] - camera.position[0],
                 target.position[2] - camera.position[2],
@@ -2267,7 +2293,9 @@ fn start(
                 }) => {
                     let world = state.borrow();
                     if world.connected && world.motion_anchor_ready && world.cache.columns().len() != 0 {
-                        if *touch_enabled || crouch_enabled || *half_step_enabled || *stair_ascent_enabled {
+                        if *touch_enabled || crouch_enabled || *half_step_enabled || *stair_ascent_enabled
+                            || roundtrip.is_some()
+                        {
                             // Don't try to step during an explicit or already queued
                             // jump, in the air, or after focus/readiness is lost.
                             let step = if (*half_step_enabled || *stair_ascent_enabled)
@@ -2496,7 +2524,14 @@ fn start(
             ..
         }) = &mut terrain
         {
-            if *creative_place_fixture {
+            if roundtrip.is_some() {
+                let queued = controls.borrow_mut().roundtrip_queued.take();
+                if let Some((button, serial)) = queued.filter(|_| fixture_canvas_active(&document, &canvas)) {
+                    if let Some((hit, command)) = roundtrip_browser::claim_ray(state, button, serial, view, applied_scene) {
+                        action(hit, command);
+                    }
+                }
+            } else if *creative_place_fixture {
                 if matches!(requested_action, Some(FixtureAction::Use))
                     && fixture_canvas_active(&document, &canvas)
                 {
@@ -2738,9 +2773,16 @@ fn start(
         } else {
             None
         };
+        let roundtrip_draw = roundtrip.as_ref().is_some_and(|state| {
+            let world = state.borrow();
+            world.creative_roundtrip.as_ref().is_some_and(|scope| scope.needs_draw(world.scene_stamp))
+                && renderer.count() > 0 && world.motion_anchor_ready && !world.bundle_open
+                && world.correction.is_none() && applied_motion_epoch == world.motion_epoch
+                && applied_scene == Some(world.scene_stamp) && grounded == Some(true)
+        });
         if width > 0 && height > 0
             && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some()
-                || creative_open_frame.is_some() || observer_draw.is_some() || craft_draw.is_some())
+                || creative_open_frame.is_some() || observer_draw.is_some() || craft_draw.is_some() || roundtrip_draw)
         {
             if resized {
                 canvas.set_width(width);
@@ -2748,7 +2790,7 @@ fn start(
             }
             let drawn = renderer.draw(
                 &view, width, height, frame_index == 0 || needed_door_draw.is_some() || creative_open_frame.is_some()
-                    || observer_draw.is_some() || craft_draw.is_some(),
+                    || observer_draw.is_some() || craft_draw.is_some() || roundtrip_draw,
             );
             if !frame_is_current(&frame_owner) {
                 return;
@@ -2818,6 +2860,9 @@ fn start(
                 {
                     live.craft_lifetime_drawn_scene = Some((epoch, stamp));
                 }
+            }
+            if roundtrip_draw {
+                if let Some(state) = roundtrip.as_ref() { roundtrip_browser::record_draw(state, camera, blocked); }
             }
             if frame_index == 0 {
                 let (backend, label) = renderer.label();
@@ -2916,6 +2961,14 @@ fn start(
         }
         if !frame_is_current(&frame_owner) {
             return;
+        }
+        if let Some(state) = roundtrip.as_ref() {
+            let world = state.borrow();
+            if let Some(stage) = world.creative_roundtrip.as_ref().and_then(creative_roundtrip::Surface::current_stage) {
+                if canvas.get_attribute("data-creative-roundtrip-stage").as_deref() != Some(stage.label()) {
+                    let _ = canvas.set_attribute("data-creative-roundtrip-stage", stage.label());
+                }
+            }
         }
         match browser.request_animation_frame(active_callback.as_ref().as_ref().unchecked_ref()) {
             Ok(id) => {
