@@ -12,7 +12,8 @@ import {
 
 const host = '127.0.0.1';
 const fixturePath = '/fixture-survival-mining';
-const tools = process.argv.includes('--tools');
+const bundledToolChange = process.argv.includes('--tools-bundled');
+const tools = bundledToolChange || process.argv.includes('--tools');
 const woodPickaxe = 941;
 const stonePickaxe = 951;
 const dirt = [8, 2, 8];
@@ -49,7 +50,7 @@ function terrainColumn() {
 const emptyInventory = Buffer.concat([Buffer.from([0x12, 0, 1, 46]), Buffer.alloc(47)]);
 function toolInventory(item, revision) {
   assert.ok(item === woodPickaxe || item === stonePickaxe);
-  assert.ok(revision >= 1 && revision <= 3);
+  assert.ok(revision >= 1 && revision <= 5);
   const selected = Buffer.from([1, (item & 0x7f) | 0x80, item >>> 7, 0, 0]);
   return Buffer.concat([Buffer.from([0x12, 0, revision, 46]), Buffer.alloc(36),
     selected, Buffer.alloc(10)]);
@@ -162,6 +163,14 @@ wsServer.on('connection', socket => {
     giveTool(item, rev) {
       assert.ok(tools && survivalOffered);
       peer.sendPlay(toolInventory(item, rev));
+    },
+    bundleRestoreWood() {
+      assert.ok(bundledToolChange);
+      const delimiter = Buffer.from([0x00]);
+      peer.sendPlay(delimiter);
+      peer.sendPlay(toolInventory(stonePickaxe, 2));
+      peer.sendPlay(toolInventory(woodPickaxe, 3));
+      peer.sendPlay(delimiter);
     },
     toolPhase(value) { assert.ok(tools); phase = value; },
     acknowledgeTool(sequence) {
@@ -288,7 +297,15 @@ try {
       await fence();
       assert.equal(session.packets.length, 2, 'wood cannot complete at stone speed');
       session.toolPhase('tool-changed');
-      await give(stonePickaxe, 2);
+      if (bundledToolChange) {
+        // No intermediate final UI state: the same wood pickaxe is restored
+        // in one Play bundle, but the original held attempt must stay spent.
+        session.bundleRestoreWood();
+        await fence();
+        assert.match(await page.locator('#fixture-hotbar').textContent(), /\[1: item 941 ×1\]/);
+      } else {
+        await give(stonePickaxe, 2);
+      }
       await until(() => session.packets.length === 3, 'authoritative replacement did not ABORT the wood attempt');
       await inputTicks();
       await fence();
@@ -315,8 +332,9 @@ try {
       await until(async () => await revision() > prior &&
         changedPixels(pixels, await screenshot()) > 200, 'only separately sent AIR should remove stone pixels');
     }
+    if (bundledToolChange) await give(stonePickaxe, 4);
     await finish('stone-tool-acked', 'stone-tool-held', 3, 2, dirt, initialRevision, initialPixels);
-    await give(woodPickaxe, 3);
+    await give(woodPickaxe, bundledToolChange ? 5 : 3);
     const secondRevision = await revision();
     const secondPixels = await screenshot();
     await finish('wood-retry-acked', 'wood-retry-held', 6, 4, stone, secondRevision, secondPixels);
@@ -402,7 +420,7 @@ try {
   await until(() => session.peer.closed?.code === 1000, 'normal Direct close not observed');
   assert.deepEqual(failures, []);
   console.log(tools
-    ? 'Chromium Direct stone mining verifies authoritative tool handoff, distinct pickaxe timing, and authority-only terrain.'
+    ? `Chromium Direct stone mining verifies authoritative ${bundledToolChange ? 'bundled tool restoration' : 'tool handoff'}, distinct pickaxe timing, and authority-only terrain.`
     : 'Chromium Direct survival mining verifies ACK-gated dirt completion, authority-only terrain, and early stone ABORT.');
 } finally {
   await browser?.close();
