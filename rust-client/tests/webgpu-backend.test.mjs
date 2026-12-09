@@ -1,0 +1,274 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { makeWebGpuRenderer, MAX_PREVIEW_MESH_BYTES } from '../webgpu.js';
+
+const TRIANGLE = 27;
+const bufferSize = 1024 * 1024;
+const uniforms = () => new Float32Array(20);
+const mesh = (triangles, fill = 0.25) => new Float32Array(TRIANGLE * triangles).fill(fill);
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(accept => { resolve = accept; });
+  return { promise, resolve };
+};
+
+function fixture(t, options = {}) {
+  const log = {
+    buffers: [], depths: [], writes: [], passes: [], configured: 0, unconfigured: 0,
+    destroyedDevice: 0, scopes: [], submitted: 0, claimed: 0,
+  };
+  const lost = deferred();
+  function resource(description) {
+    return { ...description, destroyed: 0, destroy() { this.destroyed++; } };
+  }
+  const device = Object.assign(new EventTarget(), {
+    lost: lost.promise,
+    limits: { maxBufferSize: options.maxBufferSize ?? bufferSize, maxTextureDimension2D: 2048 },
+    queue: {
+      writeBuffer(buffer, offset, array) {
+        assert.equal(buffer.destroyed, 0);
+        assert.equal(offset, 0);
+        assert.ok(array.byteLength <= buffer.size);
+        if (options.writeError?.(buffer)) throw new Error('simulated write failure');
+        log.writes.push({ buffer, floats: array.length });
+      },
+      submit(commands) { assert.equal(commands.length, 1); log.submitted++; },
+      onSubmittedWorkDone: () => options.finished ?? Promise.resolve(),
+    },
+    pushErrorScope(scope) { log.scopes.push(scope); },
+    async popErrorScope() {
+      assert.equal(log.scopes.pop(), 'validation');
+      return options.validationError ? { message: options.validationError } : null;
+    },
+    createShaderModule: options.createShaderModule ?? (info => info),
+    async createRenderPipelineAsync(info) {
+      assert.equal(info.vertex.buffers[0].arrayStride, 36);
+      assert.equal(info.depthStencil.format, 'depth24plus');
+      return { getBindGroupLayout: () => ({}), ...info };
+    },
+    createBuffer(description) {
+      assert.ok(description.size > 0);
+      const buffer = resource(description);
+      log.buffers.push(buffer);
+      return buffer;
+    },
+    createBindGroup: info => info,
+    createTexture(description) {
+      const depth = resource(description);
+      depth.createView = () => ({});
+      log.depths.push(depth);
+      return depth;
+    },
+    createCommandEncoder() {
+      return {
+        beginRenderPass(options) {
+          const pass = { options, count: null, bound: null };
+          log.passes.push(pass);
+          return {
+            setPipeline() {},
+            setBindGroup() {},
+            setVertexBuffer(_, buffer) { pass.bound = buffer; },
+            draw(count) { pass.count = count; },
+            end() {},
+          };
+        },
+        finish: () => ({}),
+      };
+    },
+    destroy() { log.destroyedDevice++; lost.resolve({ reason: 'destroyed' }); },
+  });
+  const canvas = {
+    width: 300,
+    height: 150,
+    getContext(name) {
+      assert.equal(name, 'webgpu');
+      log.claimed++;
+      return {
+        configure() {
+          if (options.configureError) throw new Error('simulated configure failure');
+          log.configured++;
+        },
+        unconfigure() { log.unconfigured++; },
+        getCurrentTexture() { return { createView: () => ({}) }; },
+      };
+    },
+  };
+  const gpu = {
+    requestAdapter: options.noAdapter
+      ? async () => null
+      : async () => ({ requestDevice: () => options.deviceGate ?? Promise.resolve(device) }),
+    getPreferredCanvasFormat: () => 'bgra8unorm',
+  };
+  for (const [name, value] of [
+    ['navigator', { gpu: options.noGpu ? undefined : gpu }],
+    ['GPUBufferUsage', { VERTEX: 1, COPY_DST: 2, UNIFORM: 4 }],
+    ['GPUTextureUsage', { RENDER_ATTACHMENT: 1 }],
+  ]) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, name, original);
+      else delete globalThis[name];
+    });
+  }
+  return { canvas, device, lost, log };
+}
+
+test('entry remains compatible with the nonempty generated demo and detached callbacks', async t => {
+  const { canvas, log } = fixture(t);
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(1));
+  const { draw, dispose } = renderer;
+  assert.equal(renderer.count, 3);
+  assert.equal(log.configured, 1);
+  assert.equal(log.passes[0].count, 3);
+  assert.equal(log.submitted, 1);
+  assert.equal(log.scopes.length, 0);
+  draw(uniforms(), 300, 150);
+  assert.equal(log.depths.length, 1, 'unchanged viewport reuses its depth buffer');
+  draw(uniforms(), 640, 480);
+  assert.deepEqual([canvas.width, canvas.height], [640, 480]);
+  assert.deepEqual(log.depths[1].size, [640, 480]);
+  assert.equal(log.depths[0].destroyed, 1);
+  assert.throws(() => draw(uniforms(), 2049, 480), /viewport/);
+  assert.throws(() => draw(new Float32Array(19), 640, 480), /uniforms/);
+  dispose();
+  dispose();
+  assert.equal(log.destroyedDevice, 1);
+  assert.equal(log.unconfigured, 1);
+  assert.equal(log.depths[1].destroyed, 1);
+  assert.ok(log.buffers.every(buffer => buffer.destroyed === 1));
+  assert.throws(() => draw(uniforms(), 640, 480), /disposed/);
+});
+
+test('empty startup and dynamic empty/reused/reallocated uploads never bind stale geometry', async t => {
+  const { canvas, log } = fixture(t);
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(0));
+  const { draw, replaceMesh } = renderer;
+  assert.equal(renderer.count, 0);
+  assert.equal(log.buffers.length, 1, 'empty startup allocates uniform only');
+  assert.equal(log.passes[0].count, null);
+  assert.equal(log.passes[0].options.colorAttachments[0].loadOp, 'clear');
+
+  assert.equal(replaceMesh(mesh(1)), 3);
+  const first = log.buffers.at(-1);
+  draw(uniforms(), 300, 150);
+  assert.equal(log.passes.at(-1).bound, first);
+  assert.equal(log.passes.at(-1).count, 3);
+
+  assert.equal(replaceMesh(mesh(4)), 12);
+  const grown = log.buffers.at(-1);
+  assert.notEqual(grown, first);
+  assert.equal(first.destroyed, 1);
+  assert.equal(replaceMesh(mesh(1)), 3);
+  assert.equal(log.buffers.at(-1), grown, 'smaller meshes reuse capacity');
+  const writes = log.writes.length;
+  assert.equal(replaceMesh(mesh(0)), 0);
+  assert.equal(log.writes.length, writes);
+  draw(uniforms(), 300, 150);
+  assert.equal(log.passes.at(-1).count, null);
+  assert.equal(log.passes.at(-1).bound, null);
+  assert.equal(replaceMesh(mesh(1)), 3);
+  assert.equal(log.buffers.at(-1), grown);
+  renderer.dispose();
+});
+
+test('malformed, non-finite, oversized or failed replacement leaves the previous draw count safe', async t => {
+  let throwWrite = false;
+  const { canvas, log } = fixture(t, {
+    maxBufferSize: 500,
+    writeError: buffer => throwWrite && buffer.label.includes('vertices'),
+  });
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(1));
+  const prior = log.buffers.at(-1);
+  const count = log.buffers.length;
+  assert.throws(() => renderer.replaceMesh([1, 2, 3]), /Float32Array/);
+  assert.throws(() => renderer.replaceMesh(new Float32Array(18)), /complete triangles/);
+  assert.throws(() => renderer.replaceMesh(mesh(1, NaN)), /non-finite/);
+  assert.throws(() => renderer.replaceMesh(mesh(5)), /upload budget/);
+  assert.equal(log.buffers.length, count);
+  // The three-triangle mesh grows capacity. A synchronous failed write must
+  // destroy only the new buffer and retain the old mesh.
+  throwWrite = true;
+  assert.throws(() => renderer.replaceMesh(mesh(3)), /simulated write failure/);
+  assert.equal(log.buffers.at(-1).destroyed, 1);
+  assert.equal(prior.destroyed, 0);
+  assert.equal(renderer.count, 3);
+  renderer.draw(uniforms(), 300, 150);
+  assert.equal(log.passes.at(-1).bound, prior);
+  assert.equal(log.passes.at(-1).count, 3);
+  renderer.dispose();
+});
+
+test('server-wide upload cap applies independently of the adapter limit', async t => {
+  const { canvas, log } = fixture(t, { maxBufferSize: MAX_PREVIEW_MESH_BYTES * 2 });
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(0));
+  assert.throws(() => renderer.replaceMesh(new Float32Array(MAX_PREVIEW_MESH_BYTES / 4 + TRIANGLE)), /upload budget/);
+  assert.equal(log.buffers.length, 1);
+  renderer.dispose();
+});
+
+test('adapter missing and canvas configuration failure reject for caller fallback', async t => {
+  await t.test('adapter missing', async child => {
+    const { canvas, log } = fixture(child, { noAdapter: true });
+    await assert.rejects(makeWebGpuRenderer(canvas, () => mesh(0)), /No WebGPU adapter/);
+    assert.equal(log.claimed, 0);
+  });
+  await t.test('configuration failed after claiming canvas', async child => {
+    const { canvas, log } = fixture(child, { configureError: true });
+    await assert.rejects(makeWebGpuRenderer(canvas, () => mesh(1)), /simulated configure failure/);
+    assert.equal(log.claimed, 1);
+    assert.equal(log.unconfigured, 1);
+    assert.equal(log.destroyedDevice, 1);
+    assert.equal(log.scopes.length, 0);
+  });
+});
+
+test('startup device loss and stalled queue reject rather than reporting a ready renderer', async t => {
+  await t.test('device lost before queue completion', async child => {
+    const { canvas, lost, log } = fixture(child, { finished: deferred().promise });
+    const notices = [];
+    const pending = makeWebGpuRenderer(canvas, () => mesh(1), reason => notices.push(reason));
+    const assertion = assert.rejects(pending, /startup GPU lost/);
+    await new Promise(resolve => setImmediate(resolve));
+    lost.resolve({ message: 'startup GPU lost' });
+    await assertion;
+    assert.deepEqual(notices, []);
+    assert.equal(log.destroyedDevice, 1);
+  });
+  await t.test('late device after timeout is destroyed without claiming the canvas', async child => {
+    const gate = deferred();
+    const { canvas, device, log } = fixture(child, { deviceGate: gate.promise });
+    await assert.rejects(
+      makeWebGpuRenderer(canvas, () => mesh(1), undefined, { startupTimeoutMs: 15 }),
+      /startup did not finish/,
+    );
+    gate.resolve(device);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(log.claimed, 0);
+    assert.equal(log.destroyedDevice, 1);
+  });
+  await t.test('queue never completes', async child => {
+    const { canvas, log } = fixture(child, { finished: deferred().promise });
+    await assert.rejects(
+      makeWebGpuRenderer(canvas, () => mesh(1), undefined, { startupTimeoutMs: 15 }),
+      /startup did not finish/,
+    );
+    assert.equal(log.submitted, 1);
+    assert.equal(log.destroyedDevice, 1);
+  });
+});
+
+test('running device loss reports once, cleans up, and prevents future draws or uploads', async t => {
+  const { canvas, device, lost, log } = fixture(t);
+  const notices = [];
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(1), reason => notices.push(reason));
+  lost.resolve({ message: 'runtime GPU lost' });
+  await new Promise(resolve => setImmediate(resolve));
+  device.dispatchEvent(Object.assign(new Event('uncapturederror'), { error: { message: 'later' } }));
+  assert.deepEqual(notices, ['runtime GPU lost']);
+  assert.equal(log.destroyedDevice, 1);
+  assert.throws(() => renderer.draw(uniforms(), 300, 150), /runtime GPU lost/);
+  assert.throws(() => renderer.replaceMesh(mesh(0)), /runtime GPU lost/);
+  renderer.dispose();
+  assert.equal(log.destroyedDevice, 1);
+});
