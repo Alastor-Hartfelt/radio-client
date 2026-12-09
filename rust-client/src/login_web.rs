@@ -1,6 +1,6 @@
 //! Browser transport for offline login/configuration on a synthetic loopback peer.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
 
@@ -10,10 +10,12 @@ use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
     browser::{self, ActionTarget, FixtureAction, LiveGpuHooks, LiveTerrain},
+    browser_craft::{CraftChoice, CraftPanel, CraftPanelState},
     browser_inventory::{InventorySwapControl, InventorySwapView},
     camera::Camera,
     direct_play::DirectPlay,
     direct_transport,
+    fixture_craft::FixtureCraftStatus,
     interactions::{BlockFace, BlockHit, BlockPosition},
     inventory_swap::InventorySwapError,
     light_cache::LightCache,
@@ -34,6 +36,10 @@ const WISP_FIXTURE_PORT: u16 = 25565;
 const DEADLINE_MS: i32 = 5_000;
 const SWAP_SOURCE_SLOT: i16 = 9;
 const SWAP_HOTBAR_INDEX: u8 = 0;
+const FIXTURE_CRAFT_CHOICE: CraftChoice = CraftChoice {
+    menu_id: 2,
+    recipe_id: 7,
+};
 const MESSAGE_LIMIT: usize = MAX_FRAME_BYTES + 3;
 const MAX_BROWSER_BUFFER: usize = 2 * 1024 * 1024;
 const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
@@ -101,9 +107,11 @@ struct LiveProbe {
     jump_probe: bool,
     touch_probe: bool,
     placement_probe: bool,
+    craft_probe: bool,
     projection_policy: ProjectionPolicy,
     inventory_armed: bool,
     swap_control: Option<InventorySwapControl>,
+    craft_control: Option<(CraftPanel, Rc<Cell<CraftPanelState>>)>,
     terrain: Rc<RefCell<LiveTerrain>>,
     started: bool,
     last_motion: Option<f64>,
@@ -121,9 +129,11 @@ impl LiveProbe {
             jump_probe: false,
             touch_probe: false,
             placement_probe: false,
+            craft_probe: false,
             projection_policy: ProjectionPolicy::VerifiedOnly,
             inventory_armed: false,
             swap_control: None,
+            craft_control: None,
             terrain: Rc::new(RefCell::new(LiveTerrain {
                 cache: TerrainCache::new(4)
                     .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
@@ -197,7 +207,12 @@ impl Probe {
             if let Some(control) = &live.swap_control {
                 let _ = control.update(InventorySwapView::Disconnected);
             }
+            if let Some((panel, view)) = &live.craft_control {
+                view.set(CraftPanelState::Closed);
+                let _ = panel.sync();
+            }
         }
+        self.engine.session_mut().disconnect_fixture_craft();
         if let Some(timer) = self.timer.take() {
             self.window.clear_timeout_with_handle(timer);
         }
@@ -318,7 +333,12 @@ impl Probe {
     }
 
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
-        if self.done || !self.live.as_ref().is_some_and(|live| live.started) {
+        if self.done
+            || !self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.started && !live.craft_probe)
+        {
             return Ok(());
         }
         let hit = match target {
@@ -418,6 +438,26 @@ impl Probe {
             return Err(error);
         }
         Ok(())
+    }
+
+    fn send_fixture_craft(&mut self, choice: CraftChoice) -> bool {
+        if self.done
+            || choice != FIXTURE_CRAFT_CHOICE
+            || !self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.started && live.craft_probe)
+        {
+            return false;
+        }
+        let Ok(bytes) = self.engine.session_mut().fill_fixture_recipe() else {
+            return false;
+        };
+        if let Err(error) = self.send_session_frames(&bytes) {
+            self.settle(Err(error));
+            return false;
+        }
+        true
     }
 
     fn update_live(&mut self, probe: &Weak<RefCell<Self>>) -> Result<(), JsValue> {
@@ -580,6 +620,44 @@ impl Probe {
                     result
                 })?);
             }
+        }
+        if live.started && live.craft_probe && live.craft_control.is_none() {
+            let document = self
+                .window
+                .document()
+                .ok_or_else(|| JsValue::from_str("fixture needs a document"))?;
+            let body = document
+                .body()
+                .ok_or_else(|| JsValue::from_str("fixture needs a browser body"))?;
+            let view = Rc::new(Cell::new(CraftPanelState::Waiting));
+            let current = Rc::clone(&view);
+            let session = probe.clone();
+            let panel = CraftPanel::mount(
+                &document,
+                &body,
+                "Oak planks",
+                move || current.get(),
+                move |choice| {
+                    session
+                        .upgrade()
+                        .is_some_and(|session| session.borrow_mut().send_fixture_craft(choice))
+                },
+            )?;
+            live.craft_control = Some((panel, view));
+        }
+        if let Some((panel, view)) = &live.craft_control {
+            let fixture = self.engine.session().fixture_craft();
+            view.set(match fixture.status() {
+                FixtureCraftStatus::Ready => CraftPanelState::Ready(FIXTURE_CRAFT_CHOICE),
+                FixtureCraftStatus::FillPending => CraftPanelState::Pending,
+                FixtureCraftStatus::OutputAvailable => CraftPanelState::Confirmed(fixture.output()),
+                FixtureCraftStatus::NotConfirmed => CraftPanelState::Unavailable,
+                FixtureCraftStatus::Closed | FixtureCraftStatus::Disconnected => {
+                    CraftPanelState::Closed
+                }
+                _ => CraftPanelState::Waiting,
+            });
+            panel.sync()?;
         }
         if let Some(control) = &live.swap_control {
             let readiness = self
@@ -891,6 +969,20 @@ pub fn probe_eagler_local_placement(url: &str, username: &str) -> Result<Promise
     )
 }
 
+/// Opt in to a single recipe-fill request for an explicitly controlled
+/// crafting fixture. The read-only result requires an authoritative snapshot.
+#[wasm_bindgen]
+pub fn probe_eagler_local_craft(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            craft_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]
@@ -915,6 +1007,7 @@ struct DirectFixtureOptions {
     jump_probe: bool,
     touch_probe: bool,
     placement_probe: bool,
+    craft_probe: bool,
     projection_policy: ProjectionPolicy,
 }
 
@@ -931,6 +1024,12 @@ fn local_direct_live(
         .session_mut()
         .set_fixture_projection(options.projection_policy)
         .map_err(|e| JsValue::from_str(&format!("invalid fixture projection: {e:?}")))?;
+    if options.craft_probe {
+        session
+            .session_mut()
+            .arm_fixture_craft()
+            .map_err(|e| JsValue::from_str(&format!("could not arm crafting fixture: {e:?}")))?;
+    }
     let first = session
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
@@ -940,6 +1039,7 @@ fn local_direct_live(
     live.jump_probe = options.jump_probe;
     live.touch_probe = options.touch_probe;
     live.placement_probe = options.placement_probe;
+    live.craft_probe = options.craft_probe;
     live.projection_policy = options.projection_policy;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
     let socket = WebSocket::new(url)?;
