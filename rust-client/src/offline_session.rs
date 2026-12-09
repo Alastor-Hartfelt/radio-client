@@ -2260,10 +2260,13 @@ impl OfflineSession {
             return Ok(Vec::new());
         }
         if packet.id == CLIENTBOUND_CHUNK_WITH_LIGHT {
-            let entry = self
-                .play_entry()
-                .filter(|entry| entry.position.is_some())
-                .ok_or(SessionError::WrongPhase)?;
+            if self.phase != Phase::Play {
+                return Err(SessionError::WrongPhase);
+            }
+            // Absolute chunk coordinates use the committed dimension layout,
+            // not player position. A server may send its first batch before
+            // teleporting us; queue_scene quarantines those receipts.
+            let entry = self.play_entry().ok_or(SessionError::WrongPhase)?;
             let biomes = self
                 .catalog
                 .registry("minecraft:worldgen/biome")
