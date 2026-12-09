@@ -20,6 +20,85 @@ pub const DIRT: u32 = 10;
 pub const VOID_AIR: u32 = 15_292;
 pub const CAVE_AIR: u32 = 15_293;
 
+/// Ordinary wool-carpet singleton states, not moss or multipart carpets.
+/// Pin: official-JAR-derived v0.262.2 block_behaviour.json, entries at
+/// lines 1450–1465 and shape 79. No glass, fluid, or fabric texture assets.
+pub const WOOL_CARPET_FIRST: u32 = 12_896;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CarpetColor {
+    White,
+    Orange,
+    Magenta,
+    LightBlue,
+    Yellow,
+    Lime,
+    Pink,
+    Gray,
+    LightGray,
+    Cyan,
+    Purple,
+    Blue,
+    Brown,
+    Green,
+    Red,
+    Black,
+}
+
+const WOOL_CARPET_COLORS: [CarpetColor; 16] = [
+    CarpetColor::White,
+    CarpetColor::Orange,
+    CarpetColor::Magenta,
+    CarpetColor::LightBlue,
+    CarpetColor::Yellow,
+    CarpetColor::Lime,
+    CarpetColor::Pink,
+    CarpetColor::Gray,
+    CarpetColor::LightGray,
+    CarpetColor::Cyan,
+    CarpetColor::Purple,
+    CarpetColor::Blue,
+    CarpetColor::Brown,
+    CarpetColor::Green,
+    CarpetColor::Red,
+    CarpetColor::Black,
+];
+
+/// Decode a raw 26.2 carpet state without translating it into a local cube.
+pub const fn wool_carpet_color(id: u32) -> Option<CarpetColor> {
+    match id.checked_sub(WOOL_CARPET_FIRST) {
+        Some(index) if index < WOOL_CARPET_COLORS.len() as u32 => {
+            Some(WOOL_CARPET_COLORS[index as usize])
+        }
+        _ => None,
+    }
+}
+
+impl CarpetColor {
+    /// Original untextured proxy swatch, not the game's texture.
+    pub const fn preview_rgb(self) -> [f32; 3] {
+        match self {
+            Self::White => [0.91, 0.91, 0.90],
+            Self::Orange => [0.86, 0.38, 0.12],
+            Self::Magenta => [0.75, 0.25, 0.67],
+            Self::LightBlue => [0.35, 0.67, 0.84],
+            Self::Yellow => [0.90, 0.76, 0.18],
+            Self::Lime => [0.52, 0.75, 0.20],
+            Self::Pink => [0.90, 0.48, 0.62],
+            Self::Gray => [0.32, 0.34, 0.36],
+            Self::LightGray => [0.60, 0.61, 0.59],
+            Self::Cyan => [0.13, 0.54, 0.64],
+            Self::Purple => [0.46, 0.23, 0.69],
+            Self::Blue => [0.18, 0.33, 0.76],
+            Self::Brown => [0.46, 0.28, 0.17],
+            Self::Green => [0.28, 0.50, 0.19],
+            Self::Red => [0.72, 0.12, 0.15],
+            Self::Black => [0.14, 0.15, 0.16],
+        }
+    }
+}
+
 pub const fn is_valid_state_id(id: u32) -> bool {
     id < BLOCK_STATE_ID_LIMIT
 }
@@ -220,6 +299,21 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_wool_carpet_range_is_exact_and_keeps_the_dye_order() {
+        for (index, color) in WOOL_CARPET_COLORS.into_iter().enumerate() {
+            let raw = WOOL_CARPET_FIRST + index as u32;
+            assert_eq!(color as usize, index);
+            assert_eq!(wool_carpet_color(raw), Some(color));
+            assert_eq!(preview_block(raw), Some(PreviewBlock::Other));
+        }
+        assert_eq!(wool_carpet_color(12_907), Some(CarpetColor::Blue));
+        assert_eq!(wool_carpet_color(12_910), Some(CarpetColor::Red));
+        for raw in [12_895, 12_912, 30_306, FULL_TERRAIN_LOCAL_BASE, u32::MAX] {
+            assert_eq!(wool_carpet_color(raw), None);
+        }
+    }
 
     #[test]
     fn direct_palette_uses_fifteen_bits_but_the_top_ids_are_invalid() {
