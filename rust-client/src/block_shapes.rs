@@ -6,7 +6,7 @@
 //! Only oak and stone slab states are covered; no assets or third-party
 //! implementation copied. Bounds describe solids, not fluid or lighting.
 
-use crate::block_registry::{preview_block, PreviewBlock};
+use crate::block_registry::{preview_block, FullTerrainMaterial, PreviewBlock};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aabb {
@@ -50,6 +50,7 @@ pub enum ShapeMaterial {
     Stone,
     Grass,
     Dirt,
+    FullTerrain(FullTerrainMaterial),
     OakSlab,
     StoneSlab,
 }
@@ -138,6 +139,7 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
                 Some(PreviewBlock::Stone) => ShapeMaterial::Stone,
                 Some(PreviewBlock::Grass { .. }) => ShapeMaterial::Grass,
                 Some(PreviewBlock::Dirt) => ShapeMaterial::Dirt,
+                Some(PreviewBlock::FullTerrain(material)) => ShapeMaterial::FullTerrain(material),
                 Some(PreviewBlock::Other) => return ShapeLookup::Unverified,
                 None => return ShapeLookup::InvalidState,
             };
@@ -222,7 +224,7 @@ mod tests {
             assert_eq!(solid.occlusion, SolidOcclusion::FullBlock);
             assert_eq!(solid.slab, None);
         }
-        for id in [2, 13_329, 13_336, 13_395, 13_402] {
+        for id in [7, 13_329, 13_336, 13_395, 13_402] {
             assert_eq!(lookup_block_shape(id), ShapeLookup::Unverified);
         }
         for id in [32_366, u32::MAX] {
@@ -270,5 +272,25 @@ mod tests {
             translated.max(),
             [i32::MAX as f64 + 1.0, i32::MIN as f64 + 1.0, 1.0]
         );
+    }
+
+    #[test]
+    fn verified_natural_blocks_are_full_solid_without_falling_simulation() {
+        for id in [
+            2, 4, 6, 11, 85, 118, 123, 124, 6_946, 23_452, 27_160, 30_416, 30_417, 30_418, 30_419,
+        ] {
+            let Some(PreviewBlock::FullTerrain(material)) = preview_block(id) else {
+                panic!("missing verified raw state {id}");
+            };
+            let full = shape(id);
+            assert_eq!(full.material, ShapeMaterial::FullTerrain(material));
+            assert_eq!(full.bounds, FULL);
+            assert_eq!(full.occlusion, SolidOcclusion::FullBlock);
+            assert!(full.slab.is_none());
+            assert_eq!(
+                lookup_block_shape(material.world_state()),
+                ShapeLookup::InvalidState
+            );
+        }
     }
 }

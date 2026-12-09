@@ -1,4 +1,5 @@
 use crate::{
+    block_registry::full_terrain_material,
     block_shapes::{lookup_block_shape, ShapeLookup},
     terrain_view::unverified_raw_state,
     world::{BlockState, World},
@@ -76,6 +77,7 @@ fn solid_span(state: BlockState) -> Option<[u8; 2]> {
     match state {
         // Explicit local full-block preview material IDs, not raw registry IDs.
         1..=5 => Some([0, 2]),
+        _ if full_terrain_material(state).is_some() => Some([0, 2]),
         // Explicit fallback storage policy, not a declaration about the raw
         // Minecraft state's real collision shape, opacity, or materials.
         _ if unverified_raw_state(state).is_some() => Some([0, 2]),
@@ -288,7 +290,7 @@ mod tests {
     #[test]
     fn tagged_unverified_cube_clips_against_verified_slab_across_column_boundary() {
         let mut w = World::default();
-        let placeholder = 0x8000 | 2;
+        let placeholder = 0x8000 | 7;
         w.set_block(-1, -16, 0, placeholder);
         w.set_block(0, -16, 0, 13_398); // verified wet bottom stone slab
         let left = mesh_section(&w, [-1, -1, 0]);
@@ -316,6 +318,9 @@ mod tests {
             13_402,
             0x8000,
             0x8001,
+            0x8000 | 2,
+            0x8000 | 118,
+            0x7fff,
             0x8000 | 13_333,
             0x8000 | 15_292,
             0x8000 | 32_366,

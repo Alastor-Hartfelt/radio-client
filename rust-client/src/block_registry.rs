@@ -93,7 +93,9 @@ pub const fn full_terrain_material(world_state: u32) -> Option<FullTerrainMateri
 pub enum PreviewBlock {
     Air,
     Stone,
-    Grass { snowy: bool },
+    Grass {
+        snowy: bool,
+    },
     Dirt,
     FullTerrain(FullTerrainMaterial),
     /// In the vanilla ID range, but no appearance is verified for this state.
@@ -144,7 +146,9 @@ mod tests {
 
     #[test]
     fn recognizes_exactly_the_three_air_ids() {
-        let air = (0..BLOCK_STATE_ID_LIMIT).filter(|&id| is_air(id)).collect::<Vec<_>>();
+        let air = (0..BLOCK_STATE_ID_LIMIT)
+            .filter(|&id| is_air(id))
+            .collect::<Vec<_>>();
         assert_eq!(air, [0, 15_292, 15_293]);
         for id in air {
             assert_eq!(preview_block(id), Some(PreviewBlock::Air));
@@ -169,10 +173,20 @@ mod tests {
     fn verified_terrain_states_and_local_tokens_have_disjoint_namespaces() {
         use FullTerrainMaterial::*;
         let raw = [
-            (2, Granite), (4, Diorite), (6, Andesite), (11, CoarseDirt),
-            (85, Bedrock), (118, Sand), (123, RedSand), (124, Gravel),
-            (6_946, Clay), (23_452, Tuff), (27_160, Calcite),
-            (30_416, Deepslate), (30_417, Deepslate), (30_418, Deepslate),
+            (2, Granite),
+            (4, Diorite),
+            (6, Andesite),
+            (11, CoarseDirt),
+            (85, Bedrock),
+            (118, Sand),
+            (123, RedSand),
+            (124, Gravel),
+            (6_946, Clay),
+            (23_452, Tuff),
+            (27_160, Calcite),
+            (30_416, Deepslate),
+            (30_417, Deepslate),
+            (30_418, Deepslate),
             (30_419, CobbledDeepslate),
         ];
         for (id, material) in raw {
@@ -184,12 +198,14 @@ mod tests {
             assert_eq!(full_terrain_material(0x8000 | id), None);
         }
         for (index, material) in FULL_TERRAIN_MATERIALS.into_iter().enumerate() {
-            assert_eq!(material.world_state(), FULL_TERRAIN_LOCAL_BASE + index as u32);
+            assert_eq!(
+                material.world_state(),
+                FULL_TERRAIN_LOCAL_BASE + index as u32
+            );
         }
         assert_eq!(preview_block(7), Some(PreviewBlock::Other)); // polished andesite, not claimed
         assert_eq!(full_terrain_material(FULL_TERRAIN_LOCAL_BASE + 13), None);
         assert_eq!(full_terrain_material(0x8000 | 7), None);
         assert_eq!(full_terrain_material(0x1_7f00), None);
     }
-
 }
