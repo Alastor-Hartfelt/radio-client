@@ -35,6 +35,12 @@ ground flag. Chromium verifies Space rises, descends and lands, and a low
 ceiling limits the jump. The no-repeat and unloaded-terrain gates are tested in
 Rust. This is not vanilla movement, fall damage or step-up compatibility.
 
+A separate opt-in touch Play probe adds large movement and jump controls.
+Android-emulated Chromium checks trusted finger holds, release before a wall,
+and jump/landing through the same Rust movement path. Horizontal movement
+stops conservatively at unloaded or unsupported positions without claiming
+a solid impact. Hardware testing and gameplay parity are still pending.
+
 Opt-in placeholder terrain preserves valid but unverified 26.2 IDs as explicit
 magenta full-solid blocks. Chromium verifies visible placeholder pixels,
 collision and removal by a server-provided air update. Normal previews still
