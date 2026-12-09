@@ -956,3 +956,33 @@ unchanged. Signed keepalives matched before and after. The gameplay
 proof was collected before deliberately disposing the operator.
 This was not a normal upstream-close proof, nor general Creative
 editing, Survival, or broad server compatibility.
+
+## Two separately connected native players and visible identity
+
+The ordinary fixed Local Preview can show a nearby name only when
+the validated stock profile UUID matches a current remote player
+actor and the owned renderer's current draw sees that actor through
+loaded, unobstructed terrain. Missing, hidden, local, ambiguous or
+retired records are not displayed. The list uses plain text and
+never grants a write, talks to another service, or persists names.
+It is not a server-wide roster, a skin match, or account verification.
+
+In the owned no-egress Direct fixture, one Chromium viewer connected
+through the fixed Eaglercraft route. A separate fixed offline Java
+TCP client connected to the same independent native world. Both
+were real accepted sessions, not scripted entity spawns. The viewer
+received the peer's matching stock PlayerInfo and player-type 156
+spawn. The bounded list displayed exactly the corresponding name.
+The second client made one grounded move. Native terrain and
+inventory stayed unchanged, and the browser observed the same
+actor move about 134 pixels with its own camera fixed. Native
+player-info and actor removal cleared the displayed name and
+restored the exact baseline pixels after the peer disconnected.
+A fresh trusted W then moved the viewer on its continuing session.
+
+The viewer matched signed keepalives and sent no gameplay writes
+apart from motion. The second client voluntarily ended its local
+TCP stream. Browser Leave closed normally only against the adapter;
+normal upstream termination was not asserted. This is one-way native
+movement during overlap, not public authentication, real chat,
+simultaneous bidirectional play, or physical device validation.
