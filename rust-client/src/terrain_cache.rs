@@ -2,12 +2,16 @@
 use std::collections::VecDeque;
 
 use crate::{
+    block_registry::{preview_block, PreviewBlock},
     network_chunk::NetworkChunk,
-    terrain_view::{ProjectedColumn, MAX_PREVIEW_SECTIONS_PER_COLUMN},
+    terrain_view::{PreviewMaterial, ProjectedColumn, MAX_PREVIEW_SECTIONS_PER_COLUMN},
     world::{World, AIR},
 };
 
 pub const MAX_RESIDENT_COLUMNS: usize = 16;
+/// A section contains at most this many block positions.
+pub const MAX_BLOCK_UPDATES_PER_BATCH: usize = 4096;
+const SECTION_EDGE: i32 = 16;
 // Corresponds to terrain_view's exact f32 integer-vertex range.
 const HORIZONTAL_COLUMN_LIMIT: i32 = (1 << 24) / 16;
 // Java's signed 12-bit block Y range in section coordinates.
@@ -21,6 +25,19 @@ pub enum TerrainCacheError {
     InvalidSectionRange { first: i32, count: usize },
     ForeignSection { section: [i32; 3] },
     SolidBlockCountMismatch { declared: usize, actual: usize },
+    TooManyBlockUpdates { count: usize },
+    BlockCoordinatesOutOfBounds { position: [i32; 3] },
+    BlockOutsideLoadedHeight { position: [i32; 3] },
+    InvalidBlockState { position: [i32; 3], state: u32 },
+    UnmappedBlockState { position: [i32; 3], state: u32 },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockBatchReport {
+    /// Operations that changed the projected material, including ordered repeats.
+    pub changed: usize,
+    /// Valid operations skipped because their horizontal column was not loaded.
+    pub ignored_unloaded: usize,
 }
 
 /// The maximum resident section storage is 8 MiB of voxel data, plus small
@@ -80,6 +97,69 @@ impl TerrainCache {
         Ok(evicted)
     }
 
+    /// Apply a validated batch of Java 26.2 wire state IDs, not local material IDs.
+    /// Invalid coordinates and unknown states fail the whole batch, even for
+    /// unloaded columns. Valid updates for unloaded columns are ignored.
+    /// Duplicate positions apply in packet order. Updates do not alter eviction order.
+    pub fn apply_blocks(
+        &mut self,
+        updates: &[([i32; 3], u32)],
+    ) -> Result<BlockBatchReport, TerrainCacheError> {
+        if updates.len() > MAX_BLOCK_UPDATES_PER_BATCH {
+            return Err(TerrainCacheError::TooManyBlockUpdates {
+                count: updates.len(),
+            });
+        }
+        let mut report = BlockBatchReport::default();
+        let mut staged = Vec::with_capacity(updates.len());
+        for &(position @ [x, y, z], state) in updates {
+            let column = [x.div_euclid(SECTION_EDGE), z.div_euclid(SECTION_EDGE)];
+            let section = y.div_euclid(SECTION_EDGE);
+            if !valid_column(column) || !(MIN_SECTION_Y..MAX_SECTION_Y_EXCLUSIVE).contains(&section)
+            {
+                return Err(TerrainCacheError::BlockCoordinatesOutOfBounds { position });
+            }
+            // Match NetworkChunk's projection for all supported raw IDs.
+            let material = match preview_block(state) {
+                Some(PreviewBlock::Air) => PreviewMaterial::Empty,
+                Some(PreviewBlock::Stone) => PreviewMaterial::Stone,
+                Some(PreviewBlock::Grass { .. }) => PreviewMaterial::Grass,
+                Some(PreviewBlock::Dirt) => PreviewMaterial::Soil,
+                Some(PreviewBlock::Other) => {
+                    return Err(TerrainCacheError::UnmappedBlockState { position, state });
+                }
+                None => return Err(TerrainCacheError::InvalidBlockState { position, state }),
+            };
+            let Some(index) = self.columns.iter().position(|entry| entry.0 == column) else {
+                report.ignored_unloaded += 1;
+                continue;
+            };
+            let projected = self.columns[index].1;
+            let first = projected.first_section_y;
+            if !(first..first + projected.section_count as i32).contains(&section) {
+                return Err(TerrainCacheError::BlockOutsideLoadedHeight { position });
+            }
+            staged.push((index, position, material as u32));
+        }
+
+        // No fallible parsing or coordinate checks below this point. Read
+        // each old voxel during application to account for repeated positions.
+        for (index, [x, y, z], material) in staged {
+            let old = self.world.block(x, y, z);
+            if old == material {
+                continue;
+            }
+            self.world.set_block(x, y, z, material);
+            match (old == AIR, material == AIR) {
+                (true, false) => self.columns[index].1.solid_blocks += 1,
+                (false, true) => self.columns[index].1.solid_blocks -= 1,
+                _ => {}
+            }
+            report.changed += 1;
+        }
+        Ok(report)
+    }
+
     pub fn unload(&mut self, column: [i32; 2]) -> bool {
         let Some(index) = self.columns.iter().position(|entry| entry.0 == column) else {
             return false;
@@ -90,12 +170,14 @@ impl TerrainCache {
     }
 }
 
-fn validate(chunk: &NetworkChunk) -> Result<(), TerrainCacheError> {
-    if !chunk
-        .column
+fn valid_column(column: [i32; 2]) -> bool {
+    column
         .into_iter()
         .all(|coord| (-HORIZONTAL_COLUMN_LIMIT..HORIZONTAL_COLUMN_LIMIT).contains(&coord))
-    {
+}
+
+fn validate(chunk: &NetworkChunk) -> Result<(), TerrainCacheError> {
+    if !valid_column(chunk.column) {
         return Err(TerrainCacheError::InvalidColumnCoordinates {
             column: chunk.column,
         });
@@ -136,10 +218,7 @@ fn validate(chunk: &NetworkChunk) -> Result<(), TerrainCacheError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        dimension::DimensionLayout, mesh::mesh_section, network_nbt::decode_prefix,
-        terrain_view::PreviewMaterial,
-    };
+    use crate::{dimension::DimensionLayout, mesh::mesh_section, network_nbt::decode_prefix};
 
     const BLOCKS_PER_SECTION: usize = 4096;
 
@@ -272,5 +351,158 @@ mod tests {
             cache.world().block(0, -16, 0),
             PreviewMaterial::Stone as u32
         );
+    }
+
+    #[test]
+    fn block_batch_updates_both_sides_of_negative_column_boundary_and_metadata() {
+        use crate::block_registry::{CAVE_AIR, DIRT, GRASS_BLOCK_SNOWY, STONE};
+        let mut cache = TerrainCache::new(2).unwrap();
+        cache.insert(decoded([-1, 0], 0)).unwrap();
+        cache.insert(decoded([0, 0], 0)).unwrap();
+        let left = [-1, -16, 0];
+        let right = [0, -16, 0];
+        assert_eq!(
+            cache.apply_blocks(&[
+                (left, STONE),
+                (left, GRASS_BLOCK_SNOWY), // zero solid-count delta
+                (right, DIRT),
+                ([16, -16, 0], STONE), // valid but absent column
+            ]),
+            Ok(BlockBatchReport {
+                changed: 3,
+                ignored_unloaded: 1
+            }),
+        );
+        assert_eq!(
+            cache.world().block(left[0], left[1], left[2]),
+            PreviewMaterial::Grass as u32
+        );
+        assert_eq!(
+            cache.world().block(right[0], right[1], right[2]),
+            PreviewMaterial::Soil as u32
+        );
+        assert_eq!(cache.column([-1, 0]).unwrap().solid_blocks, 1);
+        assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 1);
+        assert_eq!(cache.world().block(16, -16, 0), AIR);
+        assert_eq!(mesh_section(cache.world(), [-1, -1, 0]).len(), 5);
+        assert_eq!(mesh_section(cache.world(), [0, -1, 0]).len(), 5);
+
+        assert_eq!(
+            cache.apply_blocks(&[(right, CAVE_AIR), (right, CAVE_AIR)]),
+            Ok(BlockBatchReport {
+                changed: 1,
+                ignored_unloaded: 0
+            }),
+        );
+        assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 0);
+        assert_eq!(mesh_section(cache.world(), [-1, -1, 0]).len(), 6);
+        assert_eq!(mesh_section(cache.world(), [0, -1, 0]).len(), 0);
+    }
+
+    #[test]
+    fn late_invalid_updates_do_not_change_any_cells_or_metadata() {
+        use crate::block_registry::{BLOCK_STATE_ID_LIMIT, STONE};
+        let mut cache = TerrainCache::new(1).unwrap();
+        cache.insert(decoded([0, 0], 0)).unwrap();
+        let original = cache.column([0, 0]);
+        let first = ([0, -1, 0], STONE);
+        let other = [15, -16, 15];
+        for (second, expected) in [
+            (
+                (other, 2),
+                TerrainCacheError::UnmappedBlockState {
+                    position: other,
+                    state: 2,
+                },
+            ),
+            (
+                (other, BLOCK_STATE_ID_LIMIT),
+                TerrainCacheError::InvalidBlockState {
+                    position: other,
+                    state: BLOCK_STATE_ID_LIMIT,
+                },
+            ),
+            (
+                ([0, 0, 0], STONE),
+                TerrainCacheError::BlockOutsideLoadedHeight {
+                    position: [0, 0, 0],
+                },
+            ),
+            (
+                ([i32::MIN, -16, 0], STONE),
+                TerrainCacheError::BlockCoordinatesOutOfBounds {
+                    position: [i32::MIN, -16, 0],
+                },
+            ),
+            (
+                ([0, 2048, 0], STONE),
+                TerrainCacheError::BlockCoordinatesOutOfBounds {
+                    position: [0, 2048, 0],
+                },
+            ),
+            (
+                ([16, -16, 0], 2),
+                TerrainCacheError::UnmappedBlockState {
+                    position: [16, -16, 0],
+                    state: 2,
+                },
+            ),
+        ] {
+            assert_eq!(cache.apply_blocks(&[first, second]), Err(expected));
+            assert_eq!(cache.world().block(0, -1, 0), AIR);
+            assert_eq!(cache.column([0, 0]), original);
+        }
+        assert_eq!(
+            cache.apply_blocks(&vec![first; MAX_BLOCK_UPDATES_PER_BATCH + 1]),
+            Err(TerrainCacheError::TooManyBlockUpdates {
+                count: MAX_BLOCK_UPDATES_PER_BATCH + 1
+            }),
+        );
+        assert_eq!(cache.world().block(0, -1, 0), AIR);
+        assert_eq!(cache.column([0, 0]), original);
+        assert_eq!(
+            cache.apply_blocks(&vec![first; MAX_BLOCK_UPDATES_PER_BATCH]),
+            Ok(BlockBatchReport {
+                changed: 1,
+                ignored_unloaded: 0
+            }),
+        );
+        assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 1);
+    }
+
+    #[test]
+    fn exact_outer_horizontal_vertex_and_signed_minimum_height_are_supported() {
+        let mut cache = TerrainCache::new(1).unwrap();
+        let column = [-HORIZONTAL_COLUMN_LIMIT, HORIZONTAL_COLUMN_LIMIT - 1];
+        cache
+            .insert(NetworkChunk {
+                column,
+                world: World::default(),
+                projected: ProjectedColumn {
+                    first_section_y: MIN_SECTION_Y,
+                    section_count: 1,
+                    solid_blocks: 0,
+                },
+            })
+            .unwrap();
+        let minimum = -HORIZONTAL_COLUMN_LIMIT * SECTION_EDGE;
+        let maximum = HORIZONTAL_COLUMN_LIMIT * SECTION_EDGE - 1;
+        let edge = [minimum, -2048, maximum];
+        assert_eq!(cache.apply_blocks(&[(edge, 1)]).unwrap().changed, 1);
+        assert_eq!(
+            cache.world().block(edge[0], edge[1], edge[2]),
+            PreviewMaterial::Stone as u32
+        );
+        for outside in [
+            [minimum - 1, -2048, maximum],
+            [minimum, -2048, maximum + 1],
+            [minimum, -2049, maximum],
+        ] {
+            assert_eq!(
+                cache.apply_blocks(&[(outside, 1)]),
+                Err(TerrainCacheError::BlockCoordinatesOutOfBounds { position: outside }),
+            );
+        }
+        assert_eq!(cache.column(column).unwrap().solid_blocks, 1);
     }
 }
