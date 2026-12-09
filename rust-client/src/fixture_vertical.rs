@@ -2,7 +2,7 @@
 //! Uses verified collision shapes; not a replacement for vanilla movement,
 //! prediction, gravity attributes, status effects, or terrain/server authority.
 use crate::{
-    voxel_collision::{move_vertical, VerticalContact},
+    voxel_collision::{move_vertical_stance, PlayerStance, VerticalContact},
     world::World,
 };
 
@@ -67,9 +67,21 @@ impl FixtureVertical {
     pub fn advance(
         &mut self,
         world: &World,
+        eye: [f32; 3],
+        elapsed_ms: f64,
+        input: VerticalInput,
+        loaded: impl FnMut([i32; 3]) -> bool,
+    ) -> VerticalFrame {
+        self.advance_stance(world, eye, elapsed_ms, input, PlayerStance::Standing, loaded)
+    }
+
+    pub fn advance_stance(
+        &mut self,
+        world: &World,
         mut eye: [f32; 3],
         elapsed_ms: f64,
         input: VerticalInput,
+        stance: PlayerStance,
         mut loaded: impl FnMut([i32; 3]) -> bool,
     ) -> VerticalFrame {
         if !input.focused {
@@ -97,7 +109,7 @@ impl FixtureVertical {
         while ticks < MAX_TICKS_PER_FRAME && self.elapsed_ms >= TICK_MS {
             self.elapsed_ms -= TICK_MS;
             ticks += 1;
-            eye = self.tick(world, eye, &mut loaded);
+            eye = self.tick(world, eye, stance, &mut loaded);
             if matches!(
                 self.contact,
                 VerticalContact::Unloaded | VerticalContact::Invalid | VerticalContact::Overlapping
@@ -110,7 +122,7 @@ impl FixtureVertical {
         if ticks == 0 && self.on_ground {
             // X/Z may have moved horizontally, or the old supporting column may
             // have unloaded. Never advertise stale on_ground between ticks.
-            let support = move_vertical(world, eye, -SUPPORT_PROBE, &mut loaded);
+            let support = move_vertical_stance(world, eye, -SUPPORT_PROBE, stance, &mut loaded);
             self.contact = support.contact;
             self.on_ground = support.contact == VerticalContact::Floor;
             if matches!(self.contact, VerticalContact::Unloaded | VerticalContact::Invalid | VerticalContact::Overlapping) {
@@ -134,6 +146,7 @@ impl FixtureVertical {
         &mut self,
         world: &World,
         mut eye: [f32; 3],
+        stance: PlayerStance,
         loaded: &mut impl FnMut([i32; 3]) -> bool,
     ) -> [f32; 3] {
         // This is a single sampled edge, never a hold-to-repeat or jump buffer
@@ -141,7 +154,7 @@ impl FixtureVertical {
         let jump = std::mem::take(&mut self.jump_pending);
         self.on_ground = false;
         if self.velocity <= 0.0 {
-            let support = move_vertical(world, eye, -SUPPORT_PROBE, &mut *loaded);
+            let support = move_vertical_stance(world, eye, -SUPPORT_PROBE, stance, &mut *loaded);
             match support.contact {
                 VerticalContact::Floor => {
                     eye = support.eye;
@@ -167,7 +180,7 @@ impl FixtureVertical {
             }
         }
 
-        let moved = move_vertical(world, eye, self.velocity, loaded);
+        let moved = move_vertical_stance(world, eye, self.velocity, stance, loaded);
         self.contact = moved.contact;
         match moved.contact {
             VerticalContact::Clear => {
@@ -191,6 +204,35 @@ impl FixtureVertical {
 mod tests {
     use super::*;
     use crate::voxel_collision::EYE_HEIGHT;
+
+    #[test]
+    fn crouch_support_uses_the_smaller_body_without_fake_fall_or_motion() {
+        let mut world = World::default();
+        world.set_block(0, 0, 0, 1);
+        world.set_block(0, 3, 0, 1);
+        let anchor = [0.5, EYE_HEIGHT + 1.0, 0.5];
+        // The ceiling starts within standing height after a half-block rise.
+        let mut physics = FixtureVertical::default();
+        let mut eye = anchor;
+        let ground = physics.advance_stance(
+            &world, eye, TICK_MS, input(false), PlayerStance::Crouching, |_| true,
+        );
+        assert!(ground.on_ground);
+        assert_eq!(ground.eye, anchor);
+        let mut peak = ground.eye[1];
+        let mut ceiling_hit = false;
+        for tick in 0..16 {
+            let frame = physics.advance_stance(
+                &world, eye, TICK_MS, input(tick == 0), PlayerStance::Crouching, |_| true,
+            );
+            eye = frame.eye;
+            peak = peak.max(eye[1]);
+            ceiling_hit |= frame.contact == VerticalContact::Ceiling;
+        }
+        assert!(ceiling_hit);
+        assert!((peak - anchor[1] - 0.5).abs() < 0.00001);
+        assert_eq!(eye, anchor);
+    }
 
     fn input(jump_held: bool) -> VerticalInput {
         VerticalInput { focused: true, jump_held }
