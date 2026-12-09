@@ -1614,8 +1614,32 @@ fn start(
                         destination.map_or_else(String::new, |[x, y, z]| format!("{x},{y},{z}"));
                     let _ = canvas.set_attribute("data-placement-outline", &label);
                 }
-                if let (Some((hit, _)), Some(FixtureAction::Use)) = (placement, requested_action) {
-                    action(ActionTarget::Block(hit), FixtureAction::Use);
+                match requested_action {
+                    Some(FixtureAction::Use) => {
+                        if let Some((hit, _)) = placement {
+                            action(ActionTarget::Block(hit), FixtureAction::Use);
+                        }
+                    }
+                    Some(FixtureAction::Break) => {
+                        // Building mode still uses the ordinary block ray to
+                        // remove an existing block. Do not require an empty
+                        // placement destination or route Break to an entity.
+                        let hit = {
+                            let scene = state.borrow();
+                            if scene.bundle_open {
+                                None
+                            } else {
+                                match aim_target(&scene, view) {
+                                    Some(ActionTarget::Block(hit)) => Some(hit),
+                                    _ => None,
+                                }
+                            }
+                        };
+                        if let Some(hit) = hit {
+                            action(ActionTarget::Block(hit), FixtureAction::Break);
+                        }
+                    }
+                    None => {}
                 }
             } else if let Some(command) = requested_action {
                 let target = aim_target(&state.borrow(), view);
