@@ -674,6 +674,82 @@ pub fn move_vertical_stance(
 mod tests {
     use super::*;
 
+    const STEP_STONE: u32 = crate::terrain_view::PreviewMaterial::Stone as u32;
+
+    fn step_floor() -> World {
+        let mut world = World::default();
+        for x in -3..=3 {
+            for z in -3..=3 {
+                world.set_block(x, 0, z, STEP_STONE);
+            }
+        }
+        world
+    }
+
+    #[test]
+    fn opt_in_half_step_advances_grounded_dry_slab_on_both_axes_and_negative_cells() {
+        for (eye, delta, cell, raw) in [
+            ([0.65, 1.0 + EYE_HEIGHT, 0.5], [0.2, 0.0], [1, 1, 0], 13_399),
+            ([-0.65, 1.0 + EYE_HEIGHT, -0.5], [-0.2, 0.0], [-2, 1, -1], 13_333),
+            ([-0.5, 1.0 + EYE_HEIGHT, 0.65], [0.0, 0.2], [-1, 1, 1], 13_399),
+            ([0.65, 1.0 + EYE_HEIGHT, 0.65], [0.2, 0.2], [1, 1, 1], 13_333),
+        ] {
+            let mut world = step_floor();
+            world.set_block(cell[0], cell[1], cell[2], raw);
+            let ordinary = move_horizontal_loaded(&world, eye, delta, |_| true);
+            assert!(ordinary.horizontal_collision && !ordinary.blocked_by_unknown);
+            let step = try_step_half_block(&world, eye, delta, |_| true).unwrap();
+            assert!(!step.horizontal_collision && !step.blocked_by_unknown && !step.invalid);
+            assert!((step.eye[1] - (1.5 + EYE_HEIGHT)).abs() < 0.00001);
+            assert!((step.eye[0] - (eye[0] + delta[0])).abs() < 0.00001);
+            assert!((step.eye[2] - (eye[2] + delta[1])).abs() < 0.00001);
+        }
+    }
+
+    #[test]
+    fn opt_in_half_step_requires_floor_lift_destination_headroom_and_dry_half_height() {
+        let eye = [0.65, 1.0 + EYE_HEIGHT, 0.5];
+        let delta = [0.2, 0.0];
+        let mut world = step_floor();
+        world.set_block(1, 1, 0, 13_399);
+        for missing in [[0, 0, 0], [0, 3, 0], [1, 3, 0], [1, 1, 0]] {
+            assert_eq!(try_step_half_block(&world, eye, delta, |cell| cell != missing), None, "{missing:?}");
+        }
+        for ceiling in [[0, 3, 0], [1, 3, 0]] {
+            world.set_block(ceiling[0], ceiling[1], ceiling[2], STEP_STONE);
+            assert_eq!(try_step_half_block(&world, eye, delta, |_| true), None, "{ceiling:?}");
+            world.set_block(ceiling[0], ceiling[1], ceiling[2], crate::world::AIR);
+        }
+        let airborne = [eye[0], eye[1] + 0.0625, eye[2]];
+        assert!(move_horizontal_loaded(&world, airborne, delta, |_| true).horizontal_collision);
+        assert_eq!(try_step_half_block(&world, airborne, delta, |_| true), None);
+        for incompatible in [STEP_STONE, 13_397, 13_398, 13_400, 6922] {
+            world.set_block(1, 1, 0, incompatible);
+            assert_eq!(try_step_half_block(&world, eye, delta, |_| true), None, "{incompatible}");
+        }
+        world.set_block(1, 1, 0, 13_399);
+        assert_eq!(try_step_half_block(&world, eye, [0.4 + EDGE_EPSILON, 0.0], |_| true), None);
+        assert_eq!(try_step_half_block(&world, eye, [f32::NAN, 0.0], |_| true), None);
+    }
+
+    #[test]
+    fn opt_in_half_step_never_cuts_a_diagonal_solid_corner_or_returns_ordinary_air_motion() {
+        let eye = [0.65, 1.0 + EYE_HEIGHT, 0.65];
+        let delta = [0.2, 0.2];
+        let mut world = step_floor();
+        assert_eq!(try_step_half_block(&world, eye, delta, |_| true), None);
+        world.set_block(1, 1, 1, 13_399);
+        world.set_block(1, 1, 0, STEP_STONE);
+        assert!(move_horizontal_loaded(&world, eye, delta, |_| true).horizontal_collision);
+        assert_eq!(try_step_half_block(&world, eye, delta, |_| true), None);
+
+        // Unverified source material may conservatively stop baseline motion,
+        // but is never treated as a verified support or an auto-step trigger.
+        world.set_block(1, 1, 0, crate::terrain_view::UNVERIFIED_STATE_TAG | 200);
+        assert!(move_horizontal_loaded(&world, eye, delta, |_| true).blocked_by_unknown);
+        assert_eq!(try_step_half_block(&world, eye, delta, |_| true), None);
+    }
+
     #[test]
     fn projected_stone_is_physical_collision_not_residency_failure() {
         let mut world = World::default();
