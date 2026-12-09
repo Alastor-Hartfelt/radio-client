@@ -164,6 +164,8 @@ try {
   const allowed = new Set([url, ...['/local-preview.js', '/local-preview.css', '/pkg/radio_rust_web.js',
     '/pkg/radio_rust_web_bg.wasm', '/favicon.ico'].map(path => origin + path)]);
   const page = await browser.newPage({ viewport: { width: 1000, height: 760 }, serviceWorkers: 'block' });
+  // This witness requires real WebGL2 pixels and an exact request set.
+  await page.addInitScript(() => Object.defineProperty(navigator, 'gpu', {value: undefined}));
   page.on('pageerror', record);
   const sockets = [];
   page.on('websocket', ws => {

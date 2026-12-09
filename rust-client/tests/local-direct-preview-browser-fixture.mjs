@@ -15,7 +15,10 @@ const host = '127.0.0.1';
 const touchMode = process.argv.includes('--readonly-touch');
 const coarseWithoutTouch = process.argv.includes('--coarse-without-touch');
 const touchWithoutCoarse = process.argv.includes('--touch-without-coarse');
-assert.ok([touchMode, coarseWithoutTouch, touchWithoutCoarse].filter(Boolean).length <= 1);
+// Opt-in: use the real helper and native provider on a host known to need
+// WebGL2 fallback. This does not fake a rejected adapter or a renderer.
+const stockFallback = process.argv.includes('--actual-webgpu-fallback');
+assert.ok([touchMode, coarseWithoutTouch, touchWithoutCoarse, stockFallback].filter(Boolean).length <= 1);
 const upstream = createServer((_req, response) => response.writeHead(404).end());
 const relay = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
 const sessions = [];
@@ -142,13 +145,45 @@ try {
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
     '--disable-background-networking', '--disable-component-update', '--disable-quic',
     '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist',
+    ...(stockFallback ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader'] : []),
   ] });
   const allowed = new Set([url, ...['/local-preview.js', '/local-preview.css', '/pkg/radio_rust_web.js',
     '/pkg/radio_rust_web_bg.wasm', '/favicon.ico'].map(path => origin + path)]);
+  const gpuHelper = origin + '/webgpu.js';
+  let gpuHelperRequests = 0;
+  if (stockFallback) allowed.add(gpuHelper);
   async function restrictedPage(options) {
     const page = await browser.newPage({ serviceWorkers: 'block', ...options });
+    if (!stockFallback) {
+      // Run the established pixel and touch proofs on the intended backend.
+      await page.addInitScript(() => Object.defineProperty(navigator, 'gpu', {value: undefined}));
+    } else {
+      await page.addInitScript(() => {
+        const gpu = navigator.gpu;
+        if (!gpu) return;
+        const facts = {adapterRequests:0, canvasAttempts:0, sockets:[]};
+        globalThis.stockFallbackFacts = facts;
+        const requestAdapter = gpu.requestAdapter;
+        Object.defineProperty(gpu, 'requestAdapter', {value:function(...args) {
+          ++facts.adapterRequests;
+          return Reflect.apply(requestAdapter, this, args);
+        }});
+        const getContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function(kind, ...args) {
+          if (kind === 'webgpu') ++facts.canvasAttempts;
+          return Reflect.apply(getContext, this, [kind, ...args]);
+        };
+        globalThis.WebSocket = new Proxy(WebSocket, {construct(target, args, newTarget) {
+          facts.sockets.push({url:String(args[0]), adapterRequests:facts.adapterRequests});
+          return Reflect.construct(target, args, newTarget);
+        }});
+      });
+    }
     await page.route('**/*', route => {
-      if (route.request().method() === 'GET' && allowed.has(route.request().url())) return route.continue();
+      if (route.request().method() === 'GET' && allowed.has(route.request().url())) {
+        if (route.request().url() === gpuHelper) ++gpuHelperRequests;
+        return route.continue();
+      }
       faults++;
       return route.abort();
     });
@@ -185,14 +220,41 @@ try {
   assert.equal(sockets, 0);
   assert.equal(sessions.length, 0);
   assert.equal(await status.getAttribute('data-state'), 'idle');
+  assert.equal(gpuHelperRequests, 0, 'GPU setup must wait for a trusted Join');
+  if (stockFallback) {
+    assert.ok(await page.evaluate(() => navigator.gpu && isSecureContext));
+    assert.deepEqual(await page.evaluate(() => stockFallbackFacts), {
+      adapterRequests:0, canvasAttempts:0, sockets:[],
+    });
+  }
   async function joinVisible(expected) {
     if (touchMode) await join.tap();
     else await join.click();
-    await settle('#local-preview-status[data-state=active]', 8500);
+    try {
+      await settle('#local-preview-status[data-state=active]', 8500);
+    } catch (error) {
+      if (stockFallback) console.error('Stock fallback observations:', {
+        expected, sockets, upstreamSessions:sessions.length, gpuHelperRequests,
+        state:await status.getAttribute('data-state'), message:await status.innerText(),
+        renderer:await page.locator('#status').getAttribute('data-renderer'),
+        facts:await page.evaluate(() => stockFallbackFacts),
+      });
+      throw error;
+    }
     assert.equal(sockets, expected);
     assert.equal(sessions.length, expected);
     assert.equal(await page.locator('#status').getAttribute('data-renderer'), 'webgl2');
+    assert.match(await status.innerText(), /WebGL2/);
     assert.ok(Number(await canvas.getAttribute('data-vertices')) > 0);
+    if (stockFallback) {
+      const facts = await page.evaluate(() => stockFallbackFacts);
+      assert.equal(facts.adapterRequests, 1, 'probe the real adapter once before entering failed-provider fallback');
+      assert.ok(facts.canvasAttempts >= 1, 'exercise a real GPU canvas context attempt');
+      assert.deepEqual(facts.sockets, Array.from({length: expected}, () => ({
+        url:wsUrl, adapterRequests:1,
+      })), 'only one owned socket per trusted Join after the provider decision');
+      assert.equal(gpuHelperRequests, 1, 'use the actual packaged module without substituting route responses');
+    }
     if (!touchMode) await until(() => pixelProof(canvas), 3500);
   }
   await joinVisible(1);
@@ -303,6 +365,10 @@ try {
   if (coarseWithoutTouch || touchWithoutCoarse)
     console.log('Local Preview: one-sided touch capability does not mount touch controls and preserves manual lifecycle.');
   if (touchMode) console.log('Mobile-emulated Local Preview: four direction controls, trusted touch, cancel, wall, fresh session and no gameplay writes.');
+  if (stockFallback) {
+    const facts = await page.evaluate(() => stockFallbackFacts);
+    console.log(`Stock WebGPU preflight: ${facts.adapterRequests} native adapter requests, ${facts.canvasAttempts} native context requests, verification continued only on actual WebGL2.`);
+  }
   console.log('Synthetic Local Preview: trusted joins, actual WebGL2 and grounded wall, local Leave, distinct upstream error, no automatic dial.');
 } finally {
   try {

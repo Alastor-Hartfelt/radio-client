@@ -129,6 +129,7 @@ try {
     '/pkg/radio_rust_web_bg.wasm', '/favicon.ico'].map(path => origin + path)]);
   async function restrictedPage(options) {
     const page = await browser.newPage({ serviceWorkers: 'block', ...options });
+    await page.addInitScript(() => Object.defineProperty(navigator, 'gpu', {value: undefined}));
     await page.route('**/*', route => {
       if (route.request().method() === 'GET' && allowed.has(route.request().url())) return route.continue();
       faults++;
