@@ -227,10 +227,29 @@ try {
   await eventually(() => reopened.peer.distance > 0.15, 'fresh trusted finger did not move reopened peer');
   assert.equal(first.received, oldFirst);
   assert.equal(interrupted.received, oldSecond);
-  reopened.peer.releaseForward();
+  await page.evaluate(() => {
+    globalThis.reconnectTouchRelease = null;
+    document.addEventListener('touchend', event => {
+      globalThis.reconnectTouchRelease = [event.isTrusted, event.touches.length];
+    }, { once: true, capture: true });
+  });
+  reopened.peer.releaseForward({ allowOneHeldPoseBeforeRelease: true });
   await touchEnd();
-  await waitFrames(12);
+  await page.waitForFunction(() => globalThis.reconnectTouchRelease?.[0] === true &&
+    globalThis.reconnectTouchRelease[1] === 0 && document.querySelector('#game').dataset.touchActive === 'false',
+  null, { polling: 20, timeout: 2500 });
+  // The browser may force-send its last pose in the same frame that clears
+  // touchActive. A signed heartbeat orders that pose before the quiet interval.
+  await waitFrames(2);
+  const replies = reopened.peer.keepAliveReplies;
+  reopened.peer.keepAlive();
+  await eventually(() => reopened.peer.keepAliveReplies === replies + 1, 'release heartbeat fence missing');
   reopened.peer.confirmStopped();
+  const releasedPose = await canvas.getAttribute('data-camera');
+  const releasedReports = reopened.peer.wireReports;
+  await waitFrames(10);
+  assert.equal(await canvas.getAttribute('data-camera'), releasedPose, 'released finger still drives the camera');
+  assert.equal(reopened.peer.wireReports, releasedReports, 'released finger still drives the peer');
   await close(reopened, 2);
 
   assert.equal(pageRequests, 1);

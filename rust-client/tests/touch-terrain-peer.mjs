@@ -29,6 +29,9 @@ export function createTouchTerrainPeer({ send, scenario = 'forward' }) {
   let lastZ = spawnZ;
   let originZ = spawnZ;
   let needsOpenPath = true;
+  let releaseZ = spawnZ;
+  let releaseBudget = 1;
+  let terminalReleasePose = false;
   let collided = false;
   let idleReports = 0;
   let wireReports = 0;
@@ -56,8 +59,10 @@ export function createTouchTerrainPeer({ send, scenario = 'forward' }) {
         }
         collided ||= hitsWall;
       } else if (state === 'released') {
-        assert.ok(postRelease.length === 0 && onGround && z <= lastZ + positionEpsilon &&
-          lastZ - z <= maxInFlight, 'continued or duplicate movement after touch release');
+        assert.ok(postRelease.length < releaseBudget && !terminalReleasePose && onGround &&
+          z <= lastZ + positionEpsilon && releaseZ - z <= maxInFlight,
+        'continued or duplicate movement after touch release');
+        terminalReleasePose = Math.abs(z - lastZ) <= positionEpsilon;
         assert.ok(!needsOpenPath || z > nearWall, 'release probe reached the wall before it could test stopping');
         postRelease.push(sample);
       } else {
@@ -81,11 +86,14 @@ export function createTouchTerrainPeer({ send, scenario = 'forward' }) {
     },
     // Call at touch release; one already queued WebSocket sample may arrive
     // afterward. The harness must observe a short quiet window before confirming.
-    releaseForward({ requireOpenPath = true } = {}) {
+    releaseForward({ requireOpenPath = true, allowOneHeldPoseBeforeRelease = false } = {}) {
       assert.ok(state === 'holding' && originZ - lastZ >= minWalk, 'release requires observed forward progress');
       assert.ok(!requireOpenPath || (!collided && lastZ >= openStop),
         'release must be tested before the wall can stop the client');
       needsOpenPath = requireOpenPath;
+      releaseZ = lastZ;
+      releaseBudget = allowOneHeldPoseBeforeRelease ? 2 : 1;
+      terminalReleasePose = false;
       state = 'released';
     },
     confirmStopped() {
@@ -158,6 +166,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     assert.throws(() => peer.receive(movement(10.72), true), /duplicate after confirmed/);
     assert.equal(peer.wireReports, reports);
     peer.observeClose(1000);
+  });
+
+  test('the reconnect dispatch window admits one in-flight hold plus terminal pose, within a total budget', () => {
+    const peer = start();
+    peer.beginForward();
+    peer.receive(movement(11.65), true);
+    peer.releaseForward({ allowOneHeldPoseBeforeRelease: true });
+    peer.receive(movement(11.27), true);
+    assert.throws(() => peer.receive(movement(10.98), true), /after touch release/);
+    peer.receive(movement(11.27), true); // Forced final report for the same physical pose.
+    assert.throws(() => peer.receive(movement(11.27), true), /after touch release/);
+    peer.confirmStopped();
+    assert.throws(() => peer.receive(movement(11.26), true), /duplicate after confirmed/);
   });
 
   test('touch-forward wall contact stays in bounds and does not hide the separate release requirement', () => {
