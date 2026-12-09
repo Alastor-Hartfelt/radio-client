@@ -198,3 +198,168 @@ impl<'a> Reader<'a> {
         Ok(updates)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bitset(wire: &mut Vec<u8>, words: &[u64]) {
+        assert!(words.len() < 128);
+        wire.push(words.len() as u8);
+        for word in words {
+            wire.extend_from_slice(&word.to_be_bytes());
+        }
+    }
+
+    fn layer(wire: &mut Vec<u8>, fill: u8) {
+        wire.extend_from_slice(&[0x80, 0x10]); // VarInt 2048.
+        wire.resize(wire.len() + LIGHT_BYTES_PER_SECTION, fill);
+    }
+
+    #[test]
+    fn decodes_ordered_updates_and_distinguishes_empty_from_unchanged() {
+        let mut wire = Vec::new();
+        bitset(&mut wire, &[0b0101]); // Sky update below terrain and ordinary section 1.
+        bitset(&mut wire, &[0b0010]); // Block update for ordinary section 0.
+        bitset(&mut wire, &[0b1000]); // Empty sky at the upper boundary.
+        bitset(&mut wire, &[]);
+        wire.push(2);
+        layer(&mut wire, 0x21);
+        layer(&mut wire, 0x43);
+        wire.push(1);
+        layer(&mut wire, 0x65);
+        let size = wire.len();
+        wire.extend_from_slice(&[0, 1]); // Belongs to the enclosing caller, not this payload.
+
+        let (light, consumed) = decode_chunk_lighting(&wire, 2).unwrap();
+        assert_eq!(consumed, size);
+        assert_eq!(light.sky.len(), 4);
+        assert_eq!(light.sky[0].level(0, 0, 0), Some(1));
+        assert_eq!(light.sky[0].level(1, 0, 0), Some(2));
+        assert_eq!(light.sky[1], LightSection::Unchanged);
+        assert_eq!(light.sky[2].level(15, 15, 15), Some(4));
+        assert_eq!(light.sky[3], LightSection::Empty);
+        assert_eq!(light.sky[3].level(0, 0, 0), Some(0));
+        assert_eq!(light.block[1].level(1, 0, 0), Some(6));
+        assert_eq!(light.block[1].level(16, 0, 0), None);
+        assert_eq!(light.block[0].level(0, 0, 0), None);
+    }
+
+    #[test]
+    fn handles_masks_spanning_two_big_endian_longs() {
+        let mut wire = vec![0, 0]; // No data updates, only empty masks.
+        bitset(&mut wire, &[1u64 << 63, 1]);
+        bitset(&mut wire, &[1u64 << 8]);
+        wire.extend_from_slice(&[0, 0]);
+        let (light, consumed) = decode_chunk_lighting(&wire, 63).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(light.sky[62], LightSection::Unchanged);
+        assert_eq!(light.sky[63], LightSection::Empty);
+        assert_eq!(light.sky[64], LightSection::Empty); // Final padding section.
+        assert_eq!(light.block[8], LightSection::Empty);
+        assert_eq!(
+            decode_chunk_lighting(&wire, 62),
+            Err(LightError::InvalidMaskWordCount(2))
+        );
+        wire[18] = 2; // Low byte of the second big-endian word raises bit 65, outside 0..65.
+        assert_eq!(
+            decode_chunk_lighting(&wire, 63),
+            Err(LightError::MaskOutsideDimension)
+        );
+    }
+
+    #[test]
+    fn bounds_lengths_counts_and_malformed_varints() {
+        for (wire, error) in [
+            (&[128][..], LightError::Truncated),
+            (&[128, 128, 128, 128, 128], LightError::InvalidVarInt),
+            (
+                &[255, 255, 255, 255, 15],
+                LightError::InvalidMaskWordCount(-1),
+            ),
+            (&[2], LightError::InvalidMaskWordCount(2)),
+            (&[1, 0], LightError::Truncated),
+            (
+                &[0, 0, 0, 0, 1],
+                LightError::UpdateCountMismatch {
+                    layer: LightLayer::Sky,
+                    expected: 0,
+                    actual: 1,
+                },
+            ),
+            (
+                &[0, 0, 0, 0, 0, 255, 255, 255, 255, 15],
+                LightError::UpdateCountMismatch {
+                    layer: LightLayer::Block,
+                    expected: 0,
+                    actual: -1,
+                },
+            ),
+        ] {
+            assert_eq!(decode_chunk_lighting(wire, 24), Err(error));
+        }
+        assert_eq!(
+            decode_chunk_lighting(&[0; 6], 0),
+            Err(LightError::InvalidSectionCount(0))
+        );
+        assert_eq!(
+            decode_chunk_lighting(&[0; 6], usize::MAX),
+            Err(LightError::InvalidSectionCount(usize::MAX))
+        );
+        assert_eq!(
+            decode_chunk_lighting(&[0; 6], 24).unwrap().0.sky,
+            vec![LightSection::Unchanged; 26]
+        );
+    }
+
+    #[test]
+    fn rejects_overlapping_and_out_of_domain_bits() {
+        let mut wire = vec![0]; // No sky data mask.
+        bitset(&mut wire, &[1u64 << 25]);
+        bitset(&mut wire, &[]);
+        bitset(&mut wire, &[1u64 << 25]); // Conflicting block masks at the upper boundary.
+        assert_eq!(
+            decode_chunk_lighting(&wire, 24),
+            Err(LightError::OverlappingMasks {
+                layer: LightLayer::Block,
+                index: 25
+            })
+        );
+        assert_eq!(
+            decode_chunk_lighting(&wire, 23),
+            Err(LightError::MaskOutsideDimension)
+        );
+    }
+
+    #[test]
+    fn each_present_update_requires_exactly_2048_nibble_bytes() {
+        let mut wire = vec![0];
+        bitset(&mut wire, &[4]);
+        wire.extend_from_slice(&[0, 0, 0, 1]); // Empty masks, zero sky updates, one block update.
+        for (header, actual) in [(&[0][..], 0), (&[0xff, 0x0f], 2047), (&[0x81, 0x10], 2049)] {
+            let mut malformed = wire.clone();
+            malformed.extend_from_slice(header);
+            assert_eq!(
+                decode_chunk_lighting(&malformed, 2),
+                Err(LightError::InvalidArrayLength {
+                    layer: LightLayer::Block,
+                    index: 2,
+                    actual
+                })
+            );
+        }
+        let start = wire.len();
+        layer(&mut wire, 0);
+        wire[start + 2 + 128] = 0x87;
+        wire[start + 2 + 8] = 0x54;
+        for end in [start, start + 1, start + 2, wire.len() - 1] {
+            assert_eq!(
+                decode_chunk_lighting(&wire[..end], 2),
+                Err(LightError::Truncated)
+            );
+        }
+        let section = decode_chunk_lighting(&wire, 2).unwrap().0.block[2];
+        assert_eq!(section.level(0, 1, 0), Some(7)); // y stride: 256 nibbles.
+        assert_eq!(section.level(1, 0, 1), Some(5)); // z stride: 16 nibbles.
+    }
+}
