@@ -1,6 +1,6 @@
 use crate::{
     block_registry::{full_terrain_material, glass_kind, leaf_state, oak_door_state, plant_kind, water_state},
-    block_shapes::{lookup_block_shape, ShapeLookup},
+    block_shapes::{dry_straight_oak_stair, lookup_block_shape, Aabb, ShapeLookup},
     terrain_view::unverified_raw_state,
     world::{BlockState, World},
 };
@@ -27,15 +27,15 @@ impl MeshFace {
     pub fn light_position(self) -> [i32; 3] {
         let direction = self.face.direction;
         let position = self.face.position;
-        let door_cut = match (self.surface, direction) {
-            (FaceSurface::OakDoor(bounds), 0) => bounds[1] != CELL_Y,
-            (FaceSurface::OakDoor(bounds), 1) => bounds[0] != 0,
-            (FaceSurface::OakDoor(bounds), 4) => bounds[3] != CELL_Y,
-            (FaceSurface::OakDoor(bounds), 5) => bounds[2] != 0,
+        let interior_cut = match (self.surface, direction) {
+            (FaceSurface::OakDoor(bounds) | FaceSurface::OakStair(bounds), 0) => bounds[1] != CELL_Y,
+            (FaceSurface::OakDoor(bounds) | FaceSurface::OakStair(bounds), 1) => bounds[0] != 0,
+            (FaceSurface::OakDoor(bounds) | FaceSurface::OakStair(bounds), 4) => bounds[3] != CELL_Y,
+            (FaceSurface::OakDoor(bounds) | FaceSurface::OakStair(bounds), 5) => bounds[2] != 0,
             _ => false,
         };
         if matches!(self.surface, FaceSurface::CrossedPlant | FaceSurface::WaterSurface(_)) ||
-            door_cut || (direction == 2 && self.y[1] != CELL_Y) || (direction == 3 && self.y[0] != 0)
+            interior_cut || (direction == 2 && self.y[1] != CELL_Y) || (direction == 3 && self.y[0] != 0)
         {
             position
         } else {
@@ -58,6 +58,9 @@ pub enum FaceSurface {
     /// An opaque thin leaf; unlike a full cube it contributes no whole-cell
     /// neighbor occlusion. X min/max then Z min/max in sixteenths.
     OakDoor([u8; 4]),
+    /// A merged exterior rectangle of the exact two-box stair. Its normal
+    /// axis is fixed at the encoded half-lattice coordinate.
+    OakStair([u8; 4]),
 }
 
 impl FaceSurface {
@@ -119,7 +122,7 @@ fn solid_span(state: BlockState) -> Option<[u8; 2]> {
         // Explicit local full-block preview material IDs, not raw registry IDs.
         1..=5 => Some([0, CELL_Y]),
         _ if full_terrain_material(state).is_some() => Some([0, CELL_Y]),
-        _ if oak_door_state(state).is_some() => None,
+        _ if oak_door_state(state).is_some() || dry_straight_oak_stair(state).is_some() => None,
         // Explicit fallback storage policy, not a declaration about the raw
         // Minecraft state's real collision shape, opacity, or materials.
         _ if unverified_raw_state(state).is_some() => Some([0, CELL_Y]),
@@ -146,6 +149,84 @@ fn oak_door_bounds(state: BlockState) -> Option<[u8; 4]> {
     let min = bounds.min();
     let max = bounds.max();
     Some([min[0], max[0], min[2], max[2]].map(|coord| (coord * f64::from(CELL_Y)) as u8))
+}
+
+fn stair_cell_bit(cell: [i32; 3]) -> u8 {
+    let [x, y, z] = cell;
+    if cell.into_iter().all(|axis| (0..2).contains(&axis)) {
+        1 << (x + 2 * y + 4 * z)
+    } else {
+        0
+    }
+}
+
+fn emit_stair(faces: &mut Vec<MeshFace>, position: [i32; 3], state: BlockState, boxes: [Aabb; 2]) {
+    // All supported boxes lie on the half-block lattice. Derive their union
+    // from the shared shape, not a second raw state/orientation table.
+    let boxes = boxes.map(|b| (b.min(), b.max()));
+    let mut occupied = 0u8;
+    for x in 0..2 {
+        for y in 0..2 {
+            for z in 0..2 {
+                let cell = [x, y, z];
+                let center = cell.map(|axis| 0.25 + 0.5 * f64::from(axis));
+                if boxes.iter().any(|(lo, hi)| (0..3).all(|axis|
+                    lo[axis] <= center[axis] && center[axis] < hi[axis]))
+                {
+                    occupied |= stair_cell_bit(cell);
+                }
+            }
+        }
+    }
+
+    for (direction, normal) in NORMALS.into_iter().enumerate() {
+        let axis = direction / 2;
+        let u_axis = (axis + 1) % 3;
+        let v_axis = (axis + 2) % 3;
+        let step = normal[axis];
+        for plane in 0..=2 {
+            let mut rows = [0u8; 2];
+            for (v, row) in rows.iter_mut().enumerate() {
+                for u in 0..2 {
+                    let mut cell = [0; 3];
+                    cell[axis] = plane - if step > 0 { 1 } else { 0 };
+                    cell[u_axis] = u;
+                    cell[v_axis] = v as i32;
+                    let mut other = cell;
+                    other[axis] += step;
+                    if occupied & stair_cell_bit(cell) != 0 && occupied & stair_cell_bit(other) == 0 {
+                        *row |= 1 << u;
+                    }
+                }
+            }
+            // Deterministic disjoint rectangles for this one 2x2 face plane.
+            // An isolated straight stair emits ten quads, never internal caps.
+            for v in 0..2 {
+                for u in 0..2 {
+                    if rows[v] & (1 << u) == 0 {
+                        continue;
+                    }
+                    let width = if u == 0 && rows[v] == 3 { 2 } else { 1 };
+                    let mask = ((1 << width) - 1) << u;
+                    let height = if v == 0 && rows[1] & mask == mask { 2 } else { 1 };
+                    for row in &mut rows[v..v + height] {
+                        *row &= !mask;
+                    }
+                    let mut bounds = [[0; 2]; 3];
+                    bounds[axis] = [(plane * 8) as u8; 2];
+                    bounds[u_axis] = [(u * 8) as u8, ((u + width) * 8) as u8];
+                    bounds[v_axis] = [(v * 8) as u8, ((v + height) * 8) as u8];
+                    faces.push(MeshFace {
+                        face: Face { position, direction: direction as u8, state },
+                        y: bounds[1],
+                        surface: FaceSurface::OakStair([
+                            bounds[0][0], bounds[0][1], bounds[2][0], bounds[2][1],
+                        ]),
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn render_surface(state: BlockState) -> FaceSurface {
@@ -238,6 +319,10 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
                             surface: FaceSurface::OakDoor(footprint),
                         });
                     }
+                    continue;
+                }
+                if let Some(stair) = dry_straight_oak_stair(state) {
+                    emit_stair(&mut faces, position, state, stair.boxes());
                     continue;
                 }
                 let Some(own) = solid_span(state) else {

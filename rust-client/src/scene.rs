@@ -401,6 +401,7 @@ fn network_color(state: u32) -> [f32; 3] {
         5 => [0.58, 0.60, 0.64], // stone
         1 => [0.28, 0.68, 0.34], // grass
         2 => [0.44, 0.31, 0.22], // dirt
+        _ if crate::block_shapes::dry_straight_oak_stair(state).is_some() => [0.72, 0.50, 0.25],
         _ if crate::terrain_view::unverified_raw_state(state).is_some() => UNVERIFIED_PREVIEW_COLOR,
         _ => match lookup_block_shape(state) {
             ShapeLookup::Water(_) => [0.16, 0.49, 0.79],

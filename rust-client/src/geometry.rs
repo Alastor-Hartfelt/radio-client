@@ -28,7 +28,7 @@ const LEAF_WIDTH: f32 = 1.0 / 4.0;
 
 pub(crate) fn quad_count(face: &impl Quad) -> usize {
     match face.surface() {
-        FaceSurface::Opaque | FaceSurface::OakDoor(_) => 1,
+        FaceSurface::Opaque | FaceSurface::OakDoor(_) | FaceSurface::OakStair(_) => 1,
         FaceSurface::WaterSurface(_) => 2,
         FaceSurface::GlassFrame | FaceSurface::LeafCutout | FaceSurface::CrossedPlant => 4,
     }
@@ -64,16 +64,22 @@ pub(crate) fn visit_quad_vertices(quad: &impl Quad, mut visit: impl FnMut(Vertex
     let d = f.direction as usize;
     let Some(corners) = CORNERS.get(d) else { return; };
     let [min_y, max_y] = quad.y_span();
-    let door = match quad.surface() {
+    let xz_bounds = match quad.surface() {
         FaceSurface::OakDoor([x_min, x_max, z_min, z_max])
             if x_min < x_max && x_max <= 16 && z_min < z_max && z_max <= 16 =>
                 Some([x_min, x_max, z_min, z_max].map(|unit| f32::from(unit) / 16.0)),
-        FaceSurface::OakDoor(_) => return,
+        FaceSurface::OakStair([x_min, x_max, z_min, z_max])
+            if x_max <= 16 && z_max <= 16
+                && (if d / 2 == 0 { x_min == x_max } else { x_min < x_max })
+                && (if d / 2 == 2 { z_min == z_max } else { z_min < z_max })
+                && (if d / 2 == 1 { min_y == max_y } else { min_y < max_y }) =>
+                Some([x_min, x_max, z_min, z_max].map(|unit| f32::from(unit) / 16.0)),
+        FaceSurface::OakDoor(_) | FaceSurface::OakStair(_) => return,
         _ => None,
     };
     let mut emit = |mut point: [f32; 3]| {
         point[1] = min_y + point[1] * (max_y - min_y);
-        if let Some([x_min, x_max, z_min, z_max]) = door {
+        if let Some([x_min, x_max, z_min, z_max]) = xz_bounds {
             point[0] = x_min + point[0] * (x_max - x_min);
             point[2] = z_min + point[2] * (z_max - z_min);
         }
@@ -84,7 +90,7 @@ pub(crate) fn visit_quad_vertices(quad: &impl Quad, mut visit: impl FnMut(Vertex
         });
     };
     let width = match quad.surface() {
-        FaceSurface::Opaque | FaceSurface::OakDoor(_) => {
+        FaceSurface::Opaque | FaceSurface::OakDoor(_) | FaceSurface::OakStair(_) => {
             for i in [0, 1, 2, 0, 2, 3] {
                 emit(corners[i]);
             }
