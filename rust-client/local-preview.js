@@ -2,6 +2,7 @@ const join = document.getElementById("local-preview-join");
 const leave = document.getElementById("local-preview-leave");
 const touchPanel = document.getElementById("local-preview-touch");
 const notices = document.getElementById("local-preview-notices");
+const players = document.getElementById("local-preview-players");
 const inventory = document.getElementById("local-preview-inventory");
 const inventoryStatus = document.getElementById("local-preview-inventory-status");
 const controlHint = document.getElementById("local-preview-controls");
@@ -80,6 +81,7 @@ function refreshNotices(current) {
 }
 
 function hidePreviewExtras() {
+  if (players) players.hidden = true;
   if (notices) notices.hidden = true;
   if (inventory) {
     inventory.open = false;
