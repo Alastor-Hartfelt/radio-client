@@ -12,6 +12,9 @@ import {
 
 const host = '127.0.0.1';
 const fixturePath = '/fixture-survival-mining';
+const tools = process.argv.includes('--tools');
+const woodPickaxe = 941;
+const stonePickaxe = 951;
 const dirt = [8, 2, 8];
 const stone = [8, 2, 7];
 const faces = { down: 0, south: 3 };
@@ -32,8 +35,8 @@ const action = (status, cell, face, sequence) =>
 function terrainColumn() {
   const blocks = Buffer.alloc(2048);
   for (let z = 0; z < 16; ++z) blocks.writeBigUInt64BE(0x1111111111111111n, z * 8);
-  blocks.writeBigUInt64BE(0x2222222222222222n, (2 * 16 + 7) * 8);
-  blocks.writeBigUInt64BE(3n << 32n, (2 * 16 + 8) * 8);
+  blocks.writeBigUInt64BE(tools ? 0x3333333233333333n : 0x2222222222222222n, (2 * 16 + 7) * 8);
+  blocks.writeBigUInt64BE((tools ? 2n : 3n) << 32n, (2 * 16 + 8) * 8);
   const counts = Buffer.alloc(4);
   counts.writeUInt16BE(273);
   const section = Buffer.concat([counts, Buffer.from([4, 4, 0, 9, 1, 10]), blocks, Buffer.alloc(2)]);
@@ -44,6 +47,13 @@ function terrainColumn() {
   ]);
 }
 const emptyInventory = Buffer.concat([Buffer.from([0x12, 0, 1, 46]), Buffer.alloc(47)]);
+function toolInventory(item, revision) {
+  assert.ok(item === woodPickaxe || item === stonePickaxe);
+  assert.ok(revision >= 1 && revision <= 3);
+  const selected = Buffer.from([1, (item & 0x7f) | 0x80, item >>> 7, 0, 0]);
+  return Buffer.concat([Buffer.from([0x12, 0, revision, 46]), Buffer.alloc(36),
+    selected, Buffer.alloc(10)]);
+}
 const startDirt = action(0, dirt, faces.south, 1);
 const stopDirt = action(2, dirt, faces.south, 2);
 const startStone = action(0, stone, faces.south, 3);
@@ -51,6 +61,16 @@ const abortStone = action(1, stone, faces.down, 0);
 const retryStone = action(0, stone, faces.south, 4);
 const swing = Buffer.from([0x3f, 0]);
 const expected = [startDirt, swing, stopDirt, startStone, swing, abortStone, retryStone, swing, abortStone];
+const toolExpected = [
+  action(0, dirt, faces.south, 1), swing, action(1, dirt, faces.down, 0),
+  action(0, dirt, faces.south, 2), swing, action(2, dirt, faces.south, 3),
+  action(0, stone, faces.south, 4), swing, action(2, stone, faces.south, 5),
+];
+const toolPhases = [
+  'wood-held', 'wood-held', 'tool-changed',
+  'stone-tool-held', 'stone-tool-held', 'stone-tool-acked',
+  'wood-retry-held', 'wood-retry-held', 'wood-retry-acked',
+];
 
 const failures = [];
 const server = createServer(async ({ url }, response) => {
@@ -94,10 +114,12 @@ wsServer.on('connection', socket => {
         'dirt-held', 'dirt-held', 'dirt-acked', 'stone-held', 'stone-held', 'stone-released',
         'stone-focus-held', 'stone-focus-held', 'stone-focus-lost',
       ];
-      assert.equal(phase, phaseByPacket[index], 'unexpected action, early STOP or stale packet after release');
-      assert.deepEqual(bytes, expected[index], 'one exact raw Direct Player Action or main-hand swing');
-      if (index === 2) assert.ok(performance.now() - startAckAt >= 650,
-        'STOP cannot be issued before elapsed bounded dirt continuation ticks');
+      assert.equal(phase, (tools ? toolPhases : phaseByPacket)[index],
+        'unexpected action, early STOP or stale packet after release or hand change');
+      assert.deepEqual(bytes, (tools ? toolExpected : expected)[index], 'one exact raw Direct Player Action or main-hand swing');
+      const minStopMs = tools ? ({ 5: 520, 8: 1040 })[index] : index === 2 ? 650 : undefined;
+      if (minStopMs !== undefined) assert.ok(performance.now() - startAckAt >= minStopMs,
+        'STOP cannot inherit progress or precede the acknowledged continuation ticks');
       packets.push(Buffer.from(bytes));
       return true;
     },
@@ -137,6 +159,20 @@ wsServer.on('connection', socket => {
       peer.sendPlay(Buffer.from([0x04, 4]));
     },
     focusLost() { phase = 'stone-focus-lost'; },
+    giveTool(item, rev) {
+      assert.ok(tools && survivalOffered);
+      peer.sendPlay(toolInventory(item, rev));
+    },
+    toolPhase(value) { assert.ok(tools); phase = value; },
+    acknowledgeTool(sequence) {
+      assert.ok(tools);
+      startAckAt = performance.now();
+      peer.sendPlay(Buffer.from([0x04, sequence]));
+    },
+    removeStone(cell) {
+      assert.ok(tools && (cell === dirt || cell === stone));
+      peer.sendPlay(Buffer.concat([Buffer.from([0x08]), packedBlock(cell), Buffer.from([0])]));
+    },
   };
   socket.on('error', error => failures.push(error.message));
   socket.on('message', (data, binary) => {
@@ -230,68 +266,126 @@ try {
     await fence();
     assert.equal(session.packets.length, 0);
   } finally { await page.mouse.up(primary); }
-  session.offer();
-  await fence();
-  const baselineRevision = await revision();
-  const dirtPixels = await screenshot();
+  if (tools) {
+    async function give(item, serverRevision) {
+      session.giveTool(item, serverRevision);
+      await fence();
+      const bar = page.locator('#fixture-hotbar');
+      await until(async () => (await bar.textContent()).includes(`[1: item ${item} ×1]`),
+        'server-confirmed selected tool not visible');
+    }
+    await give(woodPickaxe, 1);
+    const initialRevision = await revision();
+    const initialPixels = await screenshot();
+    session.toolPhase('wood-held');
+    await page.mouse.down(primary);
+    try {
+      await until(() => session.packets.length === 2, 'wood pickaxe did not start the first stone target');
+      session.acknowledgeTool(1);
+      // Exceed stone's 600ms completion threshold but not wood's 1150ms.
+      // A tool-agnostic 12-tick timer would produce an unexpected STOP here.
+      await delay(825);
+      await fence();
+      assert.equal(session.packets.length, 2, 'wood cannot complete at stone speed');
+      session.toolPhase('tool-changed');
+      await give(stonePickaxe, 2);
+      await until(() => session.packets.length === 3, 'authoritative replacement did not ABORT the wood attempt');
+      await inputTicks();
+      await fence();
+      assert.equal(session.packets.length, 3, 'same physically held primary must not rearm with the newly selected tool');
+    } finally { await page.mouse.up(primary); }
+    assert.equal(await revision(), initialRevision);
+    assert.equal(changedPixels(initialPixels, await screenshot()), 0, 'tool swap/ABORT cannot alter terrain');
 
-  session.aimDirt();
-  await page.mouse.down(primary);
-  await until(() => session.packets.length === 2, 'trusted dirt press did not emit one START and swing');
-  await delay(820); // Longer than allowed dirt continuation while START is not yet ACKed.
-  await fence();
-  assert.equal(session.packets.length, 2, 'unacknowledged START cannot advance into STOP');
-  session.acknowledgeDirtStart();
-  await until(() => session.packets.length === 3, 'held acknowledged dirt did not emit STOP');
-  session.acknowledgeDirtStop();
-  await page.mouse.up(primary);
-  await fence();
-  assert.equal(await revision(), baselineRevision, 'START and STOP ACKs cannot alter authoritative terrain');
-  assert.equal(changedPixels(dirtPixels, await screenshot()), 0, 'ACK alone must not remove visible dirt');
-
-  session.removeDirt();
-  await until(async () => await revision() > baselineRevision &&
-    changedPixels(dirtPixels, await screenshot()) > 200, 'only explicit AIR should reveal stone behind the dirt');
-  const stoneRevision = await revision();
-  const stonePixels = await screenshot();
-
-  session.aimStone();
-  await page.mouse.down(primary);
-  await until(() => session.packets.length === 5, 'fresh press did not retarget visible stone and swing');
-  session.acknowledgeStoneStart();
-  await fence();
-  session.releaseStone();
-  await page.mouse.up(primary);
-  await until(() => session.packets.length === 6, 'early release did not emit exact ABORT/DOWN/seq0');
-  await delay(250);
-  await fence();
-  assert.deepEqual(session.packets, expected.slice(0, 6));
-  assert.equal(await revision(), stoneRevision, 'early release must not change the stone');
-  assert.equal(changedPixels(stonePixels, await screenshot()), 0, 'cancelled stone remains visibly intact');
-
-  session.retryStone();
-  await page.mouse.down(primary);
-  try {
-    await until(() => session.packets.length === 8, 'new native press did not use next sequence after ABORT');
-    session.acknowledgeRetry();
+    async function finish(tool, began, before, sequence, target, prior, pixels) {
+      session.toolPhase(began);
+      await page.mouse.down(primary);
+      try {
+        await until(() => session.packets.length === before + 2, 'fresh trusted hold did not start tool mining');
+        session.toolPhase(tool);
+        session.acknowledgeTool(sequence);
+        await until(() => session.packets.length === before + 3, 'tool did not STOP while primary remained held');
+        session.toolPhase('tool-finished');
+        session.acknowledgeTool(sequence + 1);
+        await fence();
+        assert.equal(await revision(), prior, 'tool STOP ACK cannot change authoritative terrain');
+        assert.equal(changedPixels(pixels, await screenshot()), 0, 'tool STOP ACK cannot remove pixels');
+      } finally { await page.mouse.up(primary); }
+      session.removeStone(target);
+      await until(async () => await revision() > prior &&
+        changedPixels(pixels, await screenshot()) > 200, 'only separately sent AIR should remove stone pixels');
+    }
+    await finish('stone-tool-acked', 'stone-tool-held', 3, 2, dirt, initialRevision, initialPixels);
+    await give(woodPickaxe, 3);
+    const secondRevision = await revision();
+    const secondPixels = await screenshot();
+    await finish('wood-retry-acked', 'wood-retry-held', 6, 4, stone, secondRevision, secondPixels);
+    assert.deepEqual(session.packets, toolExpected);
+  } else {
+    session.offer();
     await fence();
-    await canvas.evaluate(element => element.addEventListener('blur', event => {
-      globalThis.miningBlurTrusted = event.isTrusted;
-    }, { once: true }));
-    session.focusLost();
-    await page.locator('#outside').focus();
-    assert.equal(await page.evaluate(() => globalThis.miningBlurTrusted), true, 'browser-generated focus loss');
-    await until(() => session.packets.length === 9, 'focus lost with primary held did not abort exactly once');
-    await canvas.focus();
+    const baselineRevision = await revision();
+    const dirtPixels = await screenshot();
+
+    session.aimDirt();
+    await page.mouse.down(primary);
+    await until(() => session.packets.length === 2, 'trusted dirt press did not emit one START and swing');
+    await delay(820); // Longer than allowed dirt continuation while START is not yet ACKed.
+    await fence();
+    assert.equal(session.packets.length, 2, 'unacknowledged START cannot advance into STOP');
+    session.acknowledgeDirtStart();
+    await until(() => session.packets.length === 3, 'held acknowledged dirt did not emit STOP');
+    session.acknowledgeDirtStop();
+    await page.mouse.up(primary);
+    await fence();
+    assert.equal(await revision(), baselineRevision, 'START and STOP ACKs cannot alter authoritative terrain');
+    assert.equal(changedPixels(dirtPixels, await screenshot()), 0, 'ACK alone must not remove visible dirt');
+
+    session.removeDirt();
+    await until(async () => await revision() > baselineRevision &&
+      changedPixels(dirtPixels, await screenshot()) > 200, 'only explicit AIR should reveal stone behind the dirt');
+    const stoneRevision = await revision();
+    const stonePixels = await screenshot();
+
+    session.aimStone();
+    await page.mouse.down(primary);
+    await until(() => session.packets.length === 5, 'fresh press did not retarget visible stone and swing');
+    session.acknowledgeStoneStart();
+    await fence();
+    session.releaseStone();
+    await page.mouse.up(primary);
+    await until(() => session.packets.length === 6, 'early release did not emit exact ABORT/DOWN/seq0');
+    await delay(250);
+    await fence();
+    assert.deepEqual(session.packets, expected.slice(0, 6));
+    assert.equal(await revision(), stoneRevision, 'early release must not change the stone');
+    assert.equal(changedPixels(stonePixels, await screenshot()), 0, 'cancelled stone remains visibly intact');
+
+    session.retryStone();
+    await page.mouse.down(primary);
+    try {
+      await until(() => session.packets.length === 8, 'new native press did not use next sequence after ABORT');
+      session.acknowledgeRetry();
+      await fence();
+      await canvas.evaluate(element => element.addEventListener('blur', event => {
+        globalThis.miningBlurTrusted = event.isTrusted;
+      }, { once: true }));
+      session.focusLost();
+      await page.locator('#outside').focus();
+      assert.equal(await page.evaluate(() => globalThis.miningBlurTrusted), true, 'browser-generated focus loss');
+      await until(() => session.packets.length === 9, 'focus lost with primary held did not abort exactly once');
+      await canvas.focus();
+      await inputTicks();
+      await fence();
+      assert.deepEqual(session.packets, expected, 'refocusing must not reuse the same physically held primary');
+    } finally { await page.mouse.up(primary); }
     await inputTicks();
     await fence();
-    assert.deepEqual(session.packets, expected, 'refocusing must not reuse the same physically held primary');
-  } finally { await page.mouse.up(primary); }
-  await inputTicks();
-  await fence();
-  assert.deepEqual(session.packets, expected, 'release after focus abort cannot send a second ABORT');
-  assert.equal(await revision(), stoneRevision, 'focus interruption must not change the stone');
-  assert.equal(changedPixels(stonePixels, await screenshot()), 0, 'focus-interrupted stone remains visibly intact');
+    assert.deepEqual(session.packets, expected, 'release after focus abort cannot send a second ABORT');
+    assert.equal(await revision(), stoneRevision, 'focus interruption must not change the stone');
+    assert.equal(changedPixels(stonePixels, await screenshot()), 0, 'focus-interrupted stone remains visibly intact');
+
+  }
 
   await page.keyboard.down('w');
   try { await until(() => session.peer.movement.length > 0, 'trusted movement after mining not observed'); }
@@ -307,7 +401,9 @@ try {
   } finally { abort.abort(); }
   await until(() => session.peer.closed?.code === 1000, 'normal Direct close not observed');
   assert.deepEqual(failures, []);
-  console.log('Chromium Direct survival mining verifies ACK-gated dirt completion, authority-only terrain, and early stone ABORT.');
+  console.log(tools
+    ? 'Chromium Direct stone mining verifies authoritative tool handoff, distinct pickaxe timing, and authority-only terrain.'
+    : 'Chromium Direct survival mining verifies ACK-gated dirt completion, authority-only terrain, and early stone ABORT.');
 } finally {
   await browser?.close();
   for (const socket of wsServer.clients) socket.terminate();
