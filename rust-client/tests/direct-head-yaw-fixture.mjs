@@ -127,6 +127,29 @@ try {
     errors.push('unexpected non-fixture request');
     return route.abort();
   });
+  await page.addInitScript(() => {
+    const prototype = WebGL2RenderingContext.prototype;
+    const bufferData = prototype.bufferData;
+    const bufferSubData = prototype.bufferSubData;
+    const calls = [];
+    globalThis.meshUploadFacts = () => calls.slice();
+    const record = (context, kind, offset, data) => {
+      if (context.canvas.id === 'game' && ArrayBuffer.isView(data)) {
+        if (calls.length === 100) throw new Error('fixture exceeded its upload call budget');
+        calls.push({ kind, offset, bytes: data.byteLength });
+      }
+    };
+    prototype.bufferData = function (...args) {
+      const result = bufferData.apply(this, args);
+      record(this, 'full', 0, args[1]);
+      return result;
+    };
+    prototype.bufferSubData = function (...args) {
+      const result = bufferSubData.apply(this, args);
+      record(this, 'suffix', args[1], args[2]);
+      return result;
+    };
+  });
   await page.goto(origin);
   await page.evaluate(async ({ endpoint, username }) => {
     const wasm = await import('/pkg/radio_rust_web.js');
@@ -166,6 +189,12 @@ try {
     return { camera, terrainColumnBuilds, terrainMeshBuilds, vertices, entityLeadX };
   });
   const headYaw = () => canvas.getAttribute('data-entity-head-yaw');
+  const uploads = () => page.evaluate(() => meshUploadFacts());
+  // Two exact pig proxies, seven cuboids per pig, 36 vertices per cuboid,
+  // 9 packed floats per vertex, and 4 bytes per float.
+  const suffixBytes = 2 * 7 * 36 * 9 * 4;
+  const prefixBytes = Number(baselineView.vertices) * 9 * 4 - suffixBytes;
+  assert.ok(prefixBytes > suffixBytes, 'fixture needs a substantial unchanged terrain prefix');
 
   async function barrier(...packets) {
     const mark = sent.length;
@@ -181,6 +210,7 @@ try {
   assert.equal(await headYaw() ?? '', '');
   assert.deepEqual(compare(baseline, await image(), bodyEnd), { targetHead: 0, targetBody: 0, otherHalf: 0 });
 
+  const firstTurnUploads = (await uploads()).length;
   await barrier(head(target, 0x40)); // Packed angle 0x40 = +90 degrees.
   await until(async () => Number(await headYaw()) === 90, 'submitted +90 degree head diagnostic missing');
   let diff;
@@ -191,7 +221,11 @@ try {
   }, 'the turned pig head must actually change canvas pixels');
   assert.equal(diff.targetBody, 0, 'the turned head may not change the visible rear torso');
   assert.equal(diff.otherHalf, 0, 'the untouched pig and terrain half must remain pixel-identical');
+  assert.deepEqual((await uploads()).slice(firstTurnUploads), [
+    { kind: 'suffix', offset: prefixBytes, bytes: suffixBytes },
+  ], 'turning a head uploads only the exact dynamic suffix');
 
+  const reverseTurnUploads = (await uploads()).length;
   await barrier(head(target, 0xc0)); // Packed signed -90 is normalized to 270.
   await until(async () => Number(await headYaw()) === 270, 'normalized 270 degree head diagnostic missing');
   let reverseDiff;
@@ -201,6 +235,9 @@ try {
   }, 'reverse swivel must actually change the head pixels again');
   assert.equal(reverseDiff.targetBody, 0);
   assert.equal(reverseDiff.otherHalf, 0);
+  assert.deepEqual((await uploads()).slice(reverseTurnUploads), [
+    { kind: 'suffix', offset: prefixBytes, bytes: suffixBytes },
+  ], 'reverse head turn likewise must not replace the terrain buffer');
 
   await barrier(remove(target), spawn(target, targetX, 0x66));
   await until(async () => (await headYaw() ?? '') === '' && (await canvas.getAttribute('data-entities')) === '2',
@@ -214,6 +251,17 @@ try {
     return { camera, terrainColumnBuilds, terrainMeshBuilds, vertices, entityLeadX };
   }), baselineView);
 
+  // An actual authoritative terrain block change must invalidate the prefix.
+  const terrainStart = (await uploads()).length;
+  const block = Buffer.alloc(9);
+  block[0] = 0x08;
+  block.writeBigUInt64BE((8n << 38n) | (7n << 12n) | 2n, 1);
+  await barrier(Buffer.concat([block, Buffer.from([0xd5, 0x36])])); // Netherrack 6997.
+  await until(async () => Number(await canvas.getAttribute('data-terrain-column-builds')) >
+    Number(baselineView.terrainColumnBuilds), 'a changed terrain column must be rebuilt');
+  assert.ok((await uploads()).slice(terrainStart).some(upload =>
+    upload.kind === 'full' && upload.bytes >= prefixBytes), 'changed terrain must use the full buffer path');
+
   await canvas.focus();
   await page.keyboard.down('w');
   try { await until(() => peer.movement.length, 'game movement still uses the normal active canvas'); }
@@ -224,7 +272,9 @@ try {
     { ok: 'Synthetic direct EaglerX interactive session completed' });
   assert.deepEqual(sockets, [endpoint]);
   assert.deepEqual(errors, []);
-  console.log('Chromium/WebGL2 Direct: independent pig head turn, unchanged rear body/control actor/camera/terrain and byte-identical new lifetime.', { clockwise: diff, reverse: reverseDiff });
+  console.log('Chromium/WebGL2 Direct: independent head turns and byte-identical new lifetime; uploads checked at the actual GL API.', {
+    clockwise: diff, reverse: reverseDiff, skippedStaticBytesPerTurn: prefixBytes, dynamicBytesPerTurn: suffixBytes,
+  });
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
