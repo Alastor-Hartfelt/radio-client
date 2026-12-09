@@ -20,7 +20,9 @@ Mojang's Java 26.2 client artifact (SHA-1 `2dc72797acbc1b63fc16a11c4ac393605f453
 - `ClientPacketListener.tick` checks tracker readiness. `notifyPlayerLoaded()` sends the empty serverbound `player_loaded` (`0x2c`) only if the local flag is still false, and sets it true. The tracker also honors its configured close delay after readiness. This is not a reply to Chunk Batch Finished and does not require a presented frame.
 - The 26.2 server handler marks the client loaded on receipt. Its 60-tick fallback is separate from the 30-second client-side deadline.
 
-Radio does not yet emit this signal. Gate it on a fresh load generation, reason `13`, and a confirmed player-section readiness signal for the supported path. Do not send on teleport ACK, chunk receipt, or batch ACK alone. Test that the first send occurs exactly once, that a same-coordinate respawn cannot reuse old readiness, and that a fresh load can send again. Document any synthetic proxy or omitted vanilla fallback.
+Radio supports the normal compiled-terrain path. The live preview requests an acknowledgement after reason `13` for the current load generation and accepted server position. It signals only after the renderer has successfully assembled and accepted the terrain mesh for the exact feet section, including known empty sections. A teleport ACK, chunk receipt, or batch ACK is not sufficient. State from an earlier load or a neighboring section cannot trigger a send. The same-socket Direct loopback sees one empty `0x2c` for each tested dimension. The Wisp loopback independently decodes the exact Java frame after the matching stock-height column.
+
+The preview does not implement the 30-second deadline, spectator/death/out-of-height shortcuts, or stock close-delay presentation. Neither loopback proves that a real server recognizes the signal or accepts player actions.
 
 ## References
 
