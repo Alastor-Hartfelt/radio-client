@@ -13,6 +13,7 @@ use crate::{
     },
     entity_registry::{entity_type, EntityKind},
     entity_target::{self, EntityHit, TargetBounds},
+    fixture_vertical::{FixtureVertical, VerticalInput},
     input::Input,
     light_cache::LightCache,
     offline_session::{HotbarSnapshot, SoundCue, StatusSnapshot},
@@ -448,13 +449,14 @@ pub(crate) enum ActionTarget {
     Entity(EntityHit),
 }
 type ActionHook = Box<dyn FnMut(ActionTarget, FixtureAction)>;
-type MotionHook = Box<dyn FnMut(f64, Camera, bool)>;
+type MotionHook = Box<dyn FnMut(f64, Camera, bool, bool)>;
 
 enum TerrainPreview {
     Captured(World),
     Live {
         state: Rc<RefCell<LiveTerrain>>,
         motion: MotionHook,
+        vertical: Option<FixtureVertical>,
         action: ActionHook,
         select: SelectionHook,
     },
@@ -540,6 +542,7 @@ pub(crate) struct LiveGpuHooks {
 
 pub(crate) fn start_live_fixture(
     gpu: Option<LiveGpuHooks>,
+    jump_enabled: bool,
     state: Rc<RefCell<LiveTerrain>>,
     camera: Camera,
     motion: MotionHook,
@@ -569,6 +572,7 @@ pub(crate) fn start_live_fixture(
             source: TerrainPreview::Live {
                 state,
                 motion,
+                vertical: jump_enabled.then(FixtureVertical::default),
                 action,
                 select,
             },
@@ -633,7 +637,16 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     let interactive = preview
         .as_ref()
         .is_some_and(|p| matches!(p.source, TerrainPreview::Live { .. }));
-    attach_controls(&canvas, &controls, interactive, false)?;
+    let jump_enabled = preview.as_ref().is_some_and(|p| {
+        matches!(
+            p.source,
+            TerrainPreview::Live {
+                vertical: Some(_),
+                ..
+            }
+        )
+    });
+    attach_controls(&canvas, &controls, interactive, jump_enabled)?;
 
     let (mut terrain, mut camera) = match preview {
         Some(preview) => (Some(preview.source), preview.camera),
@@ -697,6 +710,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     let mut last_stats = None;
     let mut last_hotbar = None;
     let mut blocked = false;
+    let mut grounded = None;
     let mut revision = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => state.borrow().revision,
         _ => 0,
@@ -705,11 +719,11 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     let mut frame_index = 0_u64;
     let browser = window.clone();
     let callback = Frame::new(move |timestamp| {
-        let dt = last_time
+        let elapsed_ms = last_time
             .replace(timestamp)
-            .map_or(0.0, |last| ((timestamp - last) * 0.001).clamp(0.0, 0.05))
-            as f32;
-        let (dx, dy, side, forward, requested_action, selection) = {
+            .map_or(0.0, |last| timestamp - last);
+        let dt = (elapsed_ms * 0.001).clamp(0.0, 0.05) as f32;
+        let (dx, dy, side, forward, requested_action, selection, jump_held) = {
             let mut controls = controls.borrow_mut();
             let [dx, dy] = controls.input.take_mouse();
             let [side, forward] = controls.input.movement();
@@ -720,13 +734,17 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 forward,
                 controls.action.take(),
                 controls.selection.take(),
+                controls.jump_held,
             )
         };
         if let (Some(slot), Some(TerrainPreview::Live { select, .. })) = (selection, &mut terrain) {
             select(slot);
         }
         let mut refreshed = false;
-        if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+        if let Some(TerrainPreview::Live {
+            state, vertical, ..
+        }) = &mut terrain
+        {
             let mut world = state.borrow_mut();
             let bundle = if world.bundle_open { "true" } else { "false" };
             if canvas.get_attribute("data-bundle-open").as_deref() != Some(bundle) {
@@ -818,6 +836,10 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 }
             }
             if let Some(corrected) = world.correction.take() {
+                if let Some(vertical) = vertical {
+                    vertical.reset();
+                    grounded = None;
+                }
                 camera = corrected;
                 refreshed = true;
             }
@@ -845,7 +867,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                     (camera.position, blocked) =
                         voxel_collision::move_horizontal(world, camera.position, delta);
                 }
-                Some(TerrainPreview::Live { state, motion, .. }) => {
+                Some(TerrainPreview::Live { state, .. }) => {
                     let world = state.borrow();
                     if world.cache.columns().len() != 0 {
                         (camera.position, blocked) = voxel_collision::move_horizontal(
@@ -853,8 +875,6 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                             camera.position,
                             delta,
                         );
-                        drop(world);
-                        motion(timestamp, camera, blocked);
                     }
                 }
                 None => {
@@ -862,6 +882,59 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                         *axis = axis.clamp(-48.0, 48.0);
                     }
                     camera = target;
+                }
+            }
+        }
+        if let Some(TerrainPreview::Live {
+            state,
+            motion,
+            vertical,
+            ..
+        }) = &mut terrain
+        {
+            let world = state.borrow();
+            if world.connected && world.cache.columns().len() != 0 {
+                if let Some(vertical) = vertical {
+                    let focused = document.has_focus().unwrap_or(false)
+                        && document
+                            .active_element()
+                            .is_some_and(|element| element.is_same_node(Some(canvas.as_ref())));
+                    let previous_height = camera.position[1];
+                    let frame = vertical.advance(
+                        world.cache.world(),
+                        camera.position,
+                        elapsed_ms,
+                        VerticalInput { focused, jump_held },
+                        |[x, y, z]| {
+                            world
+                                .cache
+                                .column([x.div_euclid(16), z.div_euclid(16)])
+                                .is_some_and(|column| {
+                                    let section = y.div_euclid(16);
+                                    section >= column.first_section_y
+                                        && section
+                                            < column.first_section_y + column.section_count as i32
+                                })
+                        },
+                    );
+                    camera.position = frame.eye;
+                    let changed_y = camera.position[1] != previous_height;
+                    let changed_ground = grounded != Some(frame.on_ground);
+                    grounded = Some(frame.on_ground);
+                    if changed_ground {
+                        let _ = canvas.set_attribute(
+                            "data-grounded",
+                            if frame.on_ground { "true" } else { "false" },
+                        );
+                    }
+                    refreshed |= changed_y;
+                    if focused && (moved || changed_y || changed_ground) {
+                        drop(world);
+                        motion(timestamp, camera, blocked && moved, frame.on_ground);
+                    }
+                } else if moved {
+                    drop(world);
+                    motion(timestamp, camera, blocked, true);
                 }
             }
         }

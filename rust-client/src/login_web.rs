@@ -22,6 +22,7 @@ use crate::{
     play::{Movement, MovementChange, Rotation},
     protocol::MAX_FRAME_BYTES,
     terrain_cache::TerrainCache,
+    terrain_view::ProjectionPolicy,
     voxel_collision::EYE_HEIGHT,
     voxel_target::Face,
     wisp_outbox::WispOutbox,
@@ -97,11 +98,14 @@ fn enqueue_wisp(outbox: &mut WispOutbox, bytes: &[u8]) -> Result<(), JsValue> {
 struct LiveProbe {
     gpu: Option<LiveGpuHooks>,
     inventory_probe: bool,
+    jump_probe: bool,
+    projection_policy: ProjectionPolicy,
     inventory_armed: bool,
     swap_control: Option<InventorySwapControl>,
     terrain: Rc<RefCell<LiveTerrain>>,
     started: bool,
     last_motion: Option<f64>,
+    last_motion_ground: Option<bool>,
     correction_revision: u64,
     entities_revision: u64,
     last_entity_action: Option<f64>,
@@ -112,6 +116,8 @@ impl LiveProbe {
         Ok(Self {
             gpu: None,
             inventory_probe: false,
+            jump_probe: false,
+            projection_policy: ProjectionPolicy::VerifiedOnly,
             inventory_armed: false,
             swap_control: None,
             terrain: Rc::new(RefCell::new(LiveTerrain {
@@ -129,6 +135,7 @@ impl LiveProbe {
             })),
             started: false,
             last_motion: None,
+            last_motion_ground: None,
             correction_revision: 0,
             entities_revision: 0,
             last_entity_action: None,
@@ -259,14 +266,27 @@ impl Probe {
         true
     }
 
-    fn send_motion(&mut self, time: f64, camera: Camera, collided: bool) -> Result<(), JsValue> {
+    fn send_motion(
+        &mut self,
+        time: f64,
+        camera: Camera,
+        collided: bool,
+        on_ground: bool,
+    ) -> Result<(), JsValue> {
         let Some(live) = self.live.as_mut() else {
             return Ok(());
         };
-        if self.done || !live.started || live.last_motion.is_some_and(|last| time - last < 95.0) {
+        if self.done
+            || !live.started
+            || (live.last_motion_ground == Some(on_ground)
+                && live
+                    .last_motion
+                    .is_some_and(|last| time - last < if live.jump_probe { 45.0 } else { 95.0 }))
+        {
             return Ok(());
         }
         live.last_motion = Some(time);
+        live.last_motion_ground = Some(on_ground);
         let movement = Movement {
             change: MovementChange::PositionRotation(
                 [
@@ -279,8 +299,7 @@ impl Probe {
                     pitch: -camera.pitch.to_degrees(),
                 },
             ),
-            // The loopback world is a flat floor. There is no vertical simulation yet.
-            on_ground: true,
+            on_ground,
             horizontal_collision: collided,
         };
         let bytes = self
@@ -425,9 +444,12 @@ impl Probe {
                         None
                     }
                     SceneUpdate::Column(chunk, lighting) => {
-                        let evicted = state.cache.insert(chunk).map_err(|e| {
-                            JsValue::from_str(&format!("invalid cached terrain: {e:?}"))
-                        })?;
+                        let evicted = state
+                            .cache
+                            .insert_with_policy(chunk, live.projection_policy)
+                            .map_err(|e| {
+                                JsValue::from_str(&format!("invalid cached terrain: {e:?}"))
+                            })?;
                         if let Some((light, column)) = state.lighting.as_mut().zip(evicted) {
                             light.unload(column);
                         }
@@ -446,9 +468,12 @@ impl Probe {
                             .into_iter()
                             .map(|b| ([b.x, b.y, b.z], b.state_id))
                             .collect();
-                        state.cache.apply_blocks(&updates).map_err(|e| {
-                            JsValue::from_str(&format!("invalid block updates: {e:?}"))
-                        })?;
+                        state
+                            .cache
+                            .apply_blocks_with_policy(&updates, live.projection_policy)
+                            .map_err(|e| {
+                                JsValue::from_str(&format!("invalid block updates: {e:?}"))
+                            })?;
                         None
                     }
                 };
@@ -500,12 +525,13 @@ impl Probe {
             let weak_selection = probe.clone();
             browser::start_live_fixture(
                 live.gpu.take(),
+                live.jump_probe,
                 Rc::clone(&live.terrain),
                 camera,
-                Box::new(move |time, camera, collided| {
+                Box::new(move |time, camera, collided, grounded| {
                     if let Some(state) = weak.upgrade() {
                         let mut state = state.borrow_mut();
-                        if let Err(e) = state.send_motion(time, camera, collided) {
+                        if let Err(e) = state.send_motion(time, camera, collided, grounded) {
                             state.settle(Err(e));
                         }
                     }
@@ -773,7 +799,7 @@ pub fn probe_wisp_local_interactive(url: &str, username: &str) -> Result<Promise
 /// No public endpoints, account authentication, or real-world compatibility claim.
 #[wasm_bindgen]
 pub fn probe_eagler_local_interactive(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_direct_live(url, username, None, false)
+    local_direct_live(url, username, DirectFixtureOptions::default())
 }
 
 /// Direct loopback Play using an explicitly initialized browser WebGPU
@@ -788,11 +814,13 @@ pub fn probe_eagler_local_interactive_webgpu(
     local_direct_live(
         url,
         username,
-        Some(LiveGpuHooks {
-            draw,
-            upload: replace_mesh,
-        }),
-        false,
+        DirectFixtureOptions {
+            gpu: Some(LiveGpuHooks {
+                draw,
+                upload: replace_mesh,
+            }),
+            ..Default::default()
+        },
     )
 }
 
@@ -800,25 +828,76 @@ pub fn probe_eagler_local_interactive_webgpu(
 /// browser probes leave inventory swaps disabled.
 #[wasm_bindgen]
 pub fn probe_eagler_local_inventory(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_direct_live(url, username, None, true)
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            inventory_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
+/// Opt in to bounded synthetic jumping/gravity with ground flags derived from
+/// locally loaded fixture terrain. This is not a vanilla movement simulation.
+#[wasm_bindgen]
+pub fn probe_eagler_local_jump(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            jump_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
+/// Opt in to conservative placeholder geometry for valid but not yet
+/// supported 26.2 block states. The standard probe remains strict.
+#[wasm_bindgen]
+pub fn probe_eagler_local_placeholder_terrain(
+    url: &str,
+    username: &str,
+) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            projection_policy: ProjectionPolicy::IncludeUnverified,
+            ..Default::default()
+        },
+    )
+}
+
+#[derive(Default)]
+struct DirectFixtureOptions {
+    gpu: Option<LiveGpuHooks>,
+    inventory_probe: bool,
+    jump_probe: bool,
+    projection_policy: ProjectionPolicy,
 }
 
 fn local_direct_live(
     url: &str,
     username: &str,
-    gpu: Option<LiveGpuHooks>,
-    inventory_probe: bool,
+    options: DirectFixtureOptions,
 ) -> Result<Promise, JsValue> {
     fixture_port(url)
         .ok_or_else(|| JsValue::from_str("direct fixture requires ws://127.0.0.1:<port>"))?;
     let mut session = DirectPlay::new_live(username)
         .map_err(|e| JsValue::from_str(&format!("invalid direct fixture request: {e:?}")))?;
+    session
+        .session_mut()
+        .set_fixture_projection(options.projection_policy)
+        .map_err(|e| JsValue::from_str(&format!("invalid fixture projection: {e:?}")))?;
     let first = session
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
     let mut live = LiveProbe::new()?;
-    live.gpu = gpu;
-    live.inventory_probe = inventory_probe;
+    live.gpu = options.gpu;
+    live.inventory_probe = options.inventory_probe;
+    live.jump_probe = options.jump_probe;
+    live.projection_policy = options.projection_policy;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
     let socket = WebSocket::new(url)?;
     socket.set_binary_type(BinaryType::Arraybuffer);
