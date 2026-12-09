@@ -24,8 +24,14 @@ use crate::{
     play_liveness::{self, LivenessError, PlayLiveness},
     play_metadata::{self, PlayMetadataError},
     play_updates::{self, Transform, UpdateError},
+    player_status::{
+        self, ExperienceStatus, GameMode, HealthStatus, PlayerStatusError, PlayerStatusUpdate,
+    },
     protocol::{decode_uncompressed_frame, decode_varint, encode_login_handshake, StatusError},
     registry_catalog::{CatalogError, RegistryCatalog},
+    sound_preview::{self, PreviewCue},
+    sound_registry::{sound_event, sound_event_by_identifier},
+    world_sounds::{self, SoundEmitter, SoundError, SoundHolder},
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -75,6 +81,8 @@ pub enum SessionError {
     PlayMetadata(PlayMetadataError),
     PlayLiveness(LivenessError),
     PlayBundle(BundleError),
+    PlayerStatus(PlayerStatusError),
+    Sound(SoundError),
     WrongPhase,
     RepeatedCompression,
     EncryptionRequired,
@@ -104,6 +112,32 @@ pub struct HotbarSnapshot {
     pub slots: [Option<ItemStack>; 9],
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct StatusSnapshot {
+    pub health: Option<HealthStatus>,
+    pub xp: Option<ExperienceStatus>,
+    pub mode: Option<GameMode>,
+}
+
+fn spawn_game_mode(value: u8) -> Option<GameMode> {
+    match value {
+        0 => Some(GameMode::Survival),
+        1 => Some(GameMode::Creative),
+        2 => Some(GameMode::Adventure),
+        3 => Some(GameMode::Spectator),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SoundCue {
+    pub sample: PreviewCue,
+    pub position: [f64; 3],
+    pub volume: f32,
+    pub pitch: f32,
+    pub range: f32,
+}
+
 // Cap projected storage separately from wire size: a highly compressible
 // flat column may still expand to many loaded voxel sections.
 const MAX_PENDING_SCENE_EVENTS: usize = 32;
@@ -131,6 +165,8 @@ pub struct OfflineSession {
     chunk_pacer: Option<ChunkPacer>,
     play_bundle: PlayBundle,
     inventory: ClientInventory,
+    player_status: StatusSnapshot,
+    sounds: Vec<SoundCue>,
     entities: EntityCache,
     velocity: std::collections::BTreeMap<i32, [f64; 3]>,
     entity_revision: u64,
@@ -247,6 +283,49 @@ impl OfflineSession {
         Ok(bytes)
     }
 
+    pub fn take_sounds(&mut self) -> Vec<SoundCue> {
+        std::mem::take(&mut self.sounds)
+    }
+
+    fn step_sound(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
+        let sound = world_sounds::decode_clientbound_packet(packet.id, &packet.payload)
+            .map_err(SessionError::Sound)?;
+        let (kind, range) = match sound.sound {
+            SoundHolder::Registry(index) => (sound_event(index as i32), 16.0),
+            SoundHolder::Direct {
+                identifier,
+                fixed_range,
+            } => (
+                sound_event_by_identifier(identifier),
+                fixed_range.unwrap_or(16.0).clamp(0.25, 48.0),
+            ),
+        };
+        let position = match sound.emitter {
+            SoundEmitter::Entity { id } => self.entities.get(id).map(|entity| entity.position),
+            position => position.world_position(),
+        };
+        if let Some((sample, position)) = kind
+            .and_then(|kind| kind.identifier())
+            .and_then(sound_preview::cue_for_key)
+            .zip(position)
+        {
+            if self.sounds.len() < 32 {
+                self.sounds.push(SoundCue {
+                    sample,
+                    position,
+                    volume: sound.volume,
+                    pitch: sound.pitch,
+                    range,
+                });
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    pub fn status_snapshot(&self) -> StatusSnapshot {
+        self.player_status
+    }
+
     pub fn hotbar(&self) -> HotbarSnapshot {
         HotbarSnapshot {
             selected: self.inventory.selected_slot(),
@@ -322,6 +401,10 @@ impl OfflineSession {
         if self.phase != Phase::Play || self.play_entry().and_then(|entry| entry.position).is_none()
         {
             return Err(SessionError::WrongPhase);
+        }
+        if break_block && self.player_status.mode != Some(GameMode::Creative) {
+            // This preview supports the creative fixture only, not survival break timing.
+            return Ok(Vec::new());
         }
         let Some(sequence) = self.interactions.issue().map_err(SessionError::ActionAck)? else {
             return Ok(Vec::new());
@@ -425,6 +508,10 @@ impl OfflineSession {
             packet_complete: true,
             send,
         })
+    }
+
+    pub fn bundle_open(&self) -> bool {
+        self.play_bundle.is_open()
     }
 
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
@@ -671,6 +758,26 @@ impl OfflineSession {
 
     fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
         match packet.id {
+            world_sounds::CLIENTBOUND_SOUND | world_sounds::CLIENTBOUND_SOUND_ENTITY
+                if self.phase == Phase::Play =>
+            {
+                return self.step_sound(packet);
+            }
+            player_status::CLIENTBOUND_HEALTH
+            | player_status::CLIENTBOUND_EXPERIENCE
+            | player_status::CLIENTBOUND_GAME_EVENT
+                if self.phase == Phase::Play =>
+            {
+                match player_status::decode_clientbound(packet.id, &packet.payload)
+                    .map_err(SessionError::PlayerStatus)?
+                {
+                    PlayerStatusUpdate::Health(value) => self.player_status.health = Some(value),
+                    PlayerStatusUpdate::Experience(value) => self.player_status.xp = Some(value),
+                    PlayerStatusUpdate::GameMode(value) => self.player_status.mode = Some(value),
+                    PlayerStatusUpdate::OtherGameEvent { .. } => {}
+                }
+                return Ok(Vec::new());
+            }
             entity_wire::CLIENTBOUND_SPAWN
             | entity_wire::CLIENTBOUND_SYNC
             | entity_wire::CLIENTBOUND_RELATIVE_POSITION
@@ -713,7 +820,6 @@ impl OfflineSession {
             }
             play_metadata::DIFFICULTY_ID
             | play_metadata::CUSTOM_PAYLOAD_ID
-            | play_metadata::GAME_EVENT_ID
             | play_metadata::INITIALIZE_BORDER_ID
             | play_metadata::PLAYER_ABILITIES_ID
                 if self.phase == Phase::Play =>
@@ -836,6 +942,7 @@ impl OfflineSession {
                 let layout = self
                     .dimension_layout(login.spawn.dimension_type)
                     .ok_or(SessionError::UnknownDimension(login.spawn.dimension_type))?;
+                self.player_status.mode = spawn_game_mode(login.spawn.game_mode);
                 self.play_entry = Some(PlayEntry {
                     player_id: login.player_id,
                     dimension: login.spawn.dimension.to_owned(),
@@ -850,6 +957,7 @@ impl OfflineSession {
                     .dimension_layout(respawn.spawn.dimension_type)
                     .ok_or(SessionError::UnknownDimension(respawn.spawn.dimension_type))?;
                 let entry = self.play_entry.as_mut().ok_or(SessionError::WrongPhase)?;
+                self.player_status.mode = spawn_game_mode(respawn.spawn.game_mode);
                 entry.dimension = respawn.spawn.dimension.to_owned();
                 entry.layout = layout;
                 entry.position = None;
