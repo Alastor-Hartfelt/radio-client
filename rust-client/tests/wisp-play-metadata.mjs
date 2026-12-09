@@ -16,6 +16,8 @@ export function wispMetadataBodies(malformed = false) {
     Buffer.from('640000012c00000000', 'hex'),
     // Standalone anonymous compound: validate, discard text and location.
     Buffer.from('06ffffffffffffefc0070a080001780002486900', 'hex'),
+    // Actual Allium stew display fields in a synthetic unlock envelope. Its timed effect remains inert.
+    Buffer.from('4a010e00040a010498070a010493020a010494020a0104860205db0a01010035010b3c04e8020003000001', 'hex'),
     // Synthetic unlock envelope with three independently pinned stock displays:
     // shaped iron pickaxe, clay-to-brick furnace and Coast trim.
     Buffer.from(
