@@ -12,6 +12,17 @@ const host = '127.0.0.1';
 const html = '/local-craft.html';
 const upgrade = '/local-direct-craft';
 const unsolicited = process.argv.includes('--unsolicited');
+const idArg = process.argv.find(value => value.startsWith('--menu-id='));
+const menuId = idArg ? Number(idArg.slice('--menu-id='.length)) : 2;
+assert.ok([1, 2, 100].includes(menuId), 'test only the two stock boundaries and legacy menu ID');
+const wrongArg = process.argv.find(value => value.startsWith('--wrong-contents='));
+const wrongContents = wrongArg?.slice('--wrong-contents='.length);
+assert.ok([undefined, 'before', 'after'].includes(wrongContents));
+const duplicateScreen = process.argv.includes('--duplicate-screen');
+assert.ok([unsolicited, Boolean(wrongContents), duplicateScreen].filter(Boolean).length <= 1,
+  'choose one independent negative scenario');
+const failsProof = unsolicited || Boolean(wrongContents) || duplicateScreen;
+const wrongId = menuId === 2 ? 3 : 2;
 const mime = new Map([
   [html, 'text/html'],
   ['/local-craft.js', 'text/javascript'],
@@ -20,8 +31,11 @@ const mime = new Map([
 ]);
 const craftingTable = [8, 2, 8];
 const stockCraftingTableRaw = Buffer.from([0xbe, 0x29]);
-const expectedFill = Buffer.from('27020700', 'hex');
+// All three watched stock IDs are one-byte VarInts, but the observed
+// container byte must be the exact server assignment, never legacy 2 by default.
+const expectedFill = Buffer.from([0x27, menuId, 7, 0]);
 const expectedPickup = Buffer.from('1202020000000002000000000500013f040000', 'hex');
+expectedPickup[1] = menuId;
 const empty = Buffer.from([0]);
 const log = count => Buffer.from([count, 0xa1, 0x01, 0, 0]);
 const oak = count => Buffer.from([count, 0x3f, 0, 0]);
@@ -31,14 +45,14 @@ function pos([x, y, z]) {
   result.writeBigUInt64BE((BigInt(x) << 38n) | (BigInt(z) << 12n) | BigInt(y));
   return result;
 }
-function snapshot(rev, phase) {
+function snapshot(rev, phase, container = menuId) {
   const slots = Array.from({ length: 46 }, (_, id) => {
     if (phase === 'filled' && id === 0) return oak(4);
     if (phase === 'filled' && id === 5) return log(1);
     if (id === 10) return log(phase === 'initial' ? 2 : 1);
     return empty;
   });
-  return Buffer.concat([Buffer.from([0x12, 2, rev, slots.length]), ...slots, phase === 'taken' ? oak(4) : empty]);
+  return Buffer.concat([Buffer.from([0x12, container, rev, slots.length]), ...slots, phase === 'taken' ? oak(4) : empty]);
 }
 function terrainColumn() {
   const packed = Buffer.alloc(2048);
@@ -104,7 +118,7 @@ relay.on('connection', socket => {
     table(present) {
       peer.sendPlay(Buffer.concat([Buffer.from([8]), pos(craftingTable), present ? stockCraftingTableRaw : empty]));
     },
-    openScreen() { peer.sendPlay(Buffer.from([0x3b, 2, 12, 8, 0, 0])); },
+    openScreen() { peer.sendPlay(Buffer.from([0x3b, menuId, 12, 8, 0, 0])); },
   };
   socket.on('message', (bytes, binary) => {
     try {
@@ -258,34 +272,66 @@ try {
     session.openScreen();
     await fence();
     await assertNoCraft(); // Open without contents is not a verified recipe/menu snapshot.
-    session.peer.sendPlay(snapshot(1, 'initial'));
-    await state('ready');
-    session.expect('fill');
-    await fillButton.click();
-    await until(() => session.requests.length === 2, 'trusted menu fill missing');
-    await state('pending');
-    session.peer.sendPlay(snapshot(2, 'filled'));
-    await state('pickup-ready');
-    assert.match(await result.textContent(), /item #63 × 4/);
-    session.expect('pickup');
-    await pickup.click();
-    await until(() => session.requests.length === 3, 'trusted exact hashed pickup missing');
-    await state('pickup-pending');
-    assert.equal(await cursor.isHidden(), true);
-    session.peer.sendPlay(snapshot(3, 'taken'));
-    await state('pickup-confirmed');
-    assert.match(await cursor.textContent(), /oak planks × 4/);
-    await fence();
-    assert.deepEqual(session.requests, ['table', 'fill', 'pickup']);
+    if (wrongContents === 'before') {
+      session.peer.sendPlay(snapshot(1, 'initial', wrongId));
+      await fence();
+      await assertNoCraft();
+      session.peer.sendPlay(snapshot(2, 'initial'));
+      await fence();
+      await assertNoCraft();
+      assert.deepEqual(session.requests, ['table'], 'wrong-ID contents must not later rearm even with valid assigned-menu contents');
+    } else {
+      session.peer.sendPlay(snapshot(1, 'initial'));
+      await state('ready');
+      if (duplicateScreen) {
+        session.openScreen(); // Same exact valid ID is still a second authorization attempt.
+        session.peer.sendPlay(snapshot(2, 'initial'));
+        await fence();
+        await assertNoCraft();
+        assert.deepEqual(session.requests, ['table'], 'second Open Screen must not retain or rearm controls');
+      } else {
+        session.expect('fill');
+        await fillButton.click();
+        await until(() => session.requests.length === 2, 'trusted menu fill missing');
+        await state('pending');
+        session.peer.sendPlay(snapshot(2, 'filled'));
+        await state('pickup-ready');
+        assert.match(await result.textContent(), /item #63 × 4/);
+        session.expect('pickup');
+        await pickup.click();
+        await until(() => session.requests.length === 3, 'trusted exact hashed pickup missing');
+        await state('pickup-pending');
+        assert.equal(await cursor.isHidden(), true);
+        if (wrongContents === 'after') {
+          // Correct item/count and newer revision, but not the bound menu.
+          session.peer.sendPlay(snapshot(3, 'taken', wrongId));
+          await fence();
+          await assertNoCraft();
+          session.peer.sendPlay(snapshot(4, 'taken'));
+          await fence();
+          await assertNoCraft();
+        } else {
+          session.peer.sendPlay(snapshot(3, 'taken'));
+          await state('pickup-confirmed');
+          assert.match(await cursor.textContent(), /oak planks × 4/);
+          await fence();
+        }
+        assert.deepEqual(session.requests, ['table', 'fill', 'pickup']);
+      }
+    }
   }
   session.socket.close(1000, 'local craft fixture complete');
   await until(async () => session.peer.closed?.code === 1000 && await join.isEnabled() &&
-    await status.getAttribute('data-state') === (unsolicited ? 'error' : 'closed'), 'Local Craft did not classify clean transport vs complete evidence');
+    await status.getAttribute('data-state') === (failsProof ? 'error' : 'closed'), 'Local Craft did not classify clean transport vs complete evidence');
   assert.equal(await canvas.getAttribute('data-fixture-render-active'), 'false');
   assert.equal(await panel.count(), 0);
   assert.deepEqual(sockets, [endpoint]);
   assert.deepEqual(failures, []);
-  console.log(`Packaged Local Craft: ${unsolicited ? 'unsolicited menu stays inert' : 'authoritative table aim, one trusted acquisition, and exact server-confirmed recipe pickup'}.`);
+  const evidence = unsolicited ? 'unsolicited menu inert'
+    : wrongContents ? `foreign contents cannot authorize ${wrongContents === 'before' ? 'fill' : 'pickup'}`
+    : duplicateScreen ? 'duplicate Open Screen retires authorized controls'
+    : 'trusted acquisition, and exact server-confirmed recipe fill and pickup';
+  console.log(`Packaged Local Craft menu ${menuId}: ${evidence}.`);
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
