@@ -1,5 +1,5 @@
 use crate::{
-    block_registry::full_terrain_material,
+    block_registry::{full_terrain_material, glass_kind},
     block_shapes::{lookup_block_shape, ShapeLookup},
     terrain_view::unverified_raw_state,
     world::{BlockState, World},
@@ -18,6 +18,7 @@ pub struct MeshFace {
     // Local bounds in sixteenths of a block. Slab side coverage can be clipped
     // independently of the height of the underlying block.
     y: [u8; 2],
+    framed: bool,
 }
 
 impl MeshFace {
@@ -40,6 +41,7 @@ impl MeshFace {
 pub trait Quad {
     fn face(&self) -> Face;
     fn y_span(&self) -> [f32; 2];
+    fn framed(&self) -> bool { false }
 }
 
 impl Quad for Face {
@@ -58,6 +60,7 @@ impl Quad for MeshFace {
     fn y_span(&self) -> [f32; 2] {
         self.y.map(|units| f32::from(units) / f32::from(CELL_Y))
     }
+    fn framed(&self) -> bool { self.framed }
 }
 
 const CELL_Y: u8 = 16;
@@ -151,9 +154,20 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
                 let Some(own) = solid_span(state) else {
                     continue;
                 };
+                let framed = glass_kind(state).is_some();
                 for (direction, normal) in NORMALS.into_iter().enumerate() {
-                    let neighbor = adjacent(position, normal)
-                        .and_then(|[nx, ny, nz]| solid_span(world.block(nx, ny, nz)));
+                    let neighbor = adjacent(position, normal).and_then(|[nx, ny, nz]| {
+                        let neighbor_state = world.block(nx, ny, nz);
+                        let neighbor_framed = glass_kind(neighbor_state).is_some();
+                        // A solid behind a glass frame must still draw. Merge
+                        // touching framed cells at their interior boundary,
+                        // without creating a coincident back-to-back surface.
+                        if neighbor_framed && !framed {
+                            None
+                        } else {
+                            solid_span(neighbor_state)
+                        }
+                    });
                     if let Some(y) = exposed_span(own, neighbor, direction) {
                         faces.push(MeshFace {
                             face: Face {
@@ -162,6 +176,7 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
                                 state,
                             },
                             y,
+                            framed,
                         });
                     }
                 }
@@ -175,6 +190,22 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
 mod tests {
     use super::*;
     use crate::geometry::triangles;
+
+    #[test]
+    fn framed_glass_keeps_opaque_wall_faces_and_culls_internal_glass_faces() {
+        let mut w = World::default();
+        w.set_block(15, 2, 2, 5);
+        w.set_block(16, 2, 2, 562);
+        w.set_block(17, 2, 2, 7_112);
+        let opaque = mesh_section(&w, [0, 0, 0]);
+        assert_eq!(opaque.len(), 6);
+        assert!(opaque.iter().any(|q| q.face.direction == 0 && !q.framed()));
+        let glass = mesh_section(&w, [1, 0, 0]);
+        assert_eq!(glass.len(), 9);
+        assert!(glass.iter().all(Quad::framed));
+        assert!(glass.iter().any(|q| q.face.position[0] == 17 && q.face.direction == 0));
+        assert!(!glass.iter().any(|q| q.face.position[0] == 16 && q.face.direction <= 1));
+    }
 
     #[test]
     fn empty_high_sections_skip_scanning_without_changing_boundary_visibility() {
