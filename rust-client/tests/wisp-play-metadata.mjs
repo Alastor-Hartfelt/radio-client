@@ -8,6 +8,9 @@ export function wispMetadataBodies(malformed = false) {
     // Vanilla initializes unlocked recipes on join: this scoped Wisp vector
     // includes one unlocked oak-log-to-four-planks shapeless display.
     Buffer.from('4a0107000104a101053f04000004e8020000010102a1010201', 'hex'),
+    // Start and clear a stock item cooldown; parsing does not run a timer.
+    Buffer.from('16156d696e6563726166743a656e6465725f706561726cac02', 'hex'),
+    Buffer.from('16156d696e6563726166743a656e6465725f706561726c00', 'hex'),
     // Synthetic map marker and patch. No pixels, labels, or actions are published.
     Buffer.from('33ac020401010100ff020f010800015802027e7e040001feff', 'hex'),
     // Remote break progress and projectile power; validated but not simulated.
