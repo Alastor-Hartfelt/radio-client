@@ -57,7 +57,7 @@ pub struct Handshake {
 
 impl Handshake {
     pub fn new(username: &str) -> Result<Self, HandshakeError> {
-        if !valid_username(username) {
+        if username.len() < 3 || !valid_username(username) {
             return Err(HandshakeError::InvalidUsername);
         }
         Ok(Self {
@@ -87,7 +87,12 @@ impl Handshake {
         message.extend_from_slice(&VERSION.to_be_bytes());
         message.extend_from_slice(&[0, 1]);
         message.extend_from_slice(&MINECRAFT_26_2.to_be_bytes());
-        message.extend_from_slice(b"\x05Radio\x04test\x00\x00");
+        // The pinned EaglerXServer Handshaker validates the Init name before
+        // RequestLogin, even for explicit no-auth. This is an ASCII identity
+        // hint only: no authentication flag, password, cookie or credential.
+        message.extend_from_slice(b"\x05Radio\x04test\x00");
+        message.push(self.username.len() as u8);
+        message.extend_from_slice(self.username.as_bytes());
         Ok(message)
     }
 
@@ -216,7 +221,7 @@ impl<'a> Fields<'a> {
 mod tests {
     use super::*;
 
-    const HELLO: &[u8] = b"\x01\x02\x00\x01\x00\x05\x00\x01\x03\x08\x05Radio\x04test\x00\x00";
+    const HELLO: &[u8] = b"\x01\x02\x00\x01\x00\x05\x00\x01\x03\x08\x05Radio\x04test\x00\x05Radio";
     const SELECTION: &[u8] = b"\x02\x00\x05\x03\x08\x07Fixture\x04test\x00\x00\x00\x00";
     const LOGIN: &[u8] = b"\x04\x05Radio\x00\x00\x00\x00\x00\x00";
     const ALLOW: &[u8] =
@@ -324,20 +329,41 @@ mod tests {
     }
 
     #[test]
-    fn validates_fixture_username_without_credentials() {
-        for invalid in ["", "invalid-name", "中文", "abcdefghijklmnopq"] {
+    fn init_and_login_carry_the_same_explicit_no_auth_identity() {
+        const HELLO_PREFIX: &[u8] = b"\x01\x02\x00\x01\x00\x05\x00\x01\x03\x08\x05Radio\x04test\x00";
+        for name in ["abc", "Radio_01", "MaxName_12345678"] {
+            let mut session = Handshake::new(name).unwrap();
+            assert_eq!(session.receive(SELECTION), Err(HandshakeError::WrongPhase));
+            let hello = session.client_hello().unwrap();
+            assert_eq!(&hello[..HELLO_PREFIX.len()], HELLO_PREFIX);
+            assert_eq!(usize::from(hello[HELLO_PREFIX.len()]), name.len());
+            assert_eq!(&hello[HELLO_PREFIX.len() + 1..], name.as_bytes());
+            assert_eq!(session.client_hello(), Err(HandshakeError::WrongPhase));
+
+            let login = session.receive(SELECTION).unwrap().unwrap();
+            assert_eq!(&login[..2], &[CLIENT_LOGIN, name.len() as u8]);
+            assert_eq!(&login[2..2 + name.len()], name.as_bytes());
+            assert_eq!(&login[2 + name.len()..], &[0; 6]);
+        }
+    }
+
+    #[test]
+    fn requested_identity_validates_stock_ascii_length_and_shape() {
+        for invalid in ["", "a", "a2", "invalid-name", "a b", "中文A", "abcdefghijklmnopq"] {
             assert!(matches!(
                 Handshake::new(invalid),
                 Err(HandshakeError::InvalidUsername)
-            ));
+            ), "{invalid:?}");
         }
-        let mut session = Handshake::new("Radio_01").unwrap();
-        assert_eq!(session.receive(SELECTION), Err(HandshakeError::WrongPhase));
-        assert_eq!(session.client_hello().unwrap(), HELLO);
-        assert_eq!(session.client_hello(), Err(HandshakeError::WrongPhase));
-        assert_eq!(
-            session.receive(SELECTION).unwrap().unwrap(),
-            b"\x04\x08Radio_01\x00\x00\x00\x00\x00\x00"
-        );
+    }
+
+    #[test]
+    fn chosen_identity_does_not_restrict_valid_server_alias() {
+        let mut session = Handshake::new("Other_7").unwrap();
+        session.client_hello().unwrap();
+        session.receive(SELECTION).unwrap();
+        assert_eq!(session.receive(ALLOW).unwrap().unwrap(), [0x08]);
+        assert_eq!(session.receive(&[0x09]), Ok(None));
+        assert_eq!(session.profile().unwrap().username, "Radio");
     }
 }

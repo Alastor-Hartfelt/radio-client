@@ -260,6 +260,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_direct_starts_with_the_requested_no_auth_name() {
+        let mut client = DirectPlay::new_live("Test_42").unwrap();
+        assert_eq!(
+            client.begin().unwrap(),
+            b"\x01\x02\x00\x01\x00\x05\x00\x01\x03\x08\x05Radio\x04test\x00\x07Test_42"
+        );
+        let offer = b"\x02\x00\x05\x03\x08\x07Fixture\x04test\x00\x00\x00\x00";
+        assert_eq!(
+            client.receive(offer).unwrap(),
+            [b"\x04\x07Test_42\x00\x00\x00\x00\x00\x00".to_vec()]
+        );
+    }
+
+    #[test]
     fn direct_input_is_unframed_and_only_available_to_live_play() {
         let state = PlayerInput::from_mask(0x21).unwrap();
         let mut live = DirectPlay::new_live("Radio").unwrap();

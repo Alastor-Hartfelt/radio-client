@@ -76,7 +76,7 @@ mod tests {
         let mut fixture = DirectEaglerFixture::new("Radio").unwrap();
         assert_eq!(
             fixture.first_message().unwrap(),
-            b"\x01\x02\x00\x01\x00\x05\x00\x01\x03\x08\x05Radio\x04test\x00\x00"
+            b"\x01\x02\x00\x01\x00\x05\x00\x01\x03\x08\x05Radio\x04test\x00\x05Radio"
         );
         let offer = b"\x02\x00\x05\x03\x08\x07Fixture\x04test\x00\x00\x00\x00";
         assert_eq!(
