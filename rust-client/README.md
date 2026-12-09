@@ -35,6 +35,13 @@ read-only output. Chromium rejects scripted or duplicate clicks, distinguishes
 an empty rejection, and hides the result on close. There is no pickup,
 general recipe-book support, or live-server crafting claim.
 
+Terrain vertices are cached by authoritative terrain and lighting revisions.
+Entity-only and placement-marker changes reuse that terrain mesh, although the
+preview still uploads the combined vertex buffer. A separate synthetic entity
+probe checks interpolated positions, immediate teleports and removals.
+Targeting continues to use authoritative positions. Neither hardware frame-rate
+improvements nor real-server animation compatibility have been measured.
+
 The direct Play probe can also upload and replace its mesh through a WebGPU
 backend, including clearing the canvas when a chunk unloads. Pinned CI checks the
 Rust/Wasm callback handoff, JavaScript device lifecycle with a mock, and startup
