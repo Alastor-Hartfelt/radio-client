@@ -415,14 +415,14 @@ mod tests {
             ),
             (
                 PlacementIntent {
-                    expected_state: 2,
+                    expected_state: 7, // Polished andesite remains unsupported.
                     ..INTENT
                 },
                 PlacementObserverError::InvalidExpectedState,
             ),
             (
                 PlacementIntent {
-                    expected_state: 0x8002,
+                    expected_state: 0x8007,
                     ..INTENT
                 },
                 PlacementObserverError::InvalidExpectedState,

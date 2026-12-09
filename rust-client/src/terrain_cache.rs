@@ -394,7 +394,7 @@ mod tests {
             0x8000 | 9,
             0x8000 | 13_398,
             0xffff,
-            0x1_8002,
+            0x1_8007,
         ] {
             let mut foreign = decoded([1, 0], 1);
             foreign.world.set_block(16, -16, 0, state);
@@ -462,6 +462,8 @@ mod tests {
     #[test]
     fn late_invalid_updates_do_not_change_any_cells_or_metadata() {
         use crate::block_registry::{BLOCK_STATE_ID_LIMIT, STONE};
+        // Verified registry identity, deliberately not in the preview mapper.
+        const UNSUPPORTED: u32 = 7; // Polished andesite in Java 26.2.
         let mut cache = TerrainCache::new(1).unwrap();
         cache.insert(decoded([0, 0], 0)).unwrap();
         let original = cache.column([0, 0]);
@@ -469,10 +471,10 @@ mod tests {
         let other = [15, -16, 15];
         for (second, expected) in [
             (
-                (other, 2),
+                (other, UNSUPPORTED),
                 TerrainCacheError::UnmappedBlockState {
                     position: other,
-                    state: 2,
+                    state: UNSUPPORTED,
                 },
             ),
             (
@@ -501,10 +503,10 @@ mod tests {
                 },
             ),
             (
-                ([16, -16, 0], 2),
+                ([16, -16, 0], UNSUPPORTED),
                 TerrainCacheError::UnmappedBlockState {
                     position: [16, -16, 0],
-                    state: 2,
+                    state: UNSUPPORTED,
                 },
             ),
         ] {
