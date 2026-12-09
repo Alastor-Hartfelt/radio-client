@@ -2649,6 +2649,118 @@ mod tests {
         assert!(legacy.fixture_craft().snapshot().is_none());
     }
 
+
+    fn direct_close_test_packet(state: &mut OfflineSession, id: i32, body: &[u8]) -> Vec<u8> {
+        state.step_direct_packet(Packet { id, payload: body.to_vec() }).unwrap()
+    }
+
+    fn fixture_table_for_close(id: u8, confirm: bool) -> (OfflineSession, BlockHit) {
+        let (mut state, hit) = fixture_table_test_setup();
+        mining_inventory(&mut state, false);
+        state.encode_fixture_table_use(hit, 5310).unwrap();
+        direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+        direct_close_test_packet(&mut state, CLIENTBOUND_OPEN_SCREEN, &table_menu_open_fields(id));
+        direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+            &table_menu_stock(id, 1, false, false));
+        state.fill_fixture_recipe().unwrap();
+        direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+            &table_menu_stock(id, 2, true, false));
+        state.pickup_fixture_craft_output().unwrap();
+        if confirm {
+            direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+                &table_menu_stock(id, 3, false, true));
+        }
+        (state, hit)
+    }
+
+    #[test]
+    fn fixture_table_owner_server_close_is_silent_and_preserves_same_play_world() {
+        use crate::fixture_craft::FixtureCraftCloseProof::{None as NoProof, OwnerClosedAfterConfirmedPickup};
+        const MENU: u8 = 100;
+        let (mut state, hit) = fixture_table_for_close(MENU, true);
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::PickupConfirmed);
+        assert_eq!(state.fixture_craft().close_proof(), NoProof);
+        let entry = state.play_entry().unwrap();
+        let (dimension, layout, position) = (entry.dimension.clone(), entry.layout, entry.position);
+        let revision = state.position_revision();
+        let hotbar = state.hotbar();
+        let previous_scene = state.take_scene_updates();
+        assert!(previous_scene.is_empty());
+
+        assert!(direct_close_test_packet(&mut state, 0, &[]).is_empty());
+        assert!(direct_close_test_packet(&mut state, 0x11, &[MENU]).is_empty());
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::PickupConfirmed);
+        assert_eq!(state.fixture_craft().close_proof(), NoProof);
+        assert!(direct_close_test_packet(&mut state, 0, &[]).is_empty());
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::Closed);
+        assert_eq!(state.fixture_craft().close_proof(), OwnerClosedAfterConfirmedPickup);
+        assert!(state.fixture_craft().snapshot().is_none());
+        assert!(state.fixture_craft().pickup_cursor().is_none());
+        assert_eq!(state.phase, Phase::Play);
+        assert_eq!(state.play_entry().unwrap().dimension, dimension);
+        assert_eq!(state.play_entry().unwrap().layout, layout);
+        assert_eq!(state.play_entry().unwrap().position, position);
+        assert_eq!(state.position_revision(), revision);
+        assert_eq!(state.hotbar(), hotbar);
+        assert!(state.take_scene_updates().is_empty());
+
+        for (id, body) in [
+            (CLIENTBOUND_CONTAINER_CLOSE, vec![MENU]),
+            (CLIENTBOUND_CONTAINER_CLOSE, vec![1]), // foreign/wrapped ID
+            (inventory_wire::CLIENTBOUND_CONTAINER_CONTENT, table_menu_stock(MENU, 4, false, true)),
+            (inventory_wire::CLIENTBOUND_CONTAINER_CONTENT, table_menu_stock(1, 4, false, true)),
+            (CLIENTBOUND_OPEN_SCREEN, table_menu_open_fields(MENU).to_vec()),
+            (CLIENTBOUND_OPEN_SCREEN, table_menu_open_fields(1).to_vec()),
+        ] {
+            assert!(direct_close_test_packet(&mut state, id, &body).is_empty());
+        }
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::Closed);
+        assert_eq!(state.fixture_craft().close_proof(), OwnerClosedAfterConfirmedPickup);
+        assert!(state.encode_fixture_table_use(hit, 5310).unwrap().is_empty());
+        assert!(state.fill_fixture_recipe().is_err());
+        assert!(state.pickup_fixture_craft_output().is_err());
+
+        let counter = [0, 0, 0, 0, 0x10, 0x20, 0x30, 0x40];
+        let reply = direct_close_test_packet(&mut state, 0x2c, &counter);
+        assert_eq!(reply, [9, 0x1c, 0, 0, 0, 0, 0x10, 0x20, 0x30, 0x40]);
+        let xyz = [1.25, 65.5, -2.5];
+        let movement = state.encode_and_record_movement(Movement {
+            change: MovementChange::Position(xyz),
+            on_ground: true,
+            horizontal_collision: false,
+        }).unwrap();
+        let (body, consumed) = decode_uncompressed_frame(&movement).unwrap();
+        assert_eq!(consumed, movement.len());
+        assert_eq!(body[0], 0x1e);
+        assert_eq!(body[25], 1);
+        assert_eq!(state.play_entry().unwrap().position.unwrap().position, xyz);
+        assert_eq!(state.fixture_craft().close_proof(), OwnerClosedAfterConfirmedPickup);
+    }
+
+    #[test]
+    fn fixture_table_owner_close_without_confirmation_does_not_credit_late_pickup() {
+        use crate::fixture_craft::FixtureCraftCloseProof::{None as NoProof, OwnerClosed};
+        let (mut state, _) = fixture_table_for_close(1, false);
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::PickupPending);
+        assert!(direct_close_test_packet(&mut state, 0x11, &[1]).is_empty());
+        assert_eq!(state.fixture_craft().close_proof(), OwnerClosed);
+        assert!(direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT,
+            &table_menu_stock(1, 3, false, true)).is_empty());
+        assert_eq!(state.fixture_craft().close_proof(), OwnerClosed);
+        assert!(state.fixture_craft().pickup_cursor().is_none());
+
+        for body in [&[2][..], &[1, 0][..]] {
+            let (mut state, _) = fixture_table_for_close(1, true);
+            assert!(direct_close_test_packet(&mut state, 0x11, body).is_empty());
+            assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::NotConfirmed);
+            assert_eq!(state.fixture_craft().close_proof(), NoProof);
+            assert!(direct_close_test_packet(&mut state, 0x11, &[1]).is_empty());
+            assert_eq!(state.fixture_craft().close_proof(), NoProof);
+            assert!(state.fixture_craft().pickup_cursor().is_none());
+            assert_eq!(state.phase, Phase::Play);
+        }
+    }
+
     fn respawn_test_teleport(flags: u32) -> Vec<u8> {
         let mut body = vec![0xac, 2]; // absolute teleport ID 300
         for value in [8.25f64, 64.0, -2.25, 0.25, 0.0, -0.25] {
