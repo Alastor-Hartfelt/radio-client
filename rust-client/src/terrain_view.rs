@@ -162,6 +162,16 @@ pub struct ProjectedColumn {
     pub solid_blocks: usize,
 }
 
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+impl ProjectedColumn {
+    /// Range processed by the column mesher, including sections that project to
+    /// implicit air. This is metadata, not evidence that meshing has run.
+    pub(crate) fn contains_section_y(&self, section_y: i32) -> bool {
+        let offset = i64::from(section_y) - i64::from(self.first_section_y);
+        usize::try_from(offset).is_ok_and(|offset| offset < self.section_count)
+    }
+}
+
 /// Replace one whole column with an opaque preview of a decoded chunk. The
 /// caller supplies the original decoding layout and an explicit material
 /// resolver. Unknown source IDs or invalid coordinates leave World unchanged.
@@ -256,6 +266,23 @@ mod tests {
         chunk_palette::RegistryLimits, geometry::triangles, mesh::mesh_section,
         network_nbt::decode_prefix,
     };
+
+    #[test]
+    fn compiled_range_metadata_includes_implicit_air_not_adjacent_sections() {
+        let empty = ProjectedColumn {
+            first_section_y: -4,
+            section_count: 24,
+            solid_blocks: 0,
+        };
+        assert!(empty.contains_section_y(-4));
+        assert!(empty.contains_section_y(-1));
+        assert!(empty.contains_section_y(19));
+        for y in [i32::MIN, -5, 20, i32::MAX] {
+            assert!(!empty.contains_section_y(y));
+        }
+        let malformed = ProjectedColumn { section_count: 0, ..empty };
+        assert!(!malformed.contains_section_y(-4));
+    }
 
     #[test]
     fn network_palette_preserves_verified_shape_and_wet_bit_without_aliasing_colors() {
