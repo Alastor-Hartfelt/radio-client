@@ -351,6 +351,7 @@ impl LiveProbe {
                 player_status: Default::default(),
                 preview_audio_retired: false,
                 preview_names: None,
+                preview_dimension_loaded: None,
                 sounds: Vec::new(),
                 connected: true,
                 bundle_open: false,

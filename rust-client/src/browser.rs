@@ -12,6 +12,7 @@ use crate::{
     },
     browser_craft::CraftPanel,
     browser_player_presence::PresencePanel,
+    preview_dimension::{DimensionPanel, PreviewDimension},
     preview_player_presence,
     browser_preview_look::{PreviewLook, PreviewLookKind},
     browser_readonly_inventory::ReadonlyInventoryPanel,
@@ -830,6 +831,7 @@ struct FixtureResources {
     craft_pickup: Option<Rc<CraftPanel>>,
     combined_inventory: Option<Rc<ReadonlyInventoryPanel>>,
     presence: Option<Rc<RefCell<PresencePanel>>>,
+    dimension_panel: Option<Rc<RefCell<DimensionPanel>>>,
 }
 
 struct RunningFrame {
@@ -985,6 +987,15 @@ impl LiveFixtureHandle {
         if let Some(panel) = panel { panel.borrow_mut().retire(); }
     }
 
+    pub(crate) fn clear_preview_dimension(&self) {
+        let panel = FRAME.with(|slot| {
+            let slot = slot.borrow();
+            let frame = slot.as_ref().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            frame.fixture.as_ref()?.dimension_panel.clone()
+        });
+        if let Some(panel) = panel { panel.borrow_mut().set(None); }
+    }
+
     pub(crate) fn stop(&self) {
         retire_fixture(&self.0);
     }
@@ -1048,6 +1059,7 @@ fn retire_fixture(owner: &Rc<()>) {
     drop(retired.touch.take());
     let fixture = retired.fixture.take().unwrap();
     if let Some(panel) = fixture.presence.as_ref() { panel.borrow_mut().retire(); }
+    if let Some(panel) = fixture.dimension_panel.as_ref() { panel.borrow_mut().set(None); }
     if let Some(diagnostics) = fixture.preview_jump_diagnostics {
         retire_scoped_preview_jump(&fixture.canvas, &fixture.controls, diagnostics);
     }
@@ -1099,6 +1111,7 @@ pub(crate) struct LiveTerrain {
     pub player_status: StatusSnapshot,
     pub preview_audio_retired: bool,
     pub(crate) preview_names: Option<Vec<(i32, String)>>,
+    pub(crate) preview_dimension_loaded: Option<(u64, PreviewDimension)>,
     pub sounds: Vec<SoundCue>,
     pub connected: bool,
     pub bundle_open: bool,
@@ -1876,6 +1889,12 @@ fn start(
                 .and_then(|section| PresencePanel::mount(&document, section)).map(|p| Rc::new(RefCell::new(p))),
         _ => None,
     };
+    let dimension_panel = match &terrain {
+        Some(TerrainPreview::Live { state, .. }) if readonly_direct_observer
+            && state.borrow().preview_names.is_some() => document.get_element_by_id("local-preview-dimension")
+                .map(|element| Rc::new(RefCell::new(DimensionPanel::new(element)))),
+        _ => None,
+    };
     let mut submitted_presence = Vec::new();
     let mut drawn_presence: Option<(u64, SceneRevisions, Vec<i32>)> = None;
     let mut rendered_lead_x = None;
@@ -1913,6 +1932,7 @@ fn start(
         craft_pickup: None,
         combined_inventory: None,
         presence: presence.clone(),
+        dimension_panel: dimension_panel.clone(),
         canvas: canvas.clone(),
         controls: Rc::clone(&controls),
         mouse_look: preview_look.as_ref().filter(|look| look.kind() == PreviewLookKind::Mouse).cloned(),
