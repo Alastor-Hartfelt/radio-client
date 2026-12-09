@@ -7,18 +7,19 @@ import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 import { WebSocketServer } from 'ws';
 import {
-  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath, netherTerrainPath, masonryTerrainPath, woodTerrainPath, glassTerrainPath, leavesTerrainPath,
+  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath, netherTerrainPath, masonryTerrainPath, woodTerrainPath, glassTerrainPath, leavesTerrainPath, plantsTerrainPath,
 } from './natural-terrain-peer.mjs';
 
 const host = '127.0.0.1';
 const routes = { natural: naturalTerrainPath, ore: oreTerrainPath, nether: netherTerrainPath,
-  masonry: masonryTerrainPath, wood: woodTerrainPath, glass: glassTerrainPath, leaves: leavesTerrainPath };
+  masonry: masonryTerrainPath, wood: woodTerrainPath, glass: glassTerrainPath, leaves: leavesTerrainPath, plants: plantsTerrainPath };
 const selected = Object.keys(routes).filter(key => process.argv.includes('--' + key));
 assert.ok(selected.length <= 1);
 const kind = selected[0] ?? 'natural';
 const ore = kind === 'ore';
 const nether = kind === 'nether';
 const withWitness = kind === 'glass' || kind === 'leaves';
+const plant = kind === 'plants';
 const routePath = routes[kind];
 const js = '/pkg/radio_rust_web.js';
 const wasm = '/pkg/radio_rust_web_bg.wasm';
@@ -80,12 +81,18 @@ function assertMaterialPixels(png) {
             ? { clear: [124, 163, 178], blue: [34, 62, 142], red: [135, 23, 28], tinted: [81, 68, 105] }
             : kind === 'leaves'
               ? { spruce: [32, 81, 68], cherry: [165, 90, 126], oak: [60, 107, 36], pale: [116, 126, 105] }
-              : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
+              : plant
+                ? { grass: [82, 120, 33], fern: [27, 93, 63], bush: [115, 76, 40], poppy: [129, 30, 25] }
+                : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
+  // Crossed faces receive two different directional light levels.
+  const otherPlantFace = { grass: [108, 158, 44], fern: [35, 123, 83],
+    bush: [152, 100, 52], poppy: [170, 39, 33] };
   const hits = Object.fromEntries(Object.keys(expected).map(name => [name, 0]));
   let placeholder = 0;
   for (let i = 0; i < png.data.length; i += 4) {
     for (const [name, rgb] of Object.entries(expected)) {
-      if (rgb.every((v, c) => Math.abs(v - png.data[i + c]) <= 7)) hits[name]++;
+      const matches = variant => variant.every((v, c) => Math.abs(v - png.data[i + c]) <= 7);
+      if (matches(rgb) || (plant && matches(otherPlantFace[name]))) hits[name]++;
     }
     const [r, g, b] = png.data.subarray(i, i + 3);
     if (r > b + 15 && r > 2 * g && b > 2 * g) placeholder++;
@@ -154,8 +161,8 @@ try {
 
   async function center() {
     const expectedAck = peer.teleportAcks + 1;
-    const position = withWitness ? [8.5, 1, 11.5] : naturalCamera.position;
-    peer.sendTeleport({ ...naturalCamera, position });
+    const position = plant ? [8.5, 1, 10.75] : withWitness ? [8.5, 1, 11.5] : naturalCamera.position;
+    peer.sendTeleport({ ...naturalCamera, position, pitch: plant ? 17.5 : naturalCamera.pitch });
     await until(() => peer.teleportAcks === expectedAck, 'camera teleport missing exact position echo');
     const z = position[2].toFixed(3);
     await page.waitForFunction(z => document.querySelector('#game').dataset.camera?.startsWith('8.500,2.620,' + z + ';'),
@@ -189,37 +196,52 @@ try {
     await canvas.click({ button: 'right' });
     await until(() => peer.hits.length === 1, 'exact full cutout cell target not observed');
   }
-  const obstructed = pose => pose.collided && pose.onGround && pose.z >= 8.29 && pose.z < 8.65;
-  if (ore) await page.evaluate(() => resetDomCalls());
-  await walk(obstructed, 'loaded solid wall did not collide');
-  if (ore) {
-    const calls = await page.evaluate(() => readDomCalls());
-    assert.ok(calls.frameWrites >= 3, 'camera movement did not submit enough frames to measure DOM writes');
-    assert.equal(calls.stableWrites, 0, 'camera-only draws must not rewrite unchanged scene diagnostics');
-    assert.equal(calls.bundleReads, 0, 'live RAF must not read an unchanged DOM bundle attribute');
-    console.log('Stable scene DOM operation count over camera-only frames:', calls);
-  }
-  await center();
-  await remesh(peer.clearCenter);
-  const hole = await screenshot();
-  assert.ok(changed(before, hole) > (kind === 'glass' ? 22 : 100), 'authoritative single air block did not render a visible hole');
-  if (withWitness) {
+  if (plant) {
     await canvas.click({ button: 'right' });
-    await until(() => peer.hits.length === 2, 'opaque witness did not become the next target');
-    assert.deepEqual(peer.hits, [7, 6]);
+    await until(() => peer.hits.length === 1, 'narrow plant target missing');
+    await walk(pose => pose.onGround && !pose.collided && pose.z < 7.25, 'plant prevents walking in open space');
+    await center();
+    await remesh(peer.clearCenter);
+    assert.ok(changed(before, await screenshot()) > 32, 'authoritative plant removal did not update pixels');
+    await canvas.click({ button: 'right' });
+    await until(() => peer.hits.length === 2, 'backing solid did not become the next target');
+    assert.deepEqual(peer.hits, [7, 5]);
+  } else {
+    const obstructed = pose => pose.collided && pose.onGround && pose.z >= 8.29 && pose.z < 8.65;
+    if (ore) await page.evaluate(() => resetDomCalls());
+    await walk(obstructed, 'loaded solid wall did not collide');
+    if (ore) {
+      const calls = await page.evaluate(() => readDomCalls());
+      assert.ok(calls.frameWrites >= 3, 'camera movement did not submit enough frames to measure DOM writes');
+      assert.equal(calls.stableWrites, 0, 'camera-only draws must not rewrite unchanged scene diagnostics');
+      assert.equal(calls.bundleReads, 0, 'live RAF must not read an unchanged DOM bundle attribute');
+      console.log('Stable scene DOM operation count over camera-only frames:', calls);
+    }
+    await center();
+    await remesh(peer.clearCenter);
+    const hole = await screenshot();
+    assert.ok(changed(before, hole) > (kind === 'glass' ? 22 : 100), 'authoritative single air block did not render a visible hole');
+    if (withWitness) {
+      await canvas.click({ button: 'right' });
+      await until(() => peer.hits.length === 2, 'opaque witness did not become the next target');
+      assert.deepEqual(peer.hits, [7, 6]);
+    }
+    await walk(obstructed, 'single-cell hole incorrectly permits whole-body passage');
+    await center();
+    await remesh(peer.clearPassage);
+    assert.ok(changed(hole, await screenshot()) > 100, 'authoritative section update did not render the new passage');
+    await walk(pose => pose.onGround && !pose.collided && pose.z < 7.4, 'player did not cross the opened solid lane');
+
   }
-  await walk(obstructed, 'single-cell hole incorrectly permits whole-body passage');
-  await center();
-  await remesh(peer.clearPassage);
-  assert.ok(changed(hole, await screenshot()) > 100, 'authoritative section update did not render the new passage');
-  await walk(pose => pose.onGround && !pose.collided && pose.z < 7.4, 'player did not cross the opened solid lane');
 
   socket.close(1000, 'natural terrain fixture complete');
   await until(() => peer.closed?.code === 1000, 'direct fixture did not close cleanly');
   assert.deepEqual(await page.evaluate(() => globalThis.naturalFixtureResult),
     { ok: 'Synthetic direct EaglerX interactive session completed' });
   assert.deepEqual(errors, []);
-  console.log(ore
+  console.log(plant
+    ? 'Chromium drew four plant proxies, targeted the narrow bush and walked through before removal.'
+    : ore
     ? 'Chromium/WASM verified strict iron and diamond ore pixels for stone and deepslate, collision, and passage after authoritative air updates.'
     : nether
       ? 'Chromium/WASM verified strict netherrack, soul soil, basalt and smooth basalt pixels, collision and authoritative passage.'

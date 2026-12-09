@@ -11,6 +11,7 @@ export const masonryTerrainPath = '/masonry-terrain';
 export const woodTerrainPath = '/wood-terrain';
 export const glassTerrainPath = '/glass-terrain';
 export const leavesTerrainPath = '/leaves-terrain';
+export const plantsTerrainPath = '/plants-terrain';
 export const naturalTerrainUsername = directInteractiveUsername;
 export const naturalCamera = Object.freeze({ position: Object.freeze([8.5, 1, 12.5]), yaw: 180, pitch: 0 });
 // Air, grass, sand, gravel, clay, diorite. Original registry IDs, not renderer colors.
@@ -23,6 +24,7 @@ const woodPalette = [0, 9, 18, 151, 222, 25];
 const glassPalette = [0, 9, 7_112, 7_109, 562, 27_161, 13_249];
 // Native-style distance 1 dry spruce/cherry/oak; dry default pale oak.
 const leavesPalette = [0, 9, 283, 395, 255, 475, 13_249];
+const plantsPalette = [0, 9, 2248, 2249, 2250, 2324, 13_249];
 
 function varint(value) {
   const bytes = [];
@@ -34,7 +36,7 @@ function varint(value) {
 }
 
 export function fixtureNaturalColumn(kind = "natural") {
-  const palette = { natural: naturalPalette, ore: orePalette, nether: netherPalette, masonry: masonryPalette, wood: woodPalette, glass: glassPalette, leaves: leavesPalette }[kind];
+  const palette = { natural: naturalPalette, ore: orePalette, nether: netherPalette, masonry: masonryPalette, wood: woodPalette, glass: glassPalette, leaves: leavesPalette, plants: plantsPalette }[kind];
   assert.ok(palette, "unknown terrain fixture palette");
   const withWitness = kind === 'glass' || kind === 'leaves';
   const longs = Buffer.alloc(2048);
@@ -44,6 +46,10 @@ export function fixtureNaturalColumn(kind = "natural") {
       let word = 0n;
       for (let x = 0; x < 16; x++) {
         const index = y === 0 ? 1
+          : kind === 'plants'
+            ? y !== 1 ? 0
+              : x === 8 && z === 5 ? 6
+              : z === 7 && x >= 4 && x < 12 ? 2 + ((x - 4) >> 1) : 0
           : withWitness && x === 8 && y === 2 && z === 6 ? 6
           : y <= 3 && z === 7 && x >= 4 && x < 12 ? 2 + ((x - 4) >> 1) : 0;
         if (index) ++occupied;
@@ -60,11 +66,11 @@ export function fixtureNaturalColumn(kind = "natural") {
   return Buffer.concat([Buffer.from([0x2d]), Buffer.alloc(9), varint(section.length), section, Buffer.alloc(7)]);
 }
 
-function removeCenter() {
+function removeCenter(plant = false) {
   const body = Buffer.alloc(10);
   body[0] = 0x08;
-  body.writeBigUInt64BE((8n << 38n) | (7n << 12n) | 2n, 1);
-  return body; // Block Update to Air [8,2,7].
+  body.writeBigUInt64BE((8n << 38n) | (7n << 12n) | (plant ? 1n : 2n), 1);
+  return body;
 }
 
 function removeRemaining(withWitness = false) {
@@ -76,23 +82,30 @@ function removeRemaining(withWitness = false) {
 export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
   let stage = 'wall';
   const hits = [];
+  const plant = kind === 'plants';
   const withWitness = kind === 'glass' || kind === 'leaves';
   const peer = createDirectInteractivePeer({
     send, column: () => fixtureNaturalColumn(kind),
-    onPlayMessage: withWitness ? message => {
+    onPlayMessage: (withWitness || plant) ? message => {
       if (message[0] === 0x3f) {
         assert.deepEqual(message, Buffer.from([0x3f, 0]), 'one right-click main-hand swing');
         return true;
       }
       if (message[0] !== 0x42) return false;
-      const expectedZ = stage === 'wall' ? 7 : 6;
+      const expectedZ = stage === 'wall' ? 7 : plant ? 5 : 6;
       assert.equal(message.length, 26);
       assert.equal(message[1], 0);
-      assert.equal(message.readBigUInt64BE(2), (8n << 38n) | (BigInt(expectedZ) << 12n) | 2n);
+      assert.equal(message.readBigUInt64BE(2), (8n << 38n) | (BigInt(expectedZ) << 12n) | (plant ? 1n : 2n));
       assert.equal(message[10], 3, 'a South face must be selected through the frame center');
       assert.ok(Math.abs(message.readFloatBE(11) - 0.5) < 0.001);
-      assert.ok(Math.abs(message.readFloatBE(15) - 0.62) < 0.001);
-      assert.equal(message.readFloatBE(19), 1);
+      if (plant) {
+        const cursorY = 1.62 - (stage === 'wall' ? 2.875 : 4.75) * Math.tan(17.5 * Math.PI / 180);
+        assert.ok(Math.abs(message.readFloatBE(15) - cursorY) < 0.001);
+        assert.equal(message.readFloatBE(19), stage === 'wall' ? 0.875 : 1);
+      } else {
+        assert.ok(Math.abs(message.readFloatBE(15) - 0.62) < 0.001);
+        assert.equal(message.readFloatBE(19), 1);
+      }
       const sequence = hits.length + 1;
       assert.equal(message[25], sequence);
       hits.push(expectedZ);
@@ -101,6 +114,8 @@ export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
     } : null,
     validateMovement({ x, y, z, onGround, collided }) {
       const passage = stage === 'passage';
+      if (plant) return onGround && Math.abs(x - 8.5) < 0.01 && Math.abs(y - 1) < 0.01
+        && z >= 6.29 && z <= 10.76 && (!collided || z < 6.65);
       return onGround && Math.abs(x - 8.5) < 0.01 && Math.abs(y - 1) < 0.01 &&
         z <= 12.51 && z >= (passage ? 6 : 8.29) && (passage || !collided || z < 8.65);
     },
@@ -109,7 +124,7 @@ export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
     hits,
     clearCenter() {
       assert.ok(peer.complete && peer.chunkAcks === 1 && stage === 'wall');
-      peer.sendPlay(removeCenter());
+      peer.sendPlay(removeCenter(plant));
       stage = 'hole';
     },
     clearPassage() {
@@ -179,6 +194,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const expected = Buffer.from('00099b028b03ff01db03c167', 'hex');
     assert.deepEqual(packet.subarray(at - expected.length, at), expected);
     assert.equal(packet.readUInt16BE(at - expected.length - 6), 281);
+  });
+
+  test('dry plant fixture uses exact registry IDs and removes the y=1 plant, not the ground', () => {
+    const packet = fixtureNaturalColumn('plants');
+    const at = packet.length - 7 - 2 - 2048;
+    const expected = Buffer.from('0009c811c911ca119412c167', 'hex');
+    assert.deepEqual(packet.subarray(at - expected.length, at), expected);
+    assert.equal(packet.readUInt16BE(at - expected.length - 6), 265);
+    assert.deepEqual(removeCenter(true), Buffer.from('08000002000000700100', 'hex'));
   });
 
 }
