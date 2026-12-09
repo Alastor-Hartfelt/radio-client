@@ -2330,6 +2330,22 @@ pub fn probe_eagler_local_creative_place(proxy_port: JsValue) -> Result<Promise,
     })
 }
 
+/// One native Survival hotbar selection on the isolated operator page.
+#[wasm_bindgen]
+pub fn probe_eagler_local_survival_hotbar(proxy_port: JsValue) -> Result<Promise, JsValue> {
+    let invalid = || JsValue::from_str("Direct hotbar requires its exact numeric loopback page and separate proxy port");
+    let port = proxy_port.as_f64().filter(|n| (1.0..=65535.0).contains(n) && n.fract() == 0.0)
+        .ok_or_else(invalid)? as u16;
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href")).ok()
+        .and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let url = crate::loopback_fixture::direct_survival_hotbar_target_from_href(&href, port).ok_or_else(invalid)?;
+    local_direct_live(&url, "RadioFixture", DirectFixtureOptions {
+        survival_hotbar: true, readonly_inventory_probe: true, ..Default::default()
+    })
+}
+
 /// A movement-only Direct observer for the exact disposable loopback page.
 #[wasm_bindgen]
 pub fn probe_eagler_local_observe(proxy_port: JsValue) -> Result<Object, JsValue> {
