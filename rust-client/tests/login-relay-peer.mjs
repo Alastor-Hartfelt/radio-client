@@ -70,10 +70,10 @@ function packetBody(frame, threshold) {
   return inflated.buffer;
 }
 
-function handshake(port) {
+function handshake(port, host) {
   const portBytes = Buffer.alloc(2);
   portBytes.writeUInt16BE(port);
-  return Buffer.concat([Buffer.from([0]), protocol776, string('127.0.0.1'), portBytes, Buffer.from([2])]);
+  return Buffer.concat([Buffer.from([0]), protocol776, string(host), portBytes, Buffer.from([2])]);
 }
 
 function loginFinished(profileUuid, wideFrame) {
@@ -122,7 +122,7 @@ export function expectedTrace(mode) {
   return mode === '/invalid-registry' ? config : [...config, 'configuration-finish-ack'];
 }
 
-export function createLoginPeer(mode, port, send) {
+export function createLoginPeer(mode, port, send, host = '127.0.0.1') {
   assert.ok(Object.hasOwn(modes, mode));
   const options = modes[mode];
   const trace = [];
@@ -132,7 +132,7 @@ export function createLoginPeer(mode, port, send) {
   function handle(body) {
     switch (trace.length) {
       case 0:
-        assert.deepEqual(body, handshake(port), 'handshake enters login on protocol 776');
+        assert.deepEqual(body, handshake(port, host), 'handshake enters login on protocol 776');
         trace.push('handshake-776-login');
         break;
       case 1: {

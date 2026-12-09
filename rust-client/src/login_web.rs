@@ -9,8 +9,11 @@ use crate::{
     loopback_fixture::{port as fixture_port, HOST},
     offline_session::{OfflineSession, Phase},
     protocol::MAX_FRAME_BYTES,
+    wisp_v1::{WispClientClose, WispError, WispEvent, WispState, WispTcpStream},
 };
 
+const WISP_FIXTURE_HOST: &str = "radio-fixture.invalid";
+const WISP_FIXTURE_PORT: u16 = 25565;
 const DEADLINE_MS: i32 = 5_000;
 const MESSAGE_LIMIT: usize = MAX_FRAME_BYTES + 3;
 const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
@@ -19,7 +22,20 @@ const FIXTURE_PROFILE: [u8; 16] = [
     0x52, 0x61, 0x64, 0x69, 0x6f, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
 ];
 
+enum Transport {
+    Raw,
+    Wisp {
+        stream: WispTcpStream,
+        pending: Option<Vec<u8>>,
+    },
+}
+
+fn wisp_error(error: WispError) -> JsValue {
+    JsValue::from_str(&format!("invalid Wisp fixture exchange: {error:?}"))
+}
+
 struct Probe {
+    transport: Transport,
     session: OfflineSession,
     socket: WebSocket,
     window: Window,
@@ -44,6 +60,18 @@ impl Probe {
         self.socket.set_onmessage(None);
         self.socket.set_onerror(None);
         self.socket.set_onclose(None);
+        if let Transport::Wisp { stream, .. } = &mut self.transport {
+            if stream.state() == WispState::Open {
+                let reason = if result.is_ok() {
+                    WispClientClose::Voluntary
+                } else {
+                    WispClientClose::NetworkError
+                };
+                if let Ok(close) = stream.close(reason) {
+                    let _ = self.socket.send_with_u8_array(&close);
+                }
+            }
+        }
         // WebSocket close follows previously queued sends, including the Finish ACK.
         let _ = self.socket.close();
         match result {
@@ -74,7 +102,47 @@ impl Probe {
         }
         self.received += size;
         let bytes = Uint8Array::new(&source).to_vec();
-        let mut unread = bytes.as_slice();
+        let tcp_data = match &mut self.transport {
+            Transport::Raw => bytes.as_slice(),
+            Transport::Wisp { stream, pending } => {
+                match stream.receive(&bytes).map_err(wisp_error)? {
+                    WispEvent::Greeting { .. } => {
+                        let connect = stream
+                            .connect(WISP_FIXTURE_HOST, WISP_FIXTURE_PORT)
+                            .map_err(wisp_error)?;
+                        self.socket.send_with_u8_array(&connect)?;
+                        if stream.credits() > 0 {
+                            if let Some(initial) = pending.take() {
+                                let data = stream.send(&initial).map_err(wisp_error)?;
+                                self.socket.send_with_u8_array(&data)?;
+                            }
+                        }
+                        return Ok(false);
+                    }
+                    WispEvent::Credit { .. } => {
+                        if stream.credits() > 0 {
+                            if let Some(initial) = pending.take() {
+                                let data = stream.send(&initial).map_err(wisp_error)?;
+                                self.socket.send_with_u8_array(&data)?;
+                            }
+                        }
+                        return Ok(false);
+                    }
+                    WispEvent::Closed(reason) => {
+                        return Err(JsValue::from_str(&format!(
+                            "Wisp fixture closed before completion: {reason:?}"
+                        )));
+                    }
+                    WispEvent::Data(data) => {
+                        if pending.is_some() {
+                            return Err(JsValue::from_str("Wisp fixture sent data before login"));
+                        }
+                        data
+                    }
+                }
+            }
+        };
+        let mut unread = tcp_data;
         while !unread.is_empty() {
             let step = self.session.step(unread).map_err(|e| {
                 JsValue::from_str(&format!("invalid login fixture exchange: {e:?}"))
@@ -86,7 +154,13 @@ impl Probe {
             }
             unread = &unread[step.consumed..];
             if !step.send.is_empty() {
-                self.socket.send_with_u8_array(&step.send)?;
+                match &mut self.transport {
+                    Transport::Raw => self.socket.send_with_u8_array(&step.send)?,
+                    Transport::Wisp { stream, .. } => {
+                        let data = stream.send(&step.send).map_err(wisp_error)?;
+                        self.socket.send_with_u8_array(&data)?;
+                    }
+                }
             }
             match self.session.phase {
                 Phase::ConfigurationFinished => return Ok(true),
@@ -104,22 +178,50 @@ impl Probe {
 /// Eaglercraft transport, or entering Play. This is a fixture API, not a server list.
 #[wasm_bindgen]
 pub fn probe_local_login(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_login(url, username, false)
+}
+
+/// Test the Wisp v1 transport with a loopback relay and fixed synthetic target.
+/// This does not resolve or connect to a public relay or Minecraft server.
+#[wasm_bindgen]
+pub fn probe_wisp_local_login(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_login(url, username, true)
+}
+
+fn local_login(url: &str, username: &str, wisp: bool) -> Result<Promise, JsValue> {
     let port = fixture_port(url)
         .ok_or_else(|| JsValue::from_str("login fixture requires ws://127.0.0.1:<port>"))?;
     let mut session = OfflineSession::default();
+    let (host, java_port) = if wisp {
+        (WISP_FIXTURE_HOST, WISP_FIXTURE_PORT)
+    } else {
+        (HOST, port)
+    };
     let initial = session
-        .begin(HOST, port, username, FIXTURE_PROFILE)
+        .begin(host, java_port, username, FIXTURE_PROFILE)
         .map_err(|e| JsValue::from_str(&format!("invalid login fixture request: {e:?}")))?;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
     let socket = WebSocket::new(url)?;
     socket.set_binary_type(BinaryType::Arraybuffer);
 
-    let mut initialized = Some((session, initial));
+    let (transport, raw_initial) = if wisp {
+        (
+            Transport::Wisp {
+                stream: WispTcpStream::new(1).map_err(wisp_error)?,
+                pending: Some(initial),
+            },
+            None,
+        )
+    } else {
+        (Transport::Raw, Some(initial))
+    };
+    let mut initialized = Some((session, transport, raw_initial));
     Ok(Promise::new(&mut move |resolve, reject| {
-        let (session, initial) = initialized
+        let (session, transport, initial) = initialized
             .take()
             .expect("Promise initializer executes once");
         let probe = Rc::new(RefCell::new(Probe {
+            transport,
             session,
             socket: socket.clone(),
             window: window.clone(),
@@ -134,9 +236,11 @@ pub fn probe_local_login(url: &str, username: &str) -> Result<Promise, JsValue> 
         let state = Rc::clone(&probe);
         let open = Closure::wrap(Box::new(move |_: Event| {
             let mut state = state.borrow_mut();
-            match state.socket.send_with_u8_array(&initial) {
-                Ok(()) => state.opened = true,
-                Err(e) => state.settle(Err(e)),
+            state.opened = true;
+            if let Some(bytes) = &initial {
+                if let Err(error) = state.socket.send_with_u8_array(bytes) {
+                    state.settle(Err(error));
+                }
             }
         }) as Box<dyn FnMut(Event)>)
         .into_js_value();

@@ -28,10 +28,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(500).end();
   }
 });
+const wispPath = '/synthetic-wisp-v1/';
 const relay = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 server.on('upgrade', (req, socket, head) => {
   const { port } = server.address();
-  if (!loginModes.includes(req.url) || req.headers.origin !== `http://127.0.0.1:${port}`) {
+  if ((!loginModes.includes(req.url) && req.url !== wispPath) || req.headers.origin !== `http://127.0.0.1:${port}`) {
     socket.destroy();
     return;
   }
@@ -41,15 +42,40 @@ server.on('upgrade', (req, socket, head) => {
 const seen = new Map();
 const peerErrors = [];
 relay.on('connection', (ws, req) => {
-  const peer = createLoginPeer(req.url, server.address().port, packet => ws.send(packet));
+  const wisp = req.url === wispPath;
+  const dataHeader = Buffer.from([2, 1, 0, 0, 0]);
+  const peer = createLoginPeer(wisp ? '/compression-mixed' : req.url,
+    wisp ? 25565 : server.address().port,
+    packet => ws.send(wisp ? Buffer.concat([dataHeader, packet]) : packet),
+    wisp ? 'radio-fixture.invalid' : undefined);
+  let connected = false;
+  let ended = false;
+  if (wisp) ws.send(Buffer.from([3, 0, 0, 0, 0, 0, 0, 0, 0]));
   let closed;
   const completion = new Promise(resolve => { closed = resolve; });
-  seen.set(req.url, { trace: peer.trace, completion });
+  seen.set(req.url, { trace: peer.trace, completion, ended: () => ended });
   ws.on('error', error => peerErrors.push(error));
   ws.on('close', closed);
   ws.on('message', (data, binary) => {
     try {
-      peer.receive(data, binary);
+      if (!wisp) {
+        peer.receive(data, binary);
+        return;
+      }
+      assert.ok(binary && data.length >= 5);
+      assert.equal(data.readUInt32LE(1), 1);
+      if (!connected) {
+        assert.deepEqual(data, Buffer.concat([
+          Buffer.from([1, 1, 0, 0, 0, 1, 0xdd, 0x63]), Buffer.from('radio-fixture.invalid'),
+        ]));
+        connected = true;
+        ws.send(Buffer.from([3, 1, 0, 0, 0, 16, 0, 0, 0]));
+      } else if (data[0] === 2 && !ended) {
+        peer.receive(data.subarray(5), true);
+      } else {
+        assert.deepEqual(data, Buffer.from([4, 1, 0, 0, 0, 2]));
+        ended = true;
+      }
     } catch (error) {
       peerErrors.push(error);
       ws.close(1002, 'invalid fixture packet');
@@ -84,6 +110,7 @@ try {
     await bindings.default();
     if (typeof bindings.probe_local_login !== 'function') throw new Error('Missing probe_local_login export');
     globalThis.probeLocalLogin = bindings.probe_local_login;
+    globalThis.probeWispLogin = bindings.probe_wisp_local_login;
   });
 
   for (const mode of loginModes) {
@@ -108,6 +135,16 @@ try {
     else if (mode === '/encryption') assert.match(result.error ?? '', /encrypt|authenticat/i, mode);
     else assert.deepEqual(result, { success: 'Configuration finished (not in play)' }, mode);
   }
+  const wispUrl = origin.replace(/^http:/, 'ws:') + wispPath;
+  const proxied = await timeout(page.evaluate(url => globalThis.probeWispLogin(url, 'RadioFixture'), wispUrl),
+    8000, 'browser Wisp probe timed out');
+  assert.equal(proxied, 'Configuration finished (not in play)');
+  const wispPeer = seen.get(wispPath);
+  await timeout(wispPeer.completion, 3500, 'Wisp fixture did not close');
+  assert.deepEqual(peerErrors, []);
+  assert.equal(wispPeer.ended(), true);
+  assert.deepEqual(wispPeer.trace, expectedTrace('/compression-mixed'));
+  console.log('Chromium/WASM verified Java login through a synthetic Wisp v1 relay with zero-credit startup.');
   assert.deepEqual(pageErrors, [], 'uncaught browser errors');
   console.log('Chromium/WASM passed synthetic protocol-776 login and configuration (compression, split/coalesced frames, explicit failures; no Play).');
 } finally {
