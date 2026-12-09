@@ -1998,6 +1998,10 @@ impl Probe {
                     let hud = document.get_element_by_id("local-door-hud")
                         .ok_or_else(|| JsValue::from_str("local door chat requires the HUD"))?;
                     SystemChatPanel::mount_in(&document, &hud)
+                } else if self.direct_preview_leaving.is_some() {
+                    let notices = document.get_element_by_id("local-preview-notices")
+                        .ok_or_else(|| JsValue::from_str("local preview requires its notices container"))?;
+                    SystemChatPanel::mount_in(&document, &notices)
                 } else {
                     SystemChatPanel::mount(&document)
                 }.map_err(|_| JsValue::from_str("could not mount fixture system chat"))?;
