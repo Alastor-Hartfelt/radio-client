@@ -97,6 +97,8 @@ pub mod entity_target;
 
 pub mod entity_registry;
 
+pub mod entity_combat_wire;
+
 pub mod entity_interaction;
 
 pub mod entity_cache;
