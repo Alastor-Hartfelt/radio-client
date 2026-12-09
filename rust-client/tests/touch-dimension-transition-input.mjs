@@ -2,7 +2,10 @@
 import assert from 'node:assert/strict';
 import { devices } from 'playwright';
 
-export const touchDevice = devices['Pixel 7 landscape'];
+const pixel = devices['Pixel 7 landscape'];
+export const touchDevice = {
+  ...pixel, viewport: { ...pixel.viewport, height: 530 }, screen: { ...pixel.screen, height: 530 },
+};
 
 export async function createTouchTransitionInput(page) {
   const cdp = await page.context().newCDPSession(page);
@@ -22,11 +25,13 @@ export async function createTouchTransitionInput(page) {
       // emulation. Capture only the visible canvas to preserve the real contact.
       const clip = await canvas.evaluate(element => {
         const rect = element.getBoundingClientRect();
-        const x = Math.max(0, Math.ceil(rect.left));
+        const dpad = document.querySelector('.fixture-dpad').getBoundingClientRect();
+        const jump = document.querySelector('#fixture-touch-jump').getBoundingClientRect();
+        const x = Math.max(0, Math.ceil(rect.left), Math.ceil(dpad.right));
         const y = Math.max(0, Math.ceil(rect.top));
         return {
           x, y, scale: 1,
-          width: Math.floor(Math.min(rect.right, visualViewport.width)) - x,
+          width: Math.floor(Math.min(rect.right, visualViewport.width, jump.left)) - x,
           height: Math.floor(Math.min(rect.bottom, visualViewport.height)) - y,
         };
       });
