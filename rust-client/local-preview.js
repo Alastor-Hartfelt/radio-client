@@ -1,5 +1,8 @@
 const join = document.getElementById("local-preview-join");
 const leave = document.getElementById("local-preview-leave");
+const touchPanel = document.getElementById("local-preview-touch");
+const controlHint = document.getElementById("local-preview-controls");
+const keyboardHint = controlHint?.innerHTML;
 const status = document.getElementById("local-preview-status");
 const renderer = document.getElementById("status");
 const canvas = document.getElementById("game");
@@ -40,9 +43,15 @@ function releaseAfterCooldown() {
   }
 }
 
+function showKeyboardHint() {
+  if (touchPanel) touchPanel.hidden = true;
+  if (controlHint && keyboardHint !== undefined) controlHint.innerHTML = keyboardHint;
+}
+
 function finish(current, state, message) {
   if (attempt !== current) return;
   current.observer?.disconnect();
+  showKeyboardHint();
   attempt = undefined;
   retryAt = performance.now() + REJOIN_DELAY_MS;
   refreshControls();
@@ -63,6 +72,10 @@ function inspectFrame(current) {
       !(Number(canvas.dataset.vertices) > 0)) return;
   current.active = true;
   show("active", "Local preview active · WebGL2.");
+  if (touchPanel?.querySelector('[data-mode="readonly-preview"]')) {
+    touchPanel.hidden = false;
+    if (controlHint) controlHint.textContent = "Hold a direction on the touch pad to move. This preview is read-only.";
+  }
   if (document.activeElement === document.body || document.activeElement === join) {
     canvas.focus({preventScroll: true});
   }
@@ -72,6 +85,7 @@ function requestLeave(current, byUser) {
   if (attempt !== current || current.leaveRequested) return;
   current.leaveRequested = true;
   current.userLeave = byUser;
+  showKeyboardHint();
   if (byUser) show("leaving", current.active ? "Leaving the local preview…" : "Canceling Join…");
   refreshControls();
   // During Wasm preparation there is no socket. start() observes leaveRequested
