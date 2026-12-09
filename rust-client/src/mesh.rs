@@ -1,36 +1,281 @@
-use crate::world::{World,AIR,BlockState};
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub struct Face { pub position:[i32;3], pub direction:u8, pub state:BlockState }
-const NORMALS:[[i32;3];6]=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
-/// Initial opaque-block mesher. Transparent blocks require registry metadata.
-pub fn mesh_section(world:&World,section:[i32;3])->Vec<Face>{
-    let mut faces=Vec::new();
-    let [sx,sy,sz]=section;
-    let Some(ox)=sx.checked_mul(16) else {return faces};
-    let Some(oy)=sy.checked_mul(16) else {return faces};
-    let Some(oz)=sz.checked_mul(16) else {return faces};
-    for y in 0..16 { for z in 0..16 { for x in 0..16 {
-        let p=[ox+x,oy+y,oz+z];
-        let state=world.block(p[0],p[1],p[2]);
-        if state==AIR {continue}
-        for (i,n) in NORMALS.iter().enumerate(){
-            let neighbor=match (p[0].checked_add(n[0]),p[1].checked_add(n[1]),p[2].checked_add(n[2])){
-                (Some(x),Some(y),Some(z))=>world.block(x,y,z), _=>AIR
-            };
-            if neighbor==AIR {faces.push(Face{position:p,direction:i as u8,state});}
+use crate::{
+    block_shapes::{lookup_block_shape, ShapeLookup},
+    world::{BlockState, World},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Face {
+    pub position: [i32; 3],
+    pub direction: u8,
+    pub state: BlockState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshFace {
+    pub face: Face,
+    // Local bounds in half-block units. Slab side coverage can be clipped
+    // independently of the height of the underlying block.
+    y: [u8; 2],
+}
+
+impl MeshFace {
+    /// Lighting of an interior slab cut comes from its own cell; boundary
+    /// faces use the adjacent cell if the coordinate is representable.
+    pub fn light_position(self) -> [i32; 3] {
+        let direction = self.face.direction;
+        let position = self.face.position;
+        if (direction == 2 && self.y[1] != 2) || (direction == 3 && self.y[0] != 0) {
+            position
+        } else {
+            NORMALS
+                .get(direction as usize)
+                .and_then(|&normal| adjacent(position, normal))
+                .unwrap_or(position)
         }
-    }}}
+    }
+}
+
+pub trait Quad {
+    fn face(&self) -> Face;
+    fn y_span(&self) -> [f32; 2];
+}
+
+impl Quad for Face {
+    fn face(&self) -> Face {
+        *self
+    }
+    fn y_span(&self) -> [f32; 2] {
+        [0.0, 1.0]
+    }
+}
+
+impl Quad for MeshFace {
+    fn face(&self) -> Face {
+        self.face
+    }
+    fn y_span(&self) -> [f32; 2] {
+        self.y.map(|half| f32::from(half) * 0.5)
+    }
+}
+
+const NORMALS: [[i32; 3]; 6] = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+];
+
+fn adjacent([x, y, z]: [i32; 3], [dx, dy, dz]: [i32; 3]) -> Option<[i32; 3]> {
+    Some([x.checked_add(dx)?, y.checked_add(dy)?, z.checked_add(dz)?])
+}
+
+fn solid_span(state: BlockState) -> Option<[u8; 2]> {
+    match state {
+        // Explicit local full-block preview material IDs, not raw registry IDs.
+        1..=5 => Some([0, 2]),
+        _ => {
+            let ShapeLookup::Solid(shape) = lookup_block_shape(state) else {
+                return None;
+            };
+            // For raw states, only slabs are stored as solids in the preview.
+            // The registry's other full cubes are projected to local IDs first.
+            shape.slab?;
+            Some([
+                (shape.bounds.min()[1] * 2.0) as u8,
+                (shape.bounds.max()[1] * 2.0) as u8,
+            ])
+        }
+    }
+}
+
+fn exposed_span(own: [u8; 2], neighbor: Option<[u8; 2]>, direction: usize) -> Option<[u8; 2]> {
+    let Some(other) = neighbor else {
+        return Some(own);
+    };
+    match direction {
+        // Only a vertical face at the block boundary can meet a neighboring box.
+        2 => (own[1] != 2 || other[0] != 0).then_some(own),
+        3 => (own[0] != 0 || other[1] != 2).then_some(own),
+        _ => {
+            if other[1] <= own[0] || own[1] <= other[0] {
+                Some(own)
+            } else if other[0] <= own[0] && own[1] <= other[1] {
+                None
+            } else if other[0] <= own[0] {
+                Some([other[1], own[1]])
+            } else {
+                // Only full/upper/lower spans exist, so a neighbor cannot
+                // leave two disjoint strips. Revisit this for arbitrary boxes.
+                Some([own[0], other[0]])
+            }
+        }
+    }
+}
+
+/// Mesh only the verified opaque preview set. Adjacent top/bottom/double
+/// slabs participate in occlusion on their occupied half, including across
+/// section and column boundaries. No fluid or transparent surfaces are drawn.
+pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
+    let mut faces = Vec::new();
+    let [sx, sy, sz] = section;
+    let Some(ox) = sx.checked_mul(16) else {
+        return faces;
+    };
+    let Some(oy) = sy.checked_mul(16) else {
+        return faces;
+    };
+    let Some(oz) = sz.checked_mul(16) else {
+        return faces;
+    };
+    for y in 0..16 {
+        for z in 0..16 {
+            for x in 0..16 {
+                let position = [ox + x, oy + y, oz + z];
+                let [px, py, pz] = position;
+                let state = world.block(px, py, pz);
+                let Some(own) = solid_span(state) else {
+                    continue;
+                };
+                for (direction, normal) in NORMALS.into_iter().enumerate() {
+                    let neighbor = adjacent(position, normal)
+                        .and_then(|[nx, ny, nz]| solid_span(world.block(nx, ny, nz)));
+                    if let Some(y) = exposed_span(own, neighbor, direction) {
+                        faces.push(MeshFace {
+                            face: Face {
+                                position,
+                                direction: direction as u8,
+                                state,
+                            },
+                            y,
+                        });
+                    }
+                }
+            }
+        }
+    }
     faces
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn culls_shared_faces(){
-        let mut w=World::default();
-        w.set_block(15,0,0,1);
-        assert_eq!(mesh_section(&w,[0,0,0]).len(),6);
-        w.set_block(16,0,0,1);
-        assert_eq!(mesh_section(&w,[0,0,0]).len(),5);
-        assert_eq!(mesh_section(&w,[1,0,0]).len(),5);
+    use crate::geometry::triangles;
+
+    #[test]
+    fn culls_shared_faces() {
+        let mut w = World::default();
+        w.set_block(15, 0, 0, 1);
+        assert_eq!(mesh_section(&w, [0, 0, 0]).len(), 6);
+        w.set_block(16, 0, 0, 1);
+        assert_eq!(mesh_section(&w, [0, 0, 0]).len(), 5);
+        assert_eq!(mesh_section(&w, [1, 0, 0]).len(), 5);
+    }
+
+    #[test]
+    fn wet_and_dry_slabs_share_solid_bounds_but_retain_raw_state() {
+        for (dry, wet, ymin, ymax) in [
+            (13_333, 13_332, -16.0, -15.5),
+            (13_397, 13_396, -15.5, -15.0),
+            (13_335, 13_334, -16.0, -15.0),
+            (13_401, 13_400, -16.0, -15.0),
+        ] {
+            let mut w = World::default();
+            w.set_block(-1, -16, -1, dry);
+            let dry = triangles(&mesh_section(&w, [-1, -1, -1]));
+            assert_eq!(dry.len(), 36);
+            assert_eq!(
+                dry.iter()
+                    .map(|v| v.position[1])
+                    .fold(f32::INFINITY, f32::min),
+                ymin
+            );
+            assert_eq!(
+                dry.iter()
+                    .map(|v| v.position[1])
+                    .fold(f32::NEG_INFINITY, f32::max),
+                ymax
+            );
+            w.set_block(-1, -16, -1, wet);
+            let wet_vertices = triangles(&mesh_section(&w, [-1, -1, -1]));
+            for (a, b) in dry.iter().zip(&wet_vertices) {
+                assert_eq!(a.position, b.position);
+                assert_eq!(a.normal, b.normal);
+                assert_eq!(b.state, wet);
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_seams_same_half_opposite_half_and_partial_against_full() {
+        let mut w = World::default();
+        w.set_block(-1, 0, 0, 13_333); // oak lower
+        w.set_block(0, 0, 0, 13_398); // stone lower wet
+        assert_eq!(mesh_section(&w, [-1, 0, 0]).len(), 5);
+        assert_eq!(mesh_section(&w, [0, 0, 0]).len(), 5);
+
+        w.set_block(0, 0, 0, 13_397); // stone upper
+        let left = mesh_section(&w, [-1, 0, 0]);
+        let right = mesh_section(&w, [0, 0, 0]);
+        assert_eq!(
+            left.iter()
+                .find(|q| q.face.direction == 0)
+                .unwrap()
+                .y_span(),
+            [0.0, 0.5]
+        );
+        assert_eq!(
+            right
+                .iter()
+                .find(|q| q.face.direction == 1)
+                .unwrap()
+                .y_span(),
+            [0.5, 1.0]
+        );
+
+        w.set_block(0, 0, 0, 5); // full local stone
+        assert_eq!(mesh_section(&w, [-1, 0, 0]).len(), 5);
+        let right = mesh_section(&w, [0, 0, 0]);
+        let seam = *right.iter().find(|q| q.face.direction == 1).unwrap();
+        assert_eq!(seam.y_span(), [0.5, 1.0]);
+        let seam_vertices = triangles(&[seam]);
+        assert!(seam_vertices
+            .iter()
+            .all(|v| v.position[0] == 0.0 && v.position[1] >= 0.5));
+        assert!(seam_vertices.iter().any(|v| v.position[1] == 0.5));
+    }
+
+    #[test]
+    fn vertical_seams_hide_only_touching_boundaries_and_keep_interior_cuts() {
+        let mut w = World::default();
+        w.set_block(0, -1, 0, 13_331); // upper
+        w.set_block(0, 0, 0, 13_333); // lower immediately above
+        assert!(!mesh_section(&w, [0, -1, 0])
+            .iter()
+            .any(|q| q.face.direction == 2));
+        assert!(!mesh_section(&w, [0, 0, 0])
+            .iter()
+            .any(|q| q.face.direction == 3));
+
+        w.set_block(0, -1, 0, 13_333); // interior top now faces an air gap
+        let lower = mesh_section(&w, [0, -1, 0]);
+        let cut = *lower.iter().find(|q| q.face.direction == 2).unwrap();
+        assert_eq!(cut.light_position(), [0, -1, 0]);
+        assert!(triangles(&[cut]).iter().all(|v| v.position[1] == -0.5));
+        let upper = mesh_section(&w, [0, 0, 0]);
+        let floor = *upper.iter().find(|q| q.face.direction == 3).unwrap();
+        assert_eq!(floor.light_position(), [0, -1, 0]);
+    }
+
+    #[test]
+    fn unsupported_values_do_not_draw_or_occlude_verified_solids() {
+        let mut w = World::default();
+        w.set_block(0, 0, 0, 13_402); // unverified smooth stone slab
+        w.set_block(1, 0, 0, 7); // unverified raw state, not a local material
+        w.set_block(2, 0, 0, 13_399);
+        let quads = mesh_section(&w, [0, 0, 0]);
+        assert_eq!(quads.len(), 6);
+        assert!(quads.iter().all(|q| q.face.state == 13_399));
     }
 }

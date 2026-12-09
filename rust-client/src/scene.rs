@@ -48,7 +48,6 @@ pub(crate) fn demo_vertices() -> Vec<f32> {
 
 /// Generates a bounded mesh for one projected column. Each section sees the
 /// same World, so boundaries shared with the next section cull correctly.
-#[cfg(target_arch = "wasm32")]
 pub(crate) fn network_vertices(
     world: &World,
     lighting: Option<&crate::light_cache::LightCache>,
@@ -61,6 +60,9 @@ pub(crate) fn network_vertices(
     if section_count == 0 || section_count > MAX_PREVIEW_SECTIONS {
         return None;
     }
+    if min_y.rem_euclid(16) != 0 {
+        return None;
+    }
     let base_y = min_y.div_euclid(16);
     let mut data = Vec::new();
     for layer in 0..section_count {
@@ -69,21 +71,13 @@ pub(crate) fn network_vertices(
             return None;
         }
         let triangles = geometry::triangles(&faces);
-        for (face, vertices) in faces.iter().zip(triangles.chunks_exact(6)) {
-            let color = match face.state {
-                5 => [0.58, 0.60, 0.64], // stone
-                1 => [0.28, 0.68, 0.34], // grass
-                2 => [0.44, 0.31, 0.22], // dirt
-                _ => [0.75, 0.36, 0.75],
-            };
-            let light = lighting
-                .map(|cache| {
-                    let normal = vertices[0].normal;
-                    let [x, y, z] = std::array::from_fn(|i| face.position[i] + normal[i] as i32);
-                    let sample = cache.light_at(x, y, z);
-                    sample.sky.into_iter().chain(sample.block).max()
-                })
-                .flatten();
+        for (surface, vertices) in faces.iter().zip(triangles.chunks_exact(6)) {
+            let color = network_color(surface.face.state);
+            let light = lighting.and_then(|cache| {
+                let [x, y, z] = surface.light_position();
+                let sample = cache.light_at(x, y, z);
+                sample.sky.into_iter().chain(sample.block).max()
+            });
             // Face-level preview only. No smooth lighting, occlusion, or time-of-day shaping yet.
             let shade = light.map_or(1.0, |level| 0.32 + 0.68 * f32::from(level) / 15.0);
             for vertex in vertices {
@@ -94,6 +88,25 @@ pub(crate) fn network_vertices(
         }
     }
     Some(data)
+}
+
+fn network_color(state: u32) -> [f32; 3] {
+    use crate::block_shapes::{lookup_block_shape, ShapeLookup, ShapeMaterial};
+
+    match state {
+        5 => [0.58, 0.60, 0.64], // stone
+        1 => [0.28, 0.68, 0.34], // grass
+        2 => [0.44, 0.31, 0.22], // dirt
+        _ => match lookup_block_shape(state) {
+            ShapeLookup::Solid(shape) if shape.material == ShapeMaterial::OakSlab => {
+                [0.69, 0.48, 0.23]
+            }
+            ShapeLookup::Solid(shape) if shape.material == ShapeMaterial::StoneSlab => {
+                [0.50, 0.62, 0.72]
+            }
+            _ => [0.75, 0.36, 0.75],
+        },
+    }
 }
 
 /// Column-major affine transform matching `Camera::view` (positive depth).
@@ -158,5 +171,24 @@ mod tests {
                 assert!((actual - expected[j]).abs() < 0.00001);
             }
         }
+    }
+
+    #[test]
+    fn network_vertex_stream_keeps_slab_cuts_and_distinct_preview_colors() {
+        let mut world = World::default();
+        world.set_block(2, 0, 2, 13_333);
+        world.set_block(4, 0, 2, 13_397);
+        let vertices = network_vertices(&world, None, [0, 0], 0, 1).unwrap();
+        assert_eq!(vertices.len(), 2 * 6 * 6 * 9);
+        let contains = |color: [f32; 3], y: f32, normal_y: f32| {
+            vertices
+                .chunks_exact(9)
+                .any(|v| v[1] == y && v[4] == normal_y && v[6..9] == color)
+        };
+        assert!(contains([0.69, 0.48, 0.23], 0.5, 1.0));
+        assert!(contains([0.50, 0.62, 0.72], 0.5, -1.0));
+        assert!(!contains([0.69, 0.48, 0.23], 1.0, 1.0));
+        assert!(network_vertices(&world, None, [0, 0], 0, 9).is_none());
+        assert!(network_vertices(&world, None, [0, 0], 1, 1).is_none());
     }
 }
