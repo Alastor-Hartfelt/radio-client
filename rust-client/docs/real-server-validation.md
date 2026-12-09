@@ -9,6 +9,12 @@ Normal CI tests use independently authored peers bound to 127.0.0.1. They do not
 
 If the only available backend is Serverplex, identify and get authorization for a dedicated staging endpoint first. A 1.21.11 backend is not itself a 26.2 validation. Do not modify a production world, connector, Radio branch, or Vercel alias for testing.
 
+## Separate transport smoke from playability
+
+Start with a configuration or first-column smoke test through the selected transport. A successful configuration proves only that the offline login and configuration exchange completed. The first-column probe closes once it can render one recognized world column; moving afterward is local and does not prove the server accepted movement. The current interactive fixture also has a short safety timeout, so it cannot stand in for the five-minute acceptance test below.
+
+A pass through Wisp does not verify Direct EaglerX. Keep the two results separate and record the first unsupported packet or block state by numeric ID if a check stops. Never relax the normal protocol checks just to make a smoke result pass. A placeholder-render test, if explicitly requested, is separate from block-for-block accuracy.
+
 ## Evidence to collect
 
 Record the exact Rust commit, test account type (never credentials), transport and verified protocol number. Use a disposable world. Restrict logs to packet type, size, and actionable errors, not chat, cookies or credentials.
