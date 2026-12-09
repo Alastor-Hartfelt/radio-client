@@ -1,3 +1,4 @@
+pub mod protocol;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(start)]
