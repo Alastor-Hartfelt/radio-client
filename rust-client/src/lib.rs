@@ -53,3 +53,5 @@ pub mod chunk_wire;
 pub mod eagler_v5;
 
 pub mod network_chunk;
+
+pub mod eagler_config_fixture;
