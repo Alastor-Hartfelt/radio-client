@@ -266,6 +266,7 @@ try {
   // suffix is still allocated but must not be drawn or uploaded again.
   const emptyStart = (await uploads()).length;
   const occupiedVertices = Number(await canvas.getAttribute('data-vertices'));
+  const currentPrefixBytes = occupiedVertices * 9 * 4 - suffixBytes;
   await barrier(Buffer.from([0]), remove(target), remove(other), Buffer.from([0]));
   await until(async () => {
     if (Number(await canvas.getAttribute('data-entities')) !== 0) return false;
@@ -286,7 +287,7 @@ try {
   }, 'regrown suffix displays only the current actor');
   assert.equal(Number(await canvas.getAttribute('data-vertices')), occupiedVertices - 7 * 36);
   assert.deepEqual((await uploads()).slice(regrowStart), [
-    { kind: 'suffix', offset: prefixBytes, bytes: suffixBytes / 2 },
+    { kind: 'suffix', offset: currentPrefixBytes, bytes: suffixBytes / 2 },
   ], 'regrowing within the retained buffer must upload just one current proxy');
 
   await canvas.focus();
