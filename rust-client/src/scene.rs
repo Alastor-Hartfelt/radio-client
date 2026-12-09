@@ -90,6 +90,9 @@ pub(crate) fn network_vertices(
     Some(data)
 }
 
+/// Deliberately unmistakable missing-preview marker, not an inferred texture.
+const UNVERIFIED_PREVIEW_COLOR: [f32; 3] = [0.90, 0.20, 0.72];
+
 fn network_color(state: u32) -> [f32; 3] {
     use crate::block_shapes::{lookup_block_shape, ShapeLookup, ShapeMaterial};
 
@@ -97,6 +100,7 @@ fn network_color(state: u32) -> [f32; 3] {
         5 => [0.58, 0.60, 0.64], // stone
         1 => [0.28, 0.68, 0.34], // grass
         2 => [0.44, 0.31, 0.22], // dirt
+        _ if crate::terrain_view::unverified_raw_state(state).is_some() => UNVERIFIED_PREVIEW_COLOR,
         _ => match lookup_block_shape(state) {
             ShapeLookup::Solid(shape) if shape.material == ShapeMaterial::OakSlab => {
                 [0.69, 0.48, 0.23]
@@ -190,5 +194,27 @@ mod tests {
         assert!(!contains([0.69, 0.48, 0.23], 1.0, 1.0));
         assert!(network_vertices(&world, None, [0, 0], 0, 9).is_none());
         assert!(network_vertices(&world, None, [0, 0], 1, 1).is_none());
+    }
+
+    #[test]
+    fn network_vertex_stream_keeps_placeholder_identifiable_without_changing_palette() {
+        let mut world = World::default();
+        world.set_block(2, 0, 2, 2); // local soil, not raw 26.2 state 2
+        world.set_block(4, 0, 2, 0x8000 | 2); // tagged raw state 2
+        world.set_block(6, 0, 2, 0x8000 | 1); // erroneous tag of known stone
+        let vertices = network_vertices(&world, None, [0, 0], 0, 1).unwrap();
+        assert_eq!(vertices.len(), 2 * 6 * 6 * 9);
+        let inspect = |xmin: f32, color: [f32; 3]| {
+            let matching = vertices
+                .chunks_exact(9)
+                .filter(|v| v[0] >= xmin && v[0] <= xmin + 1.0)
+                .collect::<Vec<_>>();
+            assert_eq!(matching.len(), 36);
+            assert!(matching.iter().all(|v| v[6..9] == color));
+            assert!(matching.iter().any(|v| v[1] == 0.0));
+            assert!(matching.iter().any(|v| v[1] == 1.0));
+        };
+        inspect(2.0, [0.44, 0.31, 0.22]);
+        inspect(4.0, UNVERIFIED_PREVIEW_COLOR);
     }
 }

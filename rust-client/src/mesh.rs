@@ -1,5 +1,6 @@
 use crate::{
     block_shapes::{lookup_block_shape, ShapeLookup},
+    terrain_view::unverified_raw_state,
     world::{BlockState, World},
 };
 
@@ -75,6 +76,9 @@ fn solid_span(state: BlockState) -> Option<[u8; 2]> {
     match state {
         // Explicit local full-block preview material IDs, not raw registry IDs.
         1..=5 => Some([0, 2]),
+        // Explicit fallback storage policy, not a declaration about the raw
+        // Minecraft state's real collision shape, opacity, or materials.
+        _ if unverified_raw_state(state).is_some() => Some([0, 2]),
         _ => {
             let ShapeLookup::Solid(shape) = lookup_block_shape(state) else {
                 return None;
@@ -114,9 +118,11 @@ fn exposed_span(own: [u8; 2], neighbor: Option<[u8; 2]>, direction: usize) -> Op
     }
 }
 
-/// Mesh only the verified opaque preview set. Adjacent top/bottom/double
-/// slabs participate in occlusion on their occupied half, including across
-/// section and column boundaries. No fluid or transparent surfaces are drawn.
+/// Mesh verified solid preview values and explicitly tagged fallback cubes.
+/// Adjacent top/bottom/double slabs occlude only their occupied halves,
+/// including across section and column boundaries. A tagged fallback cube
+/// occludes as a complete solid only for this preview. No fluids, textures,
+/// or real unverified block shapes are drawn.
 pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
     let mut faces = Vec::new();
     let [sx, sy, sz] = section;
@@ -277,5 +283,55 @@ mod tests {
         let quads = mesh_section(&w, [0, 0, 0]);
         assert_eq!(quads.len(), 6);
         assert!(quads.iter().all(|q| q.face.state == 13_399));
+    }
+
+    #[test]
+    fn tagged_unverified_cube_clips_against_verified_slab_across_column_boundary() {
+        let mut w = World::default();
+        let placeholder = 0x8000 | 2;
+        w.set_block(-1, -16, 0, placeholder);
+        w.set_block(0, -16, 0, 13_398); // verified wet bottom stone slab
+        let left = mesh_section(&w, [-1, -1, 0]);
+        let right = mesh_section(&w, [0, -1, 0]);
+        assert_eq!((left.len(), right.len()), (6, 5));
+        assert!(left.iter().all(|q| q.face.state == placeholder));
+        assert!(!right.iter().any(|q| q.face.direction == 1));
+        let seam = *left.iter().find(|q| q.face.direction == 0).unwrap();
+        assert_eq!(seam.y_span(), [0.5, 1.0]);
+        assert!(triangles(&[seam])
+            .iter()
+            .all(|v| { v.position[0] == 0.0 && (-15.5..=-15.0).contains(&v.position[1]) }));
+        // Two explicit conservative solids cull their interface fully.
+        w.set_block(0, -16, 0, 5);
+        assert_eq!(mesh_section(&w, [-1, -1, 0]).len(), 5);
+        assert_eq!(mesh_section(&w, [0, -1, 0]).len(), 5);
+    }
+
+    #[test]
+    fn invalid_or_mistagged_storage_never_creates_placeholder_geometry() {
+        let mut w = World::default();
+        for (x, state) in [
+            0,
+            7,
+            13_402,
+            0x8000,
+            0x8001,
+            0x8000 | 13_333,
+            0x8000 | 15_292,
+            0x8000 | 32_366,
+            0x1_8002,
+            u32::MAX,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            w.set_block(x as i32, 0, 0, state);
+        }
+        assert!(mesh_section(&w, [0, 0, 0]).is_empty());
+        // Registry maximum remains a valid *unverified* state when tagged.
+        w.set_block(12, 0, 0, 0x8000 | 32_365);
+        let faces = mesh_section(&w, [0, 0, 0]);
+        assert_eq!(faces.len(), 6);
+        assert!(faces.iter().all(|q| q.face.state == (0x8000 | 32_365)));
     }
 }
