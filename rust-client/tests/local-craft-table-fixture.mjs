@@ -19,9 +19,12 @@ const wrongArg = process.argv.find(value => value.startsWith('--wrong-contents='
 const wrongContents = wrongArg?.slice('--wrong-contents='.length);
 assert.ok([undefined, 'before', 'after'].includes(wrongContents));
 const duplicateScreen = process.argv.includes('--duplicate-screen');
-assert.ok([unsolicited, Boolean(wrongContents), duplicateScreen].filter(Boolean).length <= 1,
-  'choose one independent negative scenario');
-const failsProof = unsolicited || Boolean(wrongContents) || duplicateScreen;
+const closeMode = process.argv.find(value => value.startsWith('--close='))?.slice('--close='.length);
+assert.ok([undefined, 'ready', 'confirmed', 'no-fresh-motion', 'foreign'].includes(closeMode));
+assert.ok([unsolicited, Boolean(wrongContents), duplicateScreen, Boolean(closeMode)].filter(Boolean).length <= 1,
+  'choose one independent scenario');
+const failsProof = unsolicited || Boolean(wrongContents) || duplicateScreen ||
+  (Boolean(closeMode) && closeMode !== 'confirmed');
 const wrongId = menuId === 2 ? 3 : 2;
 const mime = new Map([
   [html, 'text/html'],
@@ -188,12 +191,12 @@ try {
   'trusted Local Craft Join did not reach expected Play terrain');
   assert.deepEqual(session.peer.trace, expectedDirectInteractiveTrace());
 
-  async function fence() {
+  async function fence({ earlierMotion = false } = {}) {
     const count = session.peer.keepAliveReplies + 1;
     const marker = session.raw.length;
     session.peer.keepAlive();
     await until(() => session.peer.keepAliveReplies === count, 'signed fixture Play heartbeat missing');
-    assert.deepEqual(session.raw.slice(marker).map(packet => packet[0]), [0x1c]);
+    assert.deepEqual(session.raw.slice(marker).map(packet => packet[0]).filter(id => !earlierMotion || id !== 0x1f), [0x1c]);
   }
   async function aim(x) {
     const echoes = session.peer.teleportAcks + 1;
@@ -209,6 +212,85 @@ try {
     assert.equal(await pickup.count() === 0 || await pickup.isDisabled(), true);
   }
   const state = name => until(async () => await panel.getAttribute('data-state') === name, `missing resulting fixture menu state ${name}`);
+  const focused = locator => locator.evaluate(element => document.hasFocus() && document.activeElement === element);
+  const floorZ = async () => Number((await canvas.getAttribute('data-camera'))?.split(';')[0].split(',')[2]);
+  async function inputFrames() {
+    const done = await page.evaluate(() => new Promise(resolve => {
+      let frame;
+      let remaining = 6;
+      const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 2000);
+      const tick = () => {
+        if (--remaining === 0) { clearTimeout(timeout); resolve(true); }
+        else frame = requestAnimationFrame(tick);
+      };
+      frame = requestAnimationFrame(tick);
+    }));
+    assert.ok(done, 'real browser input frames did not run');
+  }
+  async function testClose({ wasConfirmed, fresh }) {
+    // Only an actual server Close may retire the authoritative controls.
+    // Keep a reference to an old DOM owner to probe stale callbacks.
+    const oldButton = await fillButton.elementHandle();
+    assert.ok(oldButton);
+    if (wasConfirmed) await canvas.focus();
+    else {
+      await fillButton.focus();
+      assert.equal(await focused(fillButton), true, 'confirm real panel focus before authoritative retirement');
+      await panel.dispatchEvent('close');
+      await page.keyboard.press('Escape');
+      await fence();
+      await state('ready');
+      assert.equal(await focused(fillButton), true, 'forged DOM close and Escape cannot retire the server menu');
+    }
+
+    const initialMotion = session.peer.movement.length;
+    await page.keyboard.down('w');
+    try {
+      if (wasConfirmed) {
+        await until(() => session.peer.movement.slice(initialMotion).some(pose => pose.z < 11.94),
+          'trusted W did not demonstrate pre-close movement');
+      } else {
+        await inputFrames();
+        await fence();
+        assert.equal(session.peer.movement.length, initialMotion, 'panel-focused W must not drive the canvas');
+      }
+      session.peer.sendPlay(Buffer.from([0x11, menuId]));
+      await until(async () => await panel.count() === 0 && await focused(canvas), 'exact server Close did not retire its panel and restore canvas focus');
+      await inputFrames();
+      await fence({ earlierMotion: wasConfirmed });
+      const settledPose = await floorZ();
+      const marker = session.peer.movement.length;
+      await canvas.evaluate(element => element.addEventListener('keydown', event => {
+        globalThis.afterMenuHeldRepeat = [event.code, event.isTrusted, event.repeat];
+      }, { once: true, capture: true }));
+      await page.keyboard.down('w'); // Native repeat, not release and new press.
+      assert.deepEqual(await page.evaluate(() => afterMenuHeldRepeat), ['KeyW', true, true]);
+      await inputFrames();
+      await fence();
+      assert.equal(session.peer.movement.length, marker, 'held key cannot replay after server Close');
+      assert.equal(await floorZ(), settledPose, 'held key cannot move the visible camera after server Close');
+    } finally { await page.keyboard.up('w'); }
+
+    assert.equal(await oldButton.evaluate(element => {
+      element.click();
+      return element.isConnected;
+    }), false, 'old control detached and unable to send');
+    await oldButton.dispose();
+    session.peer.sendPlay(snapshot(4, 'initial')); // Late assigned ID.
+    session.peer.sendPlay(snapshot(5, 'taken', wrongId)); // Late forged proof on different ID.
+    await fence();
+    assert.equal(await panel.count(), 0, 'late Contents may not remount retired controls');
+    assert.equal(await cursor.count(), 0, 'late Contents may not disclose stale carried proof');
+    if (fresh) {
+      const marker = session.peer.movement.length;
+      const before = await floorZ();
+      await page.keyboard.down('w');
+      try {
+        await until(() => session.peer.movement.slice(marker).some(pose => pose.z < before - 0.055),
+          'fresh W did not move on the same socket after exact server Close');
+      } finally { await page.keyboard.up('w'); }
+    }
+  }
   async function tablePixels() {
     const { data } = PNG.sync.read(await canvas.screenshot({ timeout: 3500 }));
     let orange = 0;
@@ -283,7 +365,22 @@ try {
     } else {
       session.peer.sendPlay(snapshot(1, 'initial'));
       await state('ready');
-      if (duplicateScreen) {
+      if (closeMode === 'ready') {
+        await testClose({ wasConfirmed: false, fresh: true });
+        assert.deepEqual(session.requests, ['table']);
+      } else if (closeMode === 'foreign') {
+        await fillButton.focus();
+        assert.equal(await focused(fillButton), true);
+        session.peer.sendPlay(Buffer.from([0x11, wrongId]));
+        await fence();
+        await assertNoCraft();
+        assert.equal(await panel.count(), 1, 'foreign Close cannot trigger authoritative retirement');
+        assert.equal(await focused(canvas), false, 'foreign Close cannot steal focus to the canvas');
+        session.peer.sendPlay(snapshot(2, 'initial'));
+        await fence();
+        await assertNoCraft();
+        assert.deepEqual(session.requests, ['table']);
+      } else if (duplicateScreen) {
         session.openScreen(); // Same exact valid ID is still a second authorization attempt.
         session.peer.sendPlay(snapshot(2, 'initial'));
         await fence();
@@ -315,6 +412,9 @@ try {
           await state('pickup-confirmed');
           assert.match(await cursor.textContent(), /oak planks × 4/);
           await fence();
+          if (closeMode === 'confirmed' || closeMode === 'no-fresh-motion') {
+            await testClose({ wasConfirmed: true, fresh: closeMode === 'confirmed' });
+          }
         }
         assert.deepEqual(session.requests, ['table', 'fill', 'pickup']);
       }
@@ -330,6 +430,7 @@ try {
   const evidence = unsolicited ? 'unsolicited menu inert'
     : wrongContents ? `foreign contents cannot authorize ${wrongContents === 'before' ? 'fill' : 'pickup'}`
     : duplicateScreen ? 'duplicate Open Screen retires authorized controls'
+    : closeMode ? `authoritative Close lifecycle (${closeMode})`
     : 'trusted acquisition, and exact server-confirmed recipe fill and pickup';
   console.log(`Packaged Local Craft menu ${menuId}: ${evidence}.`);
 } finally {
