@@ -1029,6 +1029,7 @@ enum TerrainPreview {
         stair_ascent_enabled: bool,
         creative_break_fixture: bool,
         readonly_direct_observer: bool,
+        readonly_preview_touch: bool,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -1372,6 +1373,7 @@ pub(crate) fn start_live_fixture(
     stair_ascent_enabled: bool,
     creative_break_fixture: bool,
     readonly_direct_observer: bool,
+    readonly_preview_touch: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1424,6 +1426,7 @@ pub(crate) fn start_live_fixture(
                 stair_ascent_enabled,
                 creative_break_fixture,
                 readonly_direct_observer,
+                readonly_preview_touch,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1537,17 +1540,24 @@ fn start(
         matches!(&p.source, TerrainPreview::Live { creative_break_fixture: true, .. }));
     let readonly_direct_observer = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { readonly_direct_observer: true, .. }));
-    if readonly_direct_observer && (touch_enabled || intent_enabled || mining_enabled
-        || aimed_use_only || creative_break_fixture)
+    let readonly_preview_touch = preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { readonly_preview_touch: true, .. }));
+    if (readonly_preview_touch && !readonly_direct_observer)
+        || (readonly_direct_observer && (touch_enabled || intent_enabled || mining_enabled
+            || aimed_use_only || creative_break_fixture))
     {
-        return Err(err("Read-only Direct observer requires keyboard-only controls."));
+        return Err(err("Invalid read-only Direct input configuration."));
     }
     attach_controls(
         &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
         door_touch_enabled, creative_break_fixture, readonly_direct_observer, input_intent.clone(), &mut listeners,
     )?;
 
-    let touch_controls = if door_touch_enabled {
+    let touch_controls = if readonly_preview_touch {
+        let parent = document.get_element_by_id("local-preview-touch")
+            .ok_or_else(|| err("Missing Local Preview touch controls container."))?;
+        Some(TouchControls::mount_readonly_preview(&parent)?)
+    } else if door_touch_enabled {
         let parent = document.get_element_by_id("local-door-touch")
             .ok_or_else(|| err("Missing Local Door touch controls container."))?;
         Some(TouchControls::mount_door(&parent)?)
@@ -1812,18 +1822,39 @@ fn start(
             }
         }
         let observer_focused = readonly_direct_observer && fixture_canvas_active(&document, &canvas);
-        if readonly_direct_observer && !observer_focused {
+        let touch_ready = if readonly_preview_touch {
+            let bounds = canvas.get_bounding_client_rect();
+            let width = browser.inner_width().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
+            let height = browser.inner_height().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
+            let touch_panel_visible = document.get_element_by_id("local-preview-touch")
+                .is_some_and(|panel| panel.client_width() > 0 && panel.client_height() > 0);
+            let visible = touch_panel_visible && canvas.client_width() >= 120 && canvas.client_height() >= 67
+                && bounds.right() > 0.0 && bounds.bottom() > 0.0
+                && bounds.left() < width && bounds.top() < height;
+            observer_focused && motion_ready && visible && matches!(&terrain,
+                Some(TerrainPreview::Live { state, .. }) if {
+                    let live = state.borrow();
+                    !live.bundle_open &&
+                        live.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == live.motion_epoch)
+                })
+        } else {
+            true
+        };
+        if readonly_direct_observer && (!observer_focused || !touch_ready) {
             clear_fixture_controls(&controls);
+            if let Some(input) = &touch_input {
+                input.clear();
+            }
         }
         let dt = (elapsed_ms * 0.001).clamp(0.0, 0.05) as f32;
         let (dx, dy, side, forward, requested_action, selection, jump_held, sneak_held) = {
             let mut controls = controls.borrow_mut();
             let [dx, dy] = controls.input.take_mouse();
             let [touch_dx, touch_dy] = std::mem::take(&mut controls.door_touch_delta);
-            let touch = touch_input.as_ref().map(|input| input.sample());
-            if let Some(sample) = &touch {
+            let touch = touch_input.as_ref().filter(|_| touch_ready).map(|input| input.sample());
+            if touch_input.is_some() {
                 publish_changed(&canvas, "data-touch-active", &mut last_touch_active,
-                    sample.active, bool_attr);
+                    touch.is_some_and(|sample| sample.active), bool_attr);
             }
             let [side, forward] = controls
                 .input
@@ -1965,7 +1996,7 @@ fn start(
         let released_touch_motion = touch_input.is_some() && motion_was_held && !motion_held;
         motion_was_held = motion_held;
         let moved = motion_ready && ((dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0);
-        let trusted_directional_attempt = observer_focused && motion_ready && dt > 0.0 && motion_held;
+        let trusted_directional_attempt = observer_focused && touch_ready && motion_ready && dt > 0.0 && motion_held;
         let mut stepped_up = false;
         if moved {
             camera.look(dx as f32, dy as f32);

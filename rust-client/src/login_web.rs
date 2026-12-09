@@ -1708,6 +1708,7 @@ impl Probe {
                 live.stair_ascent_probe,
                 live.creative_trial.is_some(),
                 self.direct_observation.is_some() || self.direct_preview_leaving.is_some(),
+                false, // enabled only after capability detection is wired
             )?;
             live.renderer = Some(renderer);
             live.started = true;
