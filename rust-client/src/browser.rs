@@ -13,7 +13,7 @@ use crate::{
     browser_craft::CraftPanel,
     browser_readonly_inventory::ReadonlyInventoryPanel,
     browser_system_chat::SystemChatPanel,
-    browser_touch::TouchControls,
+    browser_touch::{TouchControls, TouchInput},
     camera::Camera,
     dimension::DimensionLayout,
     entity_cache::EntitySnapshot,
@@ -343,6 +343,8 @@ struct Controls {
     input: Input,
     fixture_intent: FixtureInputIntent,
     pointer: Option<(i32, i32, i32)>,
+    door_touch_aim: bool,
+    door_touch_delta: [f64; 2],
     click_origin: Option<(i32, i32, i32, FixtureAction)>,
     action: Option<FixtureAction>,
     selection: Option<u8>,
@@ -412,6 +414,8 @@ fn clear_fixture_controls(control: &RefCell<Controls>) -> Option<u8> {
     let mut control = control.borrow_mut();
     control.input.clear();
     control.pointer = None;
+    control.door_touch_aim = false;
+    control.door_touch_delta = [0.0; 2];
     control.click_origin = None;
     control.mining_contact = None;
     control.action = None;
@@ -428,6 +432,7 @@ fn attach_controls(
     jump_enabled: bool,
     mining_enabled: bool,
     aimed_use_only: bool,
+    door_touch_enabled: bool,
     input_intent: Option<SharedInputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
@@ -518,6 +523,23 @@ fn attach_controls(
         canvas,
         "pointerdown",
         move |event: PointerEvent| {
+            if door_touch_enabled && event.pointer_type() == "touch" {
+                // One look contact can coexist with movement controls. The
+                // canvas never turns a touch release into an interaction.
+                if !event.is_trusted() || event.button() != 0 || event.buttons() != 1
+                    || control.borrow().pointer.is_some()
+                    || target.set_pointer_capture(event.pointer_id()).is_err()
+                {
+                    return;
+                }
+                let _ = target.focus();
+                let mut state = control.borrow_mut();
+                state.pointer = Some((event.pointer_id(), event.client_x(), event.client_y()));
+                state.door_touch_aim = true;
+                state.click_origin = None;
+                event.prevent_default();
+                return;
+            }
             if mining_enabled && (!event.is_trusted()
                 || event.pointer_type() != "mouse" || !event.is_primary()
                 || event.button() != 0 || event.buttons() != 1)
@@ -543,6 +565,7 @@ fn attach_controls(
             }
             let mut state = control.borrow_mut();
             state.pointer = Some((event.pointer_id(), event.client_x(), event.client_y()));
+            state.door_touch_aim = false;
             if mining_enabled {
                 state.mining_serial = state.mining_serial.wrapping_add(1);
                 state.mining_contact = Some(state.mining_serial);
@@ -564,17 +587,37 @@ fn attach_controls(
     )?;
 
     let control = controls.clone();
+    let target = canvas.clone();
     listen(
         listeners,
         canvas,
         "pointermove",
         move |event: PointerEvent| {
-            if trusted_pointer_only && (!event.is_trusted() || event.pointer_type() != "mouse") {
+            let door_aim = door_touch_enabled && event.pointer_type() == "touch";
+            if trusted_pointer_only && (!event.is_trusted() || (!door_aim && event.pointer_type() != "mouse")) {
                 return;
             }
             let mut state = control.borrow_mut();
             if let Some((id, x, y)) = state.pointer {
-                if id == event.pointer_id() {
+                if id == event.pointer_id() && state.door_touch_aim == door_aim {
+                    if door_aim {
+                        if event.buttons() != 1 || !target.has_pointer_capture(id) {
+                            state.pointer = None;
+                            state.door_touch_aim = false;
+                            state.door_touch_delta = [0.0; 2];
+                            return;
+                        }
+                        let (nx, ny) = (event.client_x(), event.client_y());
+                        // A fixed per-frame CSS-pixel bound, even if several
+                        // trusted moves arrive before the same RAF.
+                        let dx = f64::from(nx) - f64::from(x);
+                        let dy = f64::from(ny) - f64::from(y);
+                        state.door_touch_delta[0] = (state.door_touch_delta[0] + dx).clamp(-96.0, 96.0);
+                        state.door_touch_delta[1] = (state.door_touch_delta[1] + dy).clamp(-96.0, 96.0);
+                        state.pointer = Some((id, nx, ny));
+                        event.prevent_default();
+                        return;
+                    }
                     if mining_enabled && event.buttons() != 1 {
                         state.pointer = None;
                         state.mining_contact = None;
@@ -615,15 +658,22 @@ fn attach_controls(
     for name in ["pointerup", "pointercancel", "lostpointercapture"] {
         let control = controls.clone();
         listen(listeners, canvas, name, move |event: PointerEvent| {
-            if trusted_pointer_only && (!event.is_trusted() || event.pointer_type() != "mouse") {
+            let door_aim = door_touch_enabled && event.pointer_type() == "touch";
+            if trusted_pointer_only && (!event.is_trusted() || (!door_aim && event.pointer_type() != "mouse")) {
                 return;
             }
             let mut state = control.borrow_mut();
-            if state
-                .pointer
-                .is_some_and(|(id, _, _)| id == event.pointer_id())
+            if state.door_touch_aim == door_aim
+                && state.pointer.is_some_and(|(id, _, _)| id == event.pointer_id())
             {
                 state.pointer = None;
+                state.door_touch_aim = false;
+                if door_aim {
+                    if name != "pointerup" {
+                        state.door_touch_delta = [0.0; 2];
+                    }
+                    return;
+                }
                 state.mining_contact = None;
                 if let Some((_, x, y, action)) = state.click_origin.take() {
                     if name == "pointerup"
@@ -1413,20 +1463,19 @@ fn start(
         matches!(&p.source, TerrainPreview::Live { oak_door_use: true, .. }));
     let aimed_use_only = door_use_enabled || preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { craft_table_use: true, .. }));
+    let touch_enabled = preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { touch_enabled: true, .. }));
+    let door_touch_enabled = door_use_enabled && touch_enabled;
     attach_controls(
         &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
-        input_intent.clone(), &mut listeners,
+        door_touch_enabled, input_intent.clone(), &mut listeners,
     )?;
 
-    let touch_controls = if preview.as_ref().is_some_and(|p| {
-        matches!(
-            p.source,
-            TerrainPreview::Live {
-                touch_enabled: true,
-                ..
-            }
-        )
-    }) {
+    let touch_controls = if door_touch_enabled {
+        let parent = document.get_element_by_id("local-door-touch")
+            .ok_or_else(|| err("Missing Local Door touch controls container."))?;
+        Some(TouchControls::mount_door(&parent)?)
+    } else if touch_enabled {
         let body = document
             .body()
             .ok_or_else(|| err("Missing document body for touch controls."))?;
@@ -1640,6 +1689,21 @@ fn start(
                     // Desktop intent is retained until an actual world reset.
                     input.clear();
                 }
+                if door_touch_enabled {
+                    let pointer = {
+                        let mut input = controls.borrow_mut();
+                        input.door_touch_delta = [0.0; 2];
+                        if input.door_touch_aim {
+                            input.door_touch_aim = false;
+                            input.pointer.take().map(|(id, _, _)| id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(pointer) = pointer {
+                        let _ = canvas.release_pointer_capture(pointer);
+                    }
+                }
                 camera = corrected;
                 refreshed = true;
             }
@@ -1648,6 +1712,7 @@ fn start(
         let (dx, dy, side, forward, requested_action, selection, jump_held, sneak_held) = {
             let mut controls = controls.borrow_mut();
             let [dx, dy] = controls.input.take_mouse();
+            let [touch_dx, touch_dy] = std::mem::take(&mut controls.door_touch_delta);
             let touch = touch_input.as_ref().map(|input| input.sample());
             if let Some(sample) = &touch {
                 publish_changed(&canvas, "data-touch-active", &mut last_touch_active,
@@ -1657,8 +1722,8 @@ fn start(
                 .input
                 .movement_with_touch(touch.as_ref().map_or([0.0; 2], |input| input.movement));
             (
-                dx,
-                dy,
+                dx + touch_dx,
+                dy + touch_dy,
                 side,
                 forward,
                 controls.action.take(),
@@ -1974,11 +2039,13 @@ fn start(
         }) = &mut terrain
         {
             if *craft_table_use || *oak_door_use {
-                if matches!(requested_action, Some(FixtureAction::Use))
-                    && !document.hidden()
-                    && document.has_focus().unwrap_or(false)
+                let touch_use = *oak_door_use && door_touch_enabled
+                    && touch_input.as_ref().is_some_and(TouchInput::take_door_use);
+                let mouse_use = matches!(requested_action, Some(FixtureAction::Use))
                     && document.active_element().is_some_and(|element|
-                        element.is_same_node(Some(canvas.as_ref())))
+                        element.is_same_node(Some(canvas.as_ref())));
+                if (mouse_use || touch_use) && !document.hidden()
+                    && document.has_focus().unwrap_or(false)
                 {
                     let hit = if *oak_door_use {
                         oak_door_target(&state.borrow(), view)
