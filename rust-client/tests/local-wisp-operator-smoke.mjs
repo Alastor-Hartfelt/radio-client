@@ -108,17 +108,27 @@ function classifier(error, evidence) {
   if (['ConnectionRefused', 'ConnectTimedOut', 'HostUnreachable', 'InvalidDestination', 'DestinationBlocked'].includes(close)) {
     return { stage: 'backend-connect', reason: close };
   }
+  if (close === 'Voluntary') return {
+    stage: 'java-exchange', reason: 'backend closed before probe completion', termination: 'upstream-eof',
+  };
   if (close) return { stage: 'java-exchange', reason: 'backend closed before probe completion' };
   const session = /^invalid login fixture exchange: (\w+)/.exec(message)?.[1];
   if (session === 'Login' || session === 'EncryptionRequired') return { stage: 'java-login', reason: session };
+  if (message === 'invalid login fixture exchange: PlayDisconnected') return {
+    stage: 'java-play-disconnect', reason: 'validated Play disconnect; reason not retained',
+    termination: 'validated-protocol-disconnect',
+  };
+  if (message === 'invalid login fixture exchange: ConfigurationDisconnected') return {
+    stage: 'java-configuration', reason: 'ConfigurationDisconnected', termination: 'validated-protocol-disconnect',
+  };
   if (['Configuration', 'ConfigExtra', 'ConfigSafety', 'Catalog', 'Dimension',
-    'ConfigurationDisconnected', 'RequiredResourcePackUnsupported', 'ConfigurationTransferBlocked',
+    'RequiredResourcePackUnsupported', 'ConfigurationTransferBlocked',
     'ConfigurationTermsPending'].includes(session)) {
     return { stage: 'java-configuration', reason: session };
   }
   if (['Play', 'PlayMetadata', 'NetworkChunk', 'MissingBiomeRegistry', 'UnknownDimension',
     'PlayBundle', 'SceneUpdateLimit', 'PlayLiveness'].includes(session)) {
-    return { stage: 'java-play-first-column', reason: session };
+    return { stage: evidence.playRendered ? 'java-play' : 'java-play-first-column', reason: session };
   }
   if (session === 'Framing') return { stage: 'java-exchange', reason: 'invalid Java packet framing' };
   if (message.startsWith('invalid Wisp fixture exchange:')) return { stage: 'wisp-handshake', reason: 'invalid Wisp exchange' };
@@ -265,14 +275,14 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
     let stage = index ? 'fresh-reconnect' : 'observe-first-column';
     let reason = 'did not render a supported non-uniform terrain frame';
     let page;
+    let wrongSocket = false;
+    const transportEvidence = { greeting: false, backendConnected: false, playRendered: false };
     try {
       page = await context.newPage();
-      const transportEvidence = { greeting: false, backendConnected: false };
       const wire = observationWire(transportEvidence);
       let resolveWsClose;
       const closed = new Promise(resolve => { resolveWsClose = resolve; });
       let socketCount = 0;
-      let wrongSocket = false;
       page.on('pageerror', () => { wrongSocket = true; });
       page.on('websocket', socket => {
         if (socket.url() !== relay.url) { wrongSocket = true; return; }
@@ -315,6 +325,7 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
         if (!firstFrame) await timeout();
       }
       if (!firstFrame) throw new Error(reason);
+      transportEvidence.playRendered = true;
       stage = 'observe-transport-scope';
       reason = 'unexpected browser routing or socket count';
       if (socketCount !== 1 || wrongSocket || unexpected()) throw new Error(reason);
@@ -412,6 +423,16 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
         ...(wallCollision ? { wallCollision } : {}),
       });
     } catch {
+      // A peer can disconnect between the processing, movement, and drain
+      // checks. Keep proven terminal variants instead of masking them with
+      // the current wait stage; never print the reason/payload itself.
+      if (page && !wrongSocket && !unexpected()) {
+        const result = await within(page.evaluate(() => globalThis.radioObserve?.state), 400).catch(() => null);
+        if (result?.settled && result.error) {
+          const ending = classifier(result.error, transportEvidence);
+          if (ending.termination) return { ok: false, ...ending, observations };
+        }
+      }
       return { ok: false, stage, reason, observations };
     } finally {
       await page?.close();

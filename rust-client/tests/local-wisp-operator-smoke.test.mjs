@@ -110,7 +110,20 @@ test('synthetic backend closing before login makes CLI exit 1 with a bounded fai
     assert.equal(accepted, 1);
   });
 
-async function liveSyntheticTcp(t, { closeEarly = false, soak = false } = {}) {
+// A disposable marker to prove that neither valid nor bad components leak.
+const privateDisconnectReason = 'Synthetic secret reason for disconnect';
+function playDisconnect(kind) {
+  const literal = Buffer.from(privateDisconnectReason, 'ascii');
+  const len = Buffer.alloc(2);
+  len.writeUInt16BE(literal.length + Number(kind === 'malformed'));
+  const body = kind === 'compound' ? Buffer.concat([
+    Buffer.from([0x20, 10, 8, 0, 4]), Buffer.from('text'), len, literal, Buffer.from([0]),
+  ]) : Buffer.concat([Buffer.from([0x20, 8]), len, literal]);
+  const payload = deflateSync(body);
+  return Buffer.concat([Buffer.from([payload.length + 1, body.length]), payload]); // compression threshold=8
+}
+
+async function liveSyntheticTcp(t, { closeEarly = false, soak = false, disconnect = null } = {}) {
   const connections = [];
   const errors = [];
   // This peer actively sends heartbeats during stationary Play, independently
@@ -125,6 +138,8 @@ async function liveSyntheticTcp(t, { closeEarly = false, soak = false } = {}) {
     socket.setNoDelay(true);
     let total = 0;
     let heartbeats = 0;
+    let sentTermination = false;
+    let finishTimer;
     const write = bytes => { if (!socket.destroyed && !socket.writableEnded) socket.write(bytes); };
     const peer = createLoginPeer('/compression-mixed', 25565, write, 'radio-fixture.invalid', true, true, true);
     const closed = once(socket, 'close');
@@ -141,14 +156,27 @@ async function liveSyntheticTcp(t, { closeEarly = false, soak = false } = {}) {
       }
     }, soakConnection ? 5000 : 220);
     socket.setTimeout(11_000, () => socket.destroy());
-    socket.once('close', () => clearInterval(interval));
+    socket.once('close', () => {
+      clearInterval(interval);
+      clearTimeout(finishTimer);
+    });
     socket.on('error', error => errors.push(error.message));
     socket.on('data', bytes => {
       try {
         total += bytes.length;
         assert.ok(total <= 16 * 1024, 'test TCP input cap');
         peer.receive(bytes, true);
-        if (closeEarly && peer.movement.length >= 1 && peer.playPongs >= 2 && !socket.writableEnded) socket.end();
+        if ((closeEarly || disconnect) && !sentTermination && peer.movement.length >= 1 && peer.playPongs >= 2) {
+          sentTermination = true;
+          clearInterval(interval);
+          if (!disconnect) socket.end();
+          else {
+            const packet = playDisconnect(disconnect);
+            write(packet.subarray(0, 3));
+            // Intentionally split the compressed Java frame before closing.
+            finishTimer = setTimeout(() => { if (!socket.destroyed) socket.end(packet.subarray(3)); }, 30);
+          }
+        }
       } catch (error) {
         errors.push(error.message);
         socket.destroy();
@@ -237,6 +265,7 @@ test('upstream EOF after actual movement and heartbeats cannot complete a reques
     assert.equal(report.ok, false, JSON.stringify(report));
     assert.equal(report.stage, 'java-exchange');
     assert.equal(report.reason, 'backend closed before probe completion');
+    assert.equal(report.termination, 'upstream-eof');
     assert.deepEqual(report.observations, []);
     assert.equal(connections.length, 1, 'premature close cannot reach reconnect');
     const { peer, closed } = connections[0];
@@ -245,6 +274,32 @@ test('upstream EOF after actual movement and heartbeats cannot complete a reques
     assert.deepEqual(errors, []);
   });
 
+
+test('fragmented Play disconnect is structurally verified and redacted, unlike a malformed notice',
+  { skip: !packaged, timeout: 15_000 }, async t => {
+    for (const disconnect of ['literal', 'compound', 'malformed']) {
+      const { port, connections, errors } = await liveSyntheticTcp(t, { disconnect });
+      const report = await runOperatorSmoke({
+        backendPort: port, authorized: true, mode: 'observe', syntheticObservationMs: 3000,
+      });
+      assert.equal(report.ok, false, JSON.stringify(report));
+      assert.deepEqual(report.observations, []);
+      assert.ok(!JSON.stringify(report).includes(privateDisconnectReason), 'no server reason text in reports');
+      assert.equal(connections.length, 1, 'protocol disconnect cannot be mistaken for a completed session');
+      const { peer, closed } = connections[0];
+      await closed;
+      assert.ok(peer.movement.length >= 1 && peer.playPongs >= 2, 'disconnect must arrive after actual rendered Play');
+      assert.deepEqual(errors, []);
+      if (disconnect !== 'malformed') {
+        assert.equal(report.stage, 'java-play-disconnect');
+        assert.equal(report.termination, 'validated-protocol-disconnect');
+        assert.equal(report.reason, 'validated Play disconnect; reason not retained');
+      } else {
+        assert.equal(report.stage, 'java-play');
+        assert.equal(report.termination, undefined);
+      }
+    }
+  });
 
 // Never part of the normal browser CI run. This deliberately waits the actual
 // operator minimum using a known ephemeral synthetic TCP peer and no real server.
