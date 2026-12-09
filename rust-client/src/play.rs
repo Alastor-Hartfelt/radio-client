@@ -41,6 +41,7 @@ pub const SERVERBOUND_MOVE_POSITION: i32 = 0x1e;
 pub const SERVERBOUND_MOVE_POSITION_ROTATION: i32 = 0x1f;
 pub const SERVERBOUND_MOVE_ROTATION: i32 = 0x20;
 pub const SERVERBOUND_MOVE_STATUS: i32 = 0x21;
+pub const SERVERBOUND_PLAYER_LOADED: i32 = 0x2c;
 
 const MAX_DIMENSIONS: usize = 1024; // Local fixture resource bound.
 const MAX_IDENTIFIER_BYTES: usize = 32_767; // Resource identifiers use ASCII.

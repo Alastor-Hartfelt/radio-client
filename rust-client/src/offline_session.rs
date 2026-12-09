@@ -45,6 +45,7 @@ use crate::{
     terrain_view::ProjectionPolicy,
     world_sounds::{self, SoundEmitter, SoundError, SoundHolder},
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -188,6 +189,23 @@ const CLIENTBOUND_OPEN_BOOK: i32 = 0x3a;
 const CLIENTBOUND_OPEN_SCREEN: i32 = 0x3b;
 const CLIENTBOUND_OPEN_SIGN_EDITOR: i32 = 0x3c;
 
+// Unique across simultaneously open sessions as well as successive worlds.
+// Saturation fails closed rather than reusing an old renderer token.
+static NEXT_PLAYER_LOAD: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PlayerLoadRequest {
+    pub(crate) section: [i32; 3],
+    generation: u64,
+}
+
+#[derive(Default)]
+struct PlayerLoad {
+    generation: Option<u64>,
+    chunks_announced: bool,
+    sent: bool,
+}
+
 pub enum SceneUpdate {
     Column(NetworkChunk, NetworkLight),
     Light(NetworkLight),
@@ -213,6 +231,7 @@ pub struct OfflineSession {
     projection_policy: ProjectionPolicy,
     scene_updates: Vec<SceneUpdate>,
     position_revision: u64,
+    player_load: PlayerLoad,
     interactions: InteractionAck,
     chunk_pacer: Option<ChunkPacer>,
     play_bundle: PlayBundle,
@@ -414,6 +433,66 @@ impl OfflineSession {
 
     pub fn play_entry(&self) -> Option<&PlayEntry> {
         self.play_entry.as_ref()
+    }
+
+    fn begin_player_load(&mut self) {
+        let mut current = NEXT_PLAYER_LOAD.load(Ordering::Relaxed);
+        let generation = loop {
+            let Some(next) = current.checked_add(1) else { break None };
+            match NEXT_PLAYER_LOAD.compare_exchange_weak(
+                current, next, Ordering::Relaxed, Ordering::Relaxed,
+            ) {
+                Ok(_) => break Some(current),
+                Err(actual) => current = actual,
+            }
+        };
+        self.player_load = PlayerLoad { generation, ..PlayerLoad::default() };
+    }
+
+    /// Readiness request for the exact current feet section, not a receipt that
+    /// it has been compiled. Only the mesh compiler may return this token
+    /// after successfully compiling that section in this load generation.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn player_load_request(&self) -> Option<PlayerLoadRequest> {
+        if self.phase != Phase::Play
+            || self.play_bundle.is_open()
+            || !self.player_load.chunks_announced
+            || self.player_load.sent
+        {
+            return None;
+        }
+        let entry = self.play_entry()?;
+        let [x, y, z] = entry.position?.position;
+        let block = |coordinate: f64| {
+            let floor = coordinate.floor();
+            (floor.is_finite() && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&floor))
+                .then(|| floor as i32)
+        };
+        let feet_y = block(y)?;
+        entry.layout.section_index(feet_y)?;
+        Some(PlayerLoadRequest {
+            generation: self.player_load.generation?,
+            section: [block(x)?.div_euclid(16), feet_y.div_euclid(16), block(z)?.div_euclid(16)],
+        })
+    }
+
+    /// Consumes one trusted compiler proof after rechecking the current Play
+    /// phase, load generation, reason 13, and feet section. Returns frame
+    /// bytes for the active transport or an empty no-op for a stale proof.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn encode_player_loaded(
+        &mut self,
+        proof: PlayerLoadRequest,
+    ) -> Result<Vec<u8>, SessionError> {
+        if self.player_load_request() != Some(proof) {
+            return Ok(Vec::new());
+        }
+        let output = self.framing.encode(play::SERVERBOUND_PLAYER_LOADED, &[])
+            .map_err(SessionError::Framing)?;
+        // At-most-once even if the caller queues the frame awaiting Wisp
+        // credit. The transport owns terminal failures; this is not a retry.
+        self.player_load.sent = true;
+        Ok(output)
     }
 
     pub fn take_scene_updates(&mut self) -> Vec<SceneUpdate> {
@@ -983,6 +1062,7 @@ impl OfflineSession {
     }
 
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
+        self.player_load = PlayerLoad::default();
         self.disconnect_fixture_readonly_inventory();
         self.discard_combat_observations();
         self.disconnect_fixture_sidebar();
@@ -1334,6 +1414,11 @@ impl OfflineSession {
                     PlayerStatusUpdate::Health(value) => self.player_status.health = Some(value),
                     PlayerStatusUpdate::Experience(value) => self.player_status.xp = Some(value),
                     PlayerStatusUpdate::GameMode(value) => self.player_status.mode = Some(value),
+                    PlayerStatusUpdate::OtherGameEvent { event, parameter }
+                        if event == play_liveness::LEVEL_CHUNKS_LOAD_START && parameter == 0.0 =>
+                    {
+                        self.player_load.chunks_announced = true;
+                    }
                     PlayerStatusUpdate::OtherGameEvent { .. } => {}
                 }
                 return Ok(Vec::new());
@@ -1530,6 +1615,7 @@ impl OfflineSession {
                     position: None,
                 });
                 self.phase = Phase::Play;
+                self.begin_player_load();
                 Ok(Vec::new())
             }
             PlayPacket::Respawn(respawn) if self.phase == Phase::Play => {
@@ -1542,6 +1628,7 @@ impl OfflineSession {
                 entry.dimension = respawn.spawn.dimension.to_owned();
                 entry.layout = layout;
                 entry.position = None;
+                self.begin_player_load();
 
                 // Old-world packets may already be queued, including before a
                 // Respawn in a delivered bundle. Drop those receipts atomically
@@ -1902,6 +1989,111 @@ mod tests {
         assert_eq!(state.step(&frame), Err(SessionError::RelativePositionUnsupported(1)));
         assert_eq!(state.phase, Phase::Stopped);
         assert!(state.play_entry().unwrap().position.is_none());
+    }
+
+    const LEVEL_CHUNKS_LOAD_START: &[u8] = &[13, 0, 0, 0, 0];
+
+    #[test]
+    fn player_loaded_waits_for_a_current_feet_section_proof_and_encodes_once() {
+        let mut state = respawn_test_session();
+        assert!(state.player_load_request().is_none()); // initial teleport already acknowledged
+        feed_swap_fixture(&mut state, crate::chunk_flow::CHUNK_BATCH_START_ID, &[]);
+        let mut chunk = vec![0; 9];
+        let sections = [0u8; 8].repeat(24);
+        crate::protocol::encode_varint(sections.len() as i32, &mut chunk);
+        chunk.extend(sections);
+        chunk.extend([0; 7]);
+        assert!(feed_swap_fixture(&mut state, CLIENTBOUND_CHUNK_WITH_LIGHT, &chunk).send.is_empty());
+        let batch_ack = feed_swap_fixture(&mut state, crate::chunk_flow::CHUNK_BATCH_FINISH_ID, &[1]);
+        assert_eq!(batch_ack.send, [5, 0x0b, 0x40, 0x80, 0, 0]);
+        assert!(state.player_load_request().is_none());
+        // Nonzero reason-13 parameter is not the verified stock sentinel.
+        assert!(feed_swap_fixture(&mut state, player_status::CLIENTBOUND_GAME_EVENT, &[13, 0x3f, 0x80, 0, 0]).send.is_empty());
+        assert!(state.player_load_request().is_none());
+
+        feed_swap_fixture(&mut state, crate::play_bundle::BUNDLE_DELIMITER_ID, &[]);
+        assert!(feed_swap_fixture(&mut state, player_status::CLIENTBOUND_GAME_EVENT, LEVEL_CHUNKS_LOAD_START).send.is_empty());
+        assert!(state.player_load_request().is_none());
+        assert!(feed_swap_fixture(&mut state, crate::play_bundle::BUNDLE_DELIMITER_ID, &[]).send.is_empty());
+        let prior_feet = state.player_load_request().unwrap();
+        assert_eq!(prior_feet.section, [0, 0, 0]);
+
+        state.encode_and_record_movement(Movement {
+            change: MovementChange::Position([-0.25, 15.75, -16.01]),
+            on_ground: false,
+            horizontal_collision: false,
+        }).unwrap();
+        assert!(state.encode_player_loaded(prior_feet).unwrap().is_empty());
+        let compiled = state.player_load_request().unwrap();
+        assert_eq!(compiled.section, [-1, 0, -2]); // floor feet, not eye height or truncation
+        let mut wrong_y = compiled;
+        wrong_y.section[1] += 1;
+        assert!(state.encode_player_loaded(wrong_y).unwrap().is_empty());
+
+        let bytes = state.encode_player_loaded(compiled).unwrap();
+        assert_eq!(bytes, [1, 0x2c]); // uncompressed Java frame; Direct strips length.
+        assert_eq!(crate::direct_transport::split_plain_replies(&bytes).unwrap(), [vec![0x2c]]);
+        assert!(state.player_load_request().is_none());
+        assert!(state.encode_player_loaded(compiled).unwrap().is_empty());
+        assert!(feed_swap_fixture(&mut state, player_status::CLIENTBOUND_GAME_EVENT, LEVEL_CHUNKS_LOAD_START).send.is_empty());
+        assert!(state.player_load_request().is_none());
+    }
+
+    #[test]
+    fn player_loaded_rearms_on_respawn_and_rejects_same_section_stale_tokens() {
+        let mut state = respawn_test_session();
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &respawn_test_teleport(0));
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_GAME_EVENT, LEVEL_CHUNKS_LOAD_START);
+        let old = state.player_load_request().unwrap();
+        assert_eq!(old.section, [0, 4, -1]);
+        assert_eq!(state.encode_player_loaded(old).unwrap(), [1, 0x2c]);
+
+        let mut respawn = respawn_test_spawn(1, "minecraft:the_nether");
+        respawn.push(3);
+        assert!(feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn).send.is_empty());
+        assert!(feed_swap_fixture(&mut state, player_status::CLIENTBOUND_GAME_EVENT, LEVEL_CHUNKS_LOAD_START).send.is_empty());
+        assert!(state.player_load_request().is_none()); // reason received; no fresh feet
+        assert!(state.encode_player_loaded(old).unwrap().is_empty());
+
+        let correction = feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &respawn_test_teleport(0));
+        let (ack, used) = decode_uncompressed_frame(&correction.send).unwrap();
+        assert_eq!(ack, [0, 0xac, 2]);
+        let (echo, size) = decode_uncompressed_frame(&correction.send[used..]).unwrap();
+        assert_eq!(echo[0], 0x1f);
+        assert_eq!(used + size, correction.send.len());
+        let fresh = state.player_load_request().unwrap();
+        assert_eq!(fresh.section, old.section);
+        assert_ne!(fresh, old);
+        assert!(state.encode_player_loaded(old).unwrap().is_empty());
+        // Verify framing inherits the current stream's compression mode.
+        assert!(state.framing.set_compression(10));
+        assert_eq!(state.encode_player_loaded(fresh).unwrap(), [2, 0, 0x2c]);
+        assert!(state.encode_player_loaded(fresh).unwrap().is_empty());
+    }
+
+    #[test]
+    fn player_loaded_refuses_cross_session_out_of_height_and_closed_proofs() {
+        let mut old = respawn_test_session();
+        feed_swap_fixture(&mut old, player_status::CLIENTBOUND_GAME_EVENT, LEVEL_CHUNKS_LOAD_START);
+        let other = old.player_load_request().unwrap();
+
+        let mut state = respawn_test_session();
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_GAME_EVENT, LEVEL_CHUNKS_LOAD_START);
+        let ready = state.player_load_request().unwrap();
+        assert_eq!(other.section, ready.section);
+        assert_ne!(other, ready);
+        assert!(state.encode_player_loaded(other).unwrap().is_empty());
+        state.encode_and_record_movement(Movement {
+            change: MovementChange::Position([12.0, 320.0, 0.0]), // top boundary, exclusive
+            on_ground: false,
+            horizontal_collision: false,
+        }).unwrap();
+        assert!(state.player_load_request().is_none());
+        assert!(state.encode_player_loaded(ready).unwrap().is_empty());
+
+        old.finish_play_input().unwrap();
+        assert!(old.player_load_request().is_none());
+        assert!(old.encode_player_loaded(other).unwrap().is_empty());
     }
 
     #[test]
