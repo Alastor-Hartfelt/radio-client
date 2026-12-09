@@ -163,6 +163,11 @@ function inspectFrame(current) {
     if (controlHint) controlHint.textContent = "Drag on the game to look around, and hold a direction on the touch pad to move. This preview is read-only.";
   } else if (controlHint) {
     controlHint.append(" Hold the left mouse button and drag inside the game to look around.");
+    if (globalThis.navigator?.maxTouchPoints === 0 &&
+        globalThis.matchMedia?.("(hover: hover) and (pointer: fine)")?.matches === true &&
+        globalThis.matchMedia?.("(any-pointer: coarse)")?.matches === false) {
+      controlHint.append(" Press Space to jump.");
+    }
   }
   if (document.activeElement === document.body || document.activeElement === join) {
     canvas.focus({preventScroll: true});
