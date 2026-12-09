@@ -40,6 +40,11 @@ impl FixtureInputIntent {
         (after != before).then_some(after)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn sneak_held(&self) -> bool {
+        self.mask() & crate::player_input_wire::SNEAK != 0
+    }
+
     pub(crate) fn clear(&mut self) -> Option<u8> {
         let before = self.mask();
         self.0 = 0;

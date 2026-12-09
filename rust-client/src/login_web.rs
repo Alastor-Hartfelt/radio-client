@@ -1412,6 +1412,21 @@ pub fn probe_eagler_local_player_input(url: &str, username: &str) -> Result<Prom
     )
 }
 
+/// Explicit Direct loopback-only crouch and vertical collision probe.
+/// This does not apply to normal offline previews or Wisp observation.
+#[wasm_bindgen]
+pub fn probe_eagler_local_crouch(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            jump_probe: true,
+            player_input_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]

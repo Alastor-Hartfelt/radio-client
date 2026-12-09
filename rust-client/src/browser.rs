@@ -29,7 +29,7 @@ use crate::{
     scene_revisions::SceneRevisions,
     sound_preview::browser::{AudioState, PlayOutcome, PreviewAudio},
     terrain_cache::TerrainCache,
-    voxel_collision::{self, EYE_HEIGHT},
+    voxel_collision::{self, PlayerStance, EYE_HEIGHT},
     voxel_target::{self, Hit},
     world::World,
 };
@@ -1088,6 +1088,9 @@ fn start(
         _ => None,
     });
     let intent_enabled = input_intent.is_some();
+    // Only the distinct crouch loopback probe opts into both keyboard intent
+    // and verified synthetic vertical collision. Legacy probes stay unchanged.
+    let crouch_enabled = intent_enabled && jump_enabled;
     attach_controls(
         &window, &canvas, &controls, interactive, jump_enabled, input_intent, &mut listeners,
     )?;
@@ -1183,6 +1186,8 @@ fn start(
     let mut last_hotbar = None;
     let mut blocked = false;
     let mut grounded = None;
+    let mut stance = PlayerStance::Standing;
+    let mut last_stance = None;
     let mut past_destination = None;
     let mut applied_scene = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => Some(state.borrow().scene_stamp),
@@ -1234,7 +1239,7 @@ fn start(
             .replace(timestamp)
             .map_or(0.0, |last| timestamp - last);
         let dt = (elapsed_ms * 0.001).clamp(0.0, 0.05) as f32;
-        let (dx, dy, side, forward, requested_action, selection, jump_held) = {
+        let (dx, dy, side, forward, requested_action, selection, jump_held, sneak_held) = {
             let mut controls = controls.borrow_mut();
             let [dx, dy] = controls.input.take_mouse();
             let touch = touch_input.as_ref().map(|input| input.sample());
@@ -1253,6 +1258,7 @@ fn start(
                 controls.action.take(),
                 controls.selection.take(),
                 controls.jump_held || touch.is_some_and(|input| input.jump),
+                crouch_enabled && controls.fixture_intent.sneak_held(),
             )
         };
         if let (Some(slot), Some(TerrainPreview::Live { select, .. })) = (selection, &mut terrain) {
@@ -1376,13 +1382,27 @@ fn start(
             }
         }
         let motion_held = side != 0.0 || forward != 0.0;
+        if crouch_enabled && (sneak_held || stance == PlayerStance::Crouching || refreshed) {
+            if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+                let world = state.borrow();
+                if world.connected && world.cache.columns().len() != 0 {
+                    let next = voxel_collision::preview_stance(
+                        world.cache.world(), camera.position, stance, sneak_held,
+                        |cell| resident_cell(&world.cache, cell),
+                    );
+                    refreshed |= next != stance;
+                    stance = next;
+                }
+            }
+        }
         let released_touch_motion = touch_input.is_some() && motion_was_held && !motion_held;
         motion_was_held = motion_held;
         let moved = (dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0;
         if moved {
             camera.look(dx as f32, dy as f32);
             let mut target = camera;
-            target.move_horizontal(side, forward, 5.0 * dt);
+            let speed = if stance == PlayerStance::Crouching { 1.5 } else { 5.0 };
+            target.move_horizontal(side, forward, speed * dt);
             let delta = [
                 target.position[0] - camera.position[0],
                 target.position[2] - camera.position[2],
@@ -1399,11 +1419,12 @@ fn start(
                 }) => {
                     let world = state.borrow();
                     if world.cache.columns().len() != 0 {
-                        if *touch_enabled {
-                            let next = voxel_collision::move_horizontal_loaded(
+                        if *touch_enabled || crouch_enabled {
+                            let next = voxel_collision::move_horizontal_stance(
                                 world.cache.world(),
                                 camera.position,
                                 delta,
+                                stance,
                                 |cell| resident_cell(&world.cache, cell),
                             );
                             camera.position = next.eye;
@@ -1451,11 +1472,12 @@ fn start(
                                 element.is_same_node(Some(canvas.as_ref()))
                             }));
                     let previous_height = camera.position[1];
-                    let frame = vertical.advance(
+                    let frame = vertical.advance_stance(
                         world.cache.world(),
                         camera.position,
                         elapsed_ms,
                         VerticalInput { focused, jump_held },
+                        stance,
                         |cell| resident_cell(&world.cache, cell),
                     );
                     camera.position = frame.eye;
@@ -1489,6 +1511,17 @@ fn start(
         if !frame_is_current(&frame_owner) {
             return;
         }
+        // Motion reports above intentionally retain their standing-equivalent
+        // anchor. Camera and local rays use the separate view height.
+        let mut view = camera;
+        view.position[1] += stance.eye_height() - EYE_HEIGHT;
+        if crouch_enabled {
+            publish_changed(&canvas, "data-preview-stance", &mut last_stance, stance,
+                |stance| match stance {
+                    PlayerStance::Standing => "standing",
+                    PlayerStance::Crouching => "crouching",
+                }.to_owned());
+        }
         if let Some(TerrainPreview::Live {
             state,
             action,
@@ -1498,7 +1531,7 @@ fn start(
         {
             if *placement_enabled {
                 let scene = state.borrow();
-                let placement = placement_target(&scene, camera);
+                let placement = placement_target(&scene, view);
                 let destination = placement.map(|(_, dest)| dest);
                 drop(scene);
                 if state
@@ -1514,7 +1547,7 @@ fn start(
                     action(ActionTarget::Block(hit), FixtureAction::Use);
                 }
             } else if let Some(command) = requested_action {
-                let target = aim_target(&state.borrow(), camera);
+                let target = aim_target(&state.borrow(), view);
                 if let Some(target) = target {
                     action(target, command);
                 }
@@ -1606,7 +1639,7 @@ fn start(
                 canvas.set_width(width);
                 canvas.set_height(height);
             }
-            let drawn = renderer.draw(&camera, width, height, frame_index == 0);
+            let drawn = renderer.draw(&view, width, height, frame_index == 0);
             if !frame_is_current(&frame_owner) {
                 return;
             }
@@ -1708,11 +1741,11 @@ fn start(
                 "data-camera",
                 &format!(
                     "{:.3},{:.3},{:.3};{:.3},{:.3}",
-                    camera.position[0],
-                    camera.position[1],
-                    camera.position[2],
-                    camera.yaw,
-                    camera.pitch
+                    view.position[0],
+                    view.position[1],
+                    view.position[2],
+                    view.yaw,
+                    view.pitch
                 ),
             );
         }
