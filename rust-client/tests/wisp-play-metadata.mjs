@@ -5,6 +5,9 @@ export function wispMetadataBodies(malformed = false) {
   if (malformed) return expectedMetadata(malformedMetadataPath);
   return [
     ...expectedMetadata(playMetadataPath),
+    // Vanilla initializes unlocked recipes on join: this scoped Wisp vector
+    // includes one unlocked oak-log-to-four-planks shapeless display.
+    Buffer.from('4a0107000104a101053f04000004e8020000010102a1010201', 'hex'),
     // Start waiting for level chunks (game event 13), then respawn marker.
     Buffer.from('260d00000000', 'hex'),
     // Local entity status code 24 (permission zero) and eight recipe book flags.
