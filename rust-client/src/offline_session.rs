@@ -455,6 +455,7 @@ pub struct OfflineSession {
     readonly_inventory: Option<ReadonlyInventory>,
     local_preview_inventory_optional: bool,
     local_preview_presence: Option<Presence>,
+    local_preview_vitals: Option<crate::preview_vitals::Vitals>,
     inventory_swap: InventorySwap,
     fixture_craft: FixtureCraft,
     fixture_table: FixtureTableAcquisition,
@@ -1031,6 +1032,26 @@ impl OfflineSession {
             }
         }
         Ok(Vec::new())
+    }
+
+    /// A scoped fresh-receipt ledger, independent from retained gameplay status.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_local_preview_vitals(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh || self.local_preview_vitals.is_some() {
+            return Err(SessionError::WrongPhase);
+        }
+        self.local_preview_vitals = Some(crate::preview_vitals::Vitals::default());
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn retire_local_preview_vitals(&mut self) {
+        self.local_preview_vitals = None;
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn local_preview_vitals(&self) -> Option<crate::preview_vitals::Vitals> {
+        self.local_preview_vitals
     }
 
     pub fn status_snapshot(&self) -> StatusSnapshot {
@@ -2314,8 +2335,14 @@ impl OfflineSession {
                 match player_status::decode_clientbound(packet.id, &packet.payload)
                     .map_err(SessionError::PlayerStatus)?
                 {
-                    PlayerStatusUpdate::Health(value) => self.player_status.health = Some(value),
-                    PlayerStatusUpdate::Experience(value) => self.player_status.xp = Some(value),
+                    PlayerStatusUpdate::Health(value) => {
+                        self.player_status.health = Some(value);
+                        if let Some(vitals) = self.local_preview_vitals.as_mut() { vitals.health = Some(value); }
+                    }
+                    PlayerStatusUpdate::Experience(value) => {
+                        self.player_status.xp = Some(value);
+                        if let Some(vitals) = self.local_preview_vitals.as_mut() { vitals.xp = Some(value); }
+                    }
                     PlayerStatusUpdate::GameMode(value) => {
                         self.player_status.mode = Some(value);
                         self.interrupt_fixture_mining_if_ineligible();
@@ -2585,6 +2612,7 @@ impl OfflineSession {
                 }
                 self.entities.clear();
                 if let Some(presence) = self.local_preview_presence.as_mut() { presence.reset_world(); }
+                if let Some(vitals) = self.local_preview_vitals.as_mut() { *vitals = Default::default(); }
                 self.discard_combat_observations();
                 self.entity_snaps.clear();
                 self.scoped_entity_pose_pending.clear();
@@ -3979,6 +4007,37 @@ mod tests {
         body.extend(1.0f32.to_be_bytes());
         body.extend(0i64.to_be_bytes());
         body
+    }
+
+    #[test]
+    fn preview_vitals_require_fresh_world_receipts_and_do_not_clear_gameplay_status() {
+        let mut state = OfflineSession::default();
+        state.arm_local_preview_vitals().unwrap();
+        assert!(state.arm_local_preview_vitals().is_err());
+        state.begin_direct_configuration().unwrap();
+        let mut state = respawn_test_configure(state);
+        let health = b"A\x98\x00\x00\x11@\x00\x00\x00";
+        let xp = b"?\x00\x00\x00\x02\x09";
+        assert_eq!(state.local_preview_vitals(), Some(Default::default()));
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_HEALTH, health);
+        assert!(state.local_preview_vitals().unwrap().health.is_some());
+        assert!(state.local_preview_vitals().unwrap().xp.is_none());
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_EXPERIENCE, xp);
+        let gameplay = state.status_snapshot();
+        assert!(state.local_preview_vitals().unwrap().xp.is_some());
+
+        let mut respawn = respawn_test_spawn(0, "minecraft:overworld");
+        respawn.push(3);
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn);
+        assert_eq!(state.local_preview_vitals(), Some(Default::default()));
+        assert_eq!(state.status_snapshot(), gameplay);
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_EXPERIENCE, xp);
+        let fresh = state.local_preview_vitals().unwrap();
+        assert!(fresh.health.is_none() && fresh.xp.is_some());
+        state.retire_local_preview_vitals();
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_HEALTH, health);
+        assert_eq!(state.local_preview_vitals(), None);
+        assert_eq!(state.status_snapshot(), gameplay);
     }
 
     #[test]
