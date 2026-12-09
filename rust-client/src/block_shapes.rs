@@ -23,7 +23,7 @@
 //! No assets copied; no context-dependent collision or weather simulated.
 
 use crate::block_registry::{
-    glass_kind, leaf_state, plant_kind, preview_block, wool_carpet_color, CarpetColor, FullTerrainMaterial, GlassKind, LeafKind, PlantKind, PreviewBlock,
+    glass_kind, leaf_state, plant_kind, preview_block, water_state, wool_carpet_color, CarpetColor, FullTerrainMaterial, GlassKind, LeafKind, PlantKind, PreviewBlock, WaterState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -171,6 +171,8 @@ pub enum ShapeLookup {
     /// In-registry, but no supported shape or transparency classification.
     Unverified,
     Empty,
+    /// Recognized fluid data with no solid collision or ordinary block outline.
+    Water(WaterState),
     /// Known visible/selectable geometry; check collision independently.
     Solid(BlockShape),
 }
@@ -224,6 +226,11 @@ fn full_width_height(height: u8) -> Aabb {
 
 /// Resolve a raw Java 26.2 state ID, not the renderer's local material IDs.
 pub fn lookup_block_shape(state: u32) -> ShapeLookup {
+    // Pinned 26.2 behavior gives collision/ordinary outline index 0 for
+    // all pure-water states; not a statement about fluid-focused queries.
+    if let Some(water) = water_state(state) {
+        return ShapeLookup::Water(water);
+    }
     if let Some(kind) = plant_kind(state) {
         // Pinned 26.2 collision index 0 (empty), static outline index 20.
         // Grass/fern model randomization does not move this hit outline.
@@ -375,7 +382,7 @@ mod tests {
             assert_eq!(network_preview_voxel(raw).unwrap().world_state(), raw);
             assert!(!projected_state_blocks_motion(raw));
         }
-        for raw in [2_247, 2_251, 2_320, 2_322, 2_326, 2_334, 86] {
+        for raw in [2_247, 2_251, 2_320, 2_322, 2_326, 2_334, 102] {
             assert_eq!(plant_kind(raw), None);
             assert_eq!(network_preview_voxel(raw), None);
         }
@@ -418,7 +425,7 @@ mod tests {
                 assert!(projected_state_blocks_motion(raw));
             }
         }
-        for raw in [251, 505, 533, 86, 32_366] {
+        for raw in [251, 505, 533, 102, 32_366] {
             assert_eq!(network_preview_voxel(raw), None);
         }
     }
@@ -438,7 +445,7 @@ mod tests {
             assert_eq!(shape.occlusion, SolidOcclusion::NonOpaque);
             assert_eq!(network_preview_voxel(raw).unwrap().world_state(), raw);
         }
-        for raw in [86, 101, 8_300, 8_331, 11_460, 11_971, 7_097, 7_114] {
+        for raw in [102, 117, 8_300, 8_331, 11_460, 11_971, 7_097, 7_114] {
             assert!(glass_kind(raw).is_none());
             assert_eq!(network_preview_voxel(raw), None);
         }

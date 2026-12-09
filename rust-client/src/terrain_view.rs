@@ -82,6 +82,7 @@ pub fn network_preview_voxel(state: u32) -> Option<PreviewVoxel> {
                 ShapeLookup::Solid(shape) if shape.preserves_raw_state() => {
                     PreviewVoxel::from_world_state(state)
                 }
+                ShapeLookup::Water(_) => PreviewVoxel::from_world_state(state),
                 _ => None,
             };
         }
@@ -125,7 +126,7 @@ pub(crate) fn projected_state_blocks_motion(state: BlockState) -> bool {
         return state != AIR;
     }
     match lookup_block_shape(state) {
-        ShapeLookup::Empty => false,
+        ShapeLookup::Empty | ShapeLookup::Water(_) => false,
         ShapeLookup::Solid(shape) => shape.collision_bounds().is_some(),
         ShapeLookup::Unverified | ShapeLookup::InvalidState => true,
     }
@@ -287,9 +288,9 @@ mod tests {
             assert!(is_verified_projected_state(state));
             assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | state), None);
         }
-        // Panes, fluids, ice and neighboring non-shapes remain outside the
+        // Panes, unsupported fluids, ice and neighboring non-shapes remain outside the
         // framed cubic glass and verified thin-state slice.
-        for state in [86, 5_318, 5_327, 6_927, 8_300, 11_460, 14_814, 14_816] {
+        for state in [102, 5_318, 5_327, 6_927, 8_300, 11_460, 14_814, 14_816] {
             assert_eq!(network_preview_voxel(state), None);
             assert!(!is_verified_projected_state(state));
             let tagged =

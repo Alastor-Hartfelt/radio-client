@@ -5,7 +5,7 @@ use crate::{block_shapes::{lookup_block_shape, Aabb, ShapeLookup}, world::{Block
 fn outline_bounds(state: BlockState, position: [i32; 3]) -> Option<Aabb> {
     match lookup_block_shape(state) {
         ShapeLookup::Solid(shape) => shape.outline_at(position),
-        ShapeLookup::Empty => None,
+        ShapeLookup::Empty | ShapeLookup::Water(_) => None,
         ShapeLookup::Unverified | ShapeLookup::InvalidState =>
             Aabb::new([0.0; 3], [1.0; 3])?.translated(position.map(f64::from)),
     }

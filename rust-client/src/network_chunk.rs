@@ -417,7 +417,7 @@ mod tests {
             );
         }
         // Keep nearby still-unverified materials as negative witnesses.
-        for raw in [7, 27, 86, 163, 177, 192, 225, 252, 280, 308] {
+        for raw in [7, 27, 102, 163, 177, 192, 225, 252, 280, 308] {
             assert!(matches!(
                 NetworkChunk::decode(&chunk_payload(raw), layout, 1),
                 Err(NetworkChunkError::Projection(
@@ -491,7 +491,7 @@ mod tests {
             assert_eq!(cache.world().block(3, 4, 5), raw);
         }
         let prior_verified_block = cache.world().block(3, 4, 5);
-        for raw in [86, 252, 502, 505, 533, 5_318, 5_327, 6_927, 8_300, 11_460, 14_814, 14_816] {
+        for raw in [102, 252, 502, 505, 533, 5_318, 5_327, 6_927, 8_300, 11_460, 14_814, 14_816] {
             assert!(matches!(
                 NetworkChunk::decode(&column(raw), layout, 1),
                 Err(NetworkChunkError::Projection(TerrainViewError::UnknownState { state, .. })) if state == raw

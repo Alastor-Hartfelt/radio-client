@@ -174,6 +174,31 @@ pub const fn plant_kind(raw: u32) -> Option<PlantKind> {
     }
 }
 
+/// Exact pure-water wire state. Waterlogging, lava, flow dynamics and
+/// fluid-aware tool targeting are separate mechanics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaterState {
+    pub level: u8,
+}
+
+impl WaterState {
+    pub const fn is_source(self) -> bool { self.level == 0 }
+    pub const fn is_falling(self) -> bool { self.level >= 8 }
+
+    /// Mojang FlowingFluid amount/9 in isolation. Corner averaging and
+    /// texture flow are not described by this local scalar.
+    pub const fn amount(self) -> u8 {
+        if self.is_falling() { 8 } else { 8 - self.level }
+    }
+}
+
+pub const fn water_state(raw: u32) -> Option<WaterState> {
+    match raw {
+        86..=101 => Some(WaterState { level: (raw - 86) as u8 }),
+        _ => None,
+    }
+}
+
 impl CarpetColor {
     /// Original untextured proxy swatch, not the game's texture.
     pub const fn preview_rgb(self) -> [f32; 3] {
@@ -474,6 +499,20 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pure_water_levels_keep_source_and_falling_identity() {
+        for raw in 86..=101 {
+            let water = water_state(raw).unwrap();
+            assert_eq!(u32::from(water.level), raw - 86);
+            assert_eq!(water.is_source(), raw == 86);
+            assert_eq!(water.is_falling(), raw >= 94);
+            assert_eq!(water.amount(), if raw >= 94 { 8 } else { (94 - raw) as u8 });
+        }
+        for raw in [0, 85, 102, 117, 13_332, 32_366] {
+            assert_eq!(water_state(raw), None);
+        }
+    }
 
     #[test]
     fn vegetation_hash_matches_signed_and_wrapped_java_vectors() {

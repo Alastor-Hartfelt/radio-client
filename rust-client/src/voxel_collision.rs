@@ -363,7 +363,7 @@ fn loaded_bounds(
     let pos = [x, y, z];
     if loaded(pos) {
         match lookup_block_shape(world.block(x, y, z)) {
-            ShapeLookup::Empty => return None,
+            ShapeLookup::Empty | ShapeLookup::Water(_) => return None,
             ShapeLookup::Solid(shape) => {
                 return Some((shape.collision_bounds()?.translated(pos.map(f64::from))?, HorizontalBlocker::Solid));
             }
@@ -380,7 +380,7 @@ fn loaded_bounds(
 pub(crate) fn solid_bounds(state: BlockState, block: [i32; 3]) -> Option<Aabb> {
     let local = match lookup_block_shape(state) {
         ShapeLookup::Solid(shape) => shape.collision_bounds()?,
-        ShapeLookup::Empty => return None,
+        ShapeLookup::Empty | ShapeLookup::Water(_) => return None,
         ShapeLookup::Unverified | ShapeLookup::InvalidState => Aabb::new([0.0; 3], [1.0; 3])?,
     };
     local.translated(block.map(f64::from))
