@@ -29,7 +29,7 @@ use crate::{
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
-    loopback_fixture::{combined_target_from_href, craft_target_from_href, direct_observer_target_from_href, door_target_from_href, durability_mining_target_matches, half_step_target_matches, port as fixture_port, stair_ascent_target_matches, wisp_creative_target_matches, HOST},
+    loopback_fixture::{combined_target_from_href, craft_target_from_href, direct_creative_target_from_href, direct_observer_target_from_href, door_target_from_href, durability_mining_target_matches, half_step_target_matches, port as fixture_port, stair_ascent_target_matches, wisp_creative_target_matches, HOST},
     offline_session::{CombatVictim, OfflineSession, Phase, PlayerLoadRequest, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     player_status::GameMode,
@@ -2109,6 +2109,23 @@ pub fn probe_wisp_local_observe(
     Ok(output)
 }
 
+/// Exact one-shot Creative witness on a separate disposable Direct fixture.
+#[wasm_bindgen]
+pub fn probe_eagler_local_creative_break(proxy_port: JsValue) -> Result<Promise, JsValue> {
+    let invalid = || JsValue::from_str("Direct Creative witness requires its exact numeric loopback page and separate proxy port");
+    let port = proxy_port.as_f64().filter(|n| (1.0..=65535.0).contains(n) && n.fract() == 0.0)
+        .ok_or_else(invalid)? as u16;
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href")).ok()
+        .and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let url = direct_creative_target_from_href(&href, port).ok_or_else(invalid)?;
+    local_direct_live(&url, "RadioFixture", DirectFixtureOptions {
+        creative_trial: true,
+        ..Default::default()
+    })
+}
+
 /// A movement-only Direct observer for the exact disposable loopback page.
 #[wasm_bindgen]
 pub fn probe_eagler_local_observe(proxy_port: JsValue) -> Result<Object, JsValue> {
@@ -2577,6 +2594,7 @@ pub fn probe_eagler_local_placeholder_terrain(
 
 #[derive(Default)]
 struct DirectFixtureOptions {
+    creative_trial: bool,
     gpu: Option<LiveGpuHooks>,
     abort_signal: Option<AbortSignal>,
     inventory_probe: bool,
@@ -2672,6 +2690,12 @@ fn local_direct_live_impl(
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
     let mut live = LiveProbe::new()?;
+    if options.creative_trial {
+        if observation.is_some() {
+            return Err(JsValue::from_str("Direct Creative witness cannot share a read-only observer"));
+        }
+        live.creative_trial = Some(CreativeTrial { direct_only: true, ..Default::default() });
+    }
     live.gpu = options.gpu;
     live.inventory_probe = options.inventory_probe;
     live.jump_probe = options.jump_probe;
