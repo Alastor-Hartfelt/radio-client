@@ -12,6 +12,7 @@ use crate::{
     browser::{self, FixtureAction, LiveTerrain},
     camera::Camera,
     interactions::{BlockFace, BlockHit, BlockPosition},
+    light_cache::LightCache,
     loopback_fixture::{port as fixture_port, HOST},
     offline_session::{OfflineSession, Phase},
     play::{Movement, MovementChange, Rotation},
@@ -230,28 +231,72 @@ impl Probe {
         Ok(())
     }
 
+    fn send_selection(&mut self, slot: u8) -> Result<(), JsValue> {
+        if self.done || !self.live.as_ref().is_some_and(|live| live.started) {
+            return Ok(());
+        }
+        let bytes = self
+            .session
+            .select_hotbar(slot)
+            .map_err(|e| JsValue::from_str(&format!("fixture selection failed: {e:?}")))?;
+        if !bytes.is_empty() {
+            self.send_tcp(&bytes)?;
+        }
+        if let Some(live) = self.live.as_mut() {
+            live.terrain.borrow_mut().hotbar = self.session.hotbar();
+        }
+        Ok(())
+    }
+
     fn update_live(&mut self, probe: &Weak<RefCell<Self>>) -> Result<(), JsValue> {
         let Some(live) = self.live.as_mut() else {
             return Ok(());
         };
+        live.terrain.borrow_mut().hotbar = self.session.hotbar();
         let next = self.session.take_terrain();
+        let lighting = self.session.take_lighting();
         let forget = self.session.take_unloaded_column();
         let reset = self.session.take_dimension_reset();
         let changes = self.session.take_block_changes();
-        if next.is_some() || forget.is_some() || reset || !changes.is_empty() {
+        if next.is_some() || lighting.is_some() || forget.is_some() || reset || !changes.is_empty()
+        {
             let mut state = live.terrain.borrow_mut();
             if reset {
                 state.cache =
                     TerrainCache::new(4).map_err(|_| JsValue::from_str("invalid terrain cache"))?;
+                state.lighting = None;
             }
             if let Some(chunk) = next {
-                state
+                let evicted = state
                     .cache
                     .insert(chunk)
                     .map_err(|e| JsValue::from_str(&format!("invalid cached terrain: {e:?}")))?;
+                if let Some((light, column)) = state.lighting.as_mut().zip(evicted) {
+                    light.unload(column);
+                }
             }
             if let Some(column) = forget {
                 state.cache.unload(column);
+                if let Some(light) = state.lighting.as_mut() {
+                    light.unload(column);
+                }
+            }
+            if let Some(delta) = lighting.filter(|delta| state.cache.column(delta.column).is_some())
+            {
+                if state.lighting.is_none() {
+                    state.lighting = Some(LightCache::new(delta.layout, 4).map_err(|e| {
+                        JsValue::from_str(&format!("light cache could not initialize: {e:?}"))
+                    })?);
+                }
+                let values = delta
+                    .sections()
+                    .map_err(|e| JsValue::from_str(&format!("invalid light delta: {e:?}")))?;
+                state
+                    .lighting
+                    .as_mut()
+                    .ok_or_else(|| JsValue::from_str("light cache missing"))?
+                    .apply(delta.column, &values)
+                    .map_err(|e| JsValue::from_str(&format!("light update failed: {e:?}")))?;
             }
             if !changes.is_empty() {
                 let updates: Vec<_> = changes
@@ -280,6 +325,7 @@ impl Probe {
         } else if !live.started && live.terrain.borrow().cache.columns().len() > 0 {
             let weak = probe.clone();
             let weak_action = probe.clone();
+            let weak_selection = probe.clone();
             browser::start_live_fixture(
                 Rc::clone(&live.terrain),
                 camera,
@@ -295,6 +341,14 @@ impl Probe {
                     if let Some(state) = weak_action.upgrade() {
                         let mut state = state.borrow_mut();
                         if let Err(e) = state.send_action(hit, command) {
+                            state.settle(Err(e));
+                        }
+                    }
+                }),
+                Box::new(move |slot| {
+                    if let Some(state) = weak_selection.upgrade() {
+                        let mut state = state.borrow_mut();
+                        if let Err(e) = state.send_selection(slot) {
                             state.settle(Err(e));
                         }
                     }
@@ -513,6 +567,8 @@ fn local_login(
                 cache: TerrainCache::new(4)
                     .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
                 revision: 0,
+                lighting: None,
+                hotbar: Default::default(),
                 correction: None,
             })),
             started: false,

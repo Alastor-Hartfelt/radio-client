@@ -51,6 +51,7 @@ pub(crate) fn demo_vertices() -> Vec<f32> {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn network_vertices(
     world: &World,
+    lighting: Option<&crate::light_cache::LightCache>,
     column: [i32; 2],
     min_y: i32,
     section_count: usize,
@@ -67,16 +68,29 @@ pub(crate) fn network_vertices(
         if faces.len() > MAX_PREVIEW_FACES - data.len() / 54 {
             return None;
         }
-        for vertex in geometry::triangles(&faces) {
-            let color = match vertex.state {
+        let triangles = geometry::triangles(&faces);
+        for (face, vertices) in faces.iter().zip(triangles.chunks_exact(6)) {
+            let color = match face.state {
                 5 => [0.58, 0.60, 0.64], // stone
                 1 => [0.28, 0.68, 0.34], // grass
                 2 => [0.44, 0.31, 0.22], // dirt
                 _ => [0.75, 0.36, 0.75],
             };
-            data.extend_from_slice(&vertex.position);
-            data.extend_from_slice(&vertex.normal);
-            data.extend_from_slice(&color);
+            let light = lighting
+                .map(|cache| {
+                    let normal = vertices[0].normal;
+                    let [x, y, z] = std::array::from_fn(|i| face.position[i] + normal[i] as i32);
+                    let sample = cache.light_at(x, y, z);
+                    sample.sky.into_iter().chain(sample.block).max()
+                })
+                .flatten();
+            // Face-level preview only. No smooth lighting, occlusion, or time-of-day shaping yet.
+            let shade = light.map_or(1.0, |level| 0.32 + 0.68 * f32::from(level) / 15.0);
+            for vertex in vertices {
+                data.extend_from_slice(&vertex.position);
+                data.extend_from_slice(&vertex.normal);
+                data.extend(color.iter().map(|value| value * shade));
+            }
         }
     }
     Some(data)

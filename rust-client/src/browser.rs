@@ -8,6 +8,8 @@ use web_sys::{
 use crate::{
     camera::Camera,
     input::Input,
+    light_cache::LightCache,
+    offline_session::HotbarSnapshot,
     scene,
     terrain_cache::TerrainCache,
     voxel_collision::{self, EYE_HEIGHT},
@@ -244,6 +246,7 @@ struct Controls {
     pointer: Option<(i32, i32, i32)>,
     click_origin: Option<(i32, i32, i32, FixtureAction)>,
     action: Option<FixtureAction>,
+    selection: Option<u8>,
 }
 
 fn listen<E: JsCast + 'static>(
@@ -271,6 +274,11 @@ fn attach_controls(
             if matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
                 control.borrow_mut().input.key(&code, pressed);
                 event.prevent_default();
+            } else if interactive && pressed && !event.repeat() {
+                if let [b'D', b'i', b'g', b'i', b't', digit @ b'1'..=b'9'] = code.as_bytes() {
+                    control.borrow_mut().selection = Some(*digit - b'1');
+                    event.prevent_default();
+                }
             }
         })?;
     }
@@ -282,6 +290,7 @@ fn attach_controls(
         control.pointer = None;
         control.click_origin = None;
         control.action = None;
+        control.selection = None;
     })?;
 
     let control = controls.clone();
@@ -369,6 +378,8 @@ thread_local! {
 
 pub(crate) struct LiveTerrain {
     pub cache: TerrainCache,
+    pub lighting: Option<LightCache>,
+    pub hotbar: HotbarSnapshot,
     pub revision: u64,
     pub correction: Option<Camera>,
 }
@@ -379,6 +390,7 @@ pub(crate) enum FixtureAction {
     Use,
 }
 
+type SelectionHook = Box<dyn FnMut(u8)>;
 type ActionHook = Box<dyn FnMut(Hit, FixtureAction)>;
 type MotionHook = Box<dyn FnMut(f64, Camera, bool)>;
 
@@ -388,6 +400,7 @@ enum TerrainPreview {
         state: Rc<RefCell<LiveTerrain>>,
         motion: MotionHook,
         action: ActionHook,
+        select: SelectionHook,
     },
 }
 
@@ -422,6 +435,7 @@ fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
     for (coords, column) in state.cache.columns() {
         let next = scene::network_vertices(
             state.cache.world(),
+            state.lighting.as_ref(),
             coords,
             column.first_section_y * 16,
             column.section_count,
@@ -440,6 +454,7 @@ pub(crate) fn start_live_fixture(
     camera: Camera,
     motion: MotionHook,
     action: ActionHook,
+    select: SelectionHook,
 ) -> Result<(), JsValue> {
     let vertices = live_vertices(&state.borrow())?;
     start(
@@ -449,6 +464,7 @@ pub(crate) fn start_live_fixture(
                 state,
                 motion,
                 action,
+                select,
             },
             vertices,
             camera,
@@ -465,7 +481,7 @@ pub(crate) fn start_network_fixture(
     yaw: f32,
     pitch: f32,
 ) -> Result<(), JsValue> {
-    let vertices = scene::network_vertices(&world, column, min_y, section_count)
+    let vertices = scene::network_vertices(&world, None, column, min_y, section_count)
         .filter(|vertices| !vertices.is_empty())
         .ok_or_else(|| err("Network fixture terrain is missing or exceeds preview limits."))?;
     let camera = camera_from_spawn(spawn, yaw, pitch)?;
@@ -524,6 +540,16 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
             },
         ),
     };
+    let hotbar = if interactive {
+        let bar = document.create_element("output")?;
+        bar.set_id("fixture-hotbar");
+        bar.set_attribute("aria-label", "Fixture hotbar")?;
+        canvas.after_with_node_1(&bar)?;
+        Some(bar)
+    } else {
+        None
+    };
+    let mut last_hotbar = None;
     let mut blocked = false;
     let mut revision = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => state.borrow().revision,
@@ -537,15 +563,51 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
             .replace(timestamp)
             .map_or(0.0, |last| ((timestamp - last) * 0.001).clamp(0.0, 0.05))
             as f32;
-        let (dx, dy, side, forward, requested_action) = {
+        let (dx, dy, side, forward, requested_action, selection) = {
             let mut controls = controls.borrow_mut();
             let [dx, dy] = controls.input.take_mouse();
             let [side, forward] = controls.input.movement();
-            (dx, dy, side, forward, controls.action.take())
+            (
+                dx,
+                dy,
+                side,
+                forward,
+                controls.action.take(),
+                controls.selection.take(),
+            )
         };
+        if let (Some(slot), Some(TerrainPreview::Live { select, .. })) = (selection, &mut terrain) {
+            select(slot);
+        }
         let mut refreshed = false;
         if let Some(TerrainPreview::Live { state, .. }) = &terrain {
             let mut world = state.borrow_mut();
+            if let Some(element) = &hotbar {
+                let snapshot = world.hotbar;
+                if last_hotbar != Some(snapshot) {
+                    let label = snapshot
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .map(|(i, slot)| {
+                            let item = slot.map_or_else(
+                                || "empty".to_owned(),
+                                |stack| format!("item {} ×{}", stack.item_id, stack.count),
+                            );
+                            if i == snapshot.selected {
+                                format!("[{}: {}]", i + 1, item)
+                            } else {
+                                format!("{}: {}", i + 1, item)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("  ");
+                    element.set_text_content(Some(&label));
+                    let _ = element
+                        .set_attribute("data-selected", &(snapshot.selected + 1).to_string());
+                    last_hotbar = Some(snapshot);
+                }
+            }
             if let Some(corrected) = world.correction.take() {
                 camera = corrected;
                 refreshed = true;
