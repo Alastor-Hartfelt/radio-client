@@ -131,7 +131,7 @@ export function expectedTrace(mode, spawn = false) {
   return config;
 }
 
-export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false, terrain = false, live = false, beforeTerrain, dimension) {
+export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false, terrain = false, live = false, beforeTerrain, dimension, onPlayerLoaded) {
   assert.ok(Object.hasOwn(modes, mode));
   const options = modes[mode];
   const trace = [];
@@ -240,6 +240,11 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
       return;
     }
     if (live && trace.at(-1) === 'play-spawn-position') {
+      if (onPlayerLoaded && body[0] === 0x2c) {
+        assert.deepEqual(body, Buffer.from([0x2c]), 'Player Loaded has an empty Java payload');
+        onPlayerLoaded();
+        return;
+      }
       if (body[0] === 0x01) {
         assert.deepEqual(body, Buffer.from([1, entityId]), 'entity attack uses split 26.2 opcode');
         ++entityAttacks;
