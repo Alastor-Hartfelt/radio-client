@@ -159,6 +159,7 @@ impl<'a> LiteralParser<'a> {
             }
             10 => {
                 let mut text = None;
+                let mut type_seen = false;
                 let mut extras_seen = false;
                 loop {
                     let kind = self.take(1)?[0];
@@ -166,6 +167,15 @@ impl<'a> LiteralParser<'a> {
                         return self.insert_literal(start, text?);
                     }
                     match (self.string()?, kind) {
+                        // Native Minestom announces a plain text component
+                        // explicitly as type="text". Do not interpret any
+                        // other type or accept duplicate declarations.
+                        (b"type", 8) if !type_seen => {
+                            if self.string()? != b"text" {
+                                return None;
+                            }
+                            type_seen = true;
+                        }
                         (b"text", 8) if text.is_none() => text = Some(self.literal()?),
                         (b"extra", 9) if !extras_seen => {
                             extras_seen = true;
