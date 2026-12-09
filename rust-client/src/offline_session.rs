@@ -2464,6 +2464,103 @@ mod tests {
         assert_eq!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap()[12], 3);
     }
 
+
+    fn fixture_table_test_setup() -> (OfflineSession, BlockHit) {
+        let mut state = OfflineSession::default();
+        state.arm_fixture_table_acquisition().unwrap();
+        state.begin_direct_configuration().unwrap();
+        let state = respawn_test_configure(state);
+        let hit = BlockHit {
+            position: BlockPosition { x: 8, y: 2, z: 8 },
+            face: BlockFace::South,
+            cursor: [0.5, 0.625, 1.0],
+            inside_block: false,
+            world_border: false,
+        };
+        (state, hit)
+    }
+
+    const FIXTURE_TABLE_OPEN: &[u8] = b"\x02\x0c\x08\x00\x05Craft";
+
+    #[test]
+    fn fixture_table_uses_exact_block_once_and_waits_for_menu_not_ack() {
+        let (mut state, hit) = fixture_table_test_setup();
+        assert!(!state.fixture_table_can_request());
+        mining_inventory(&mut state, true);
+        assert!(state.encode_fixture_table_use(hit, 5310).unwrap().is_empty());
+        mining_inventory(&mut state, false);
+        assert!(state.fixture_table_can_request());
+        assert!(state.encode_fixture_table_use(hit, 5311).unwrap().is_empty());
+        let outside = BlockHit { world_border: true, ..hit };
+        assert!(state.encode_fixture_table_use(outside, 5310).unwrap().is_empty());
+        feed_swap_fixture(&mut state, 0, &[]);
+        assert!(state.encode_fixture_table_use(hit, 5310).unwrap().is_empty());
+        feed_swap_fixture(&mut state, 0, &[]);
+        assert_eq!(state.encode_fixture_table_use(hit, 5310).unwrap(),
+            [
+                26, 0x42, 0, 0, 0, 2, 0, 0, 0, 0x80, 2, 3, // Opaque hit position/face.
+                0x3f, 0, 0, 0, 0x3f, 0x20, 0, 0, 0x3f, 0x80, 0, 0, 0, 0, 1,
+            ],
+        );
+        assert!(state.encode_fixture_table_use(hit, 5310).unwrap().is_empty());
+        feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::WaitingForMenu);
+        assert!(state.encode_fixture_table_use(hit, 5310).unwrap().is_empty());
+        assert!(state.fill_fixture_recipe().is_err());
+        assert!(state.pickup_fixture_craft_output().is_err());
+        feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, FIXTURE_TABLE_OPEN);
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::WaitingForSnapshot);
+        assert!(state.fixture_craft().snapshot().is_none());
+        assert!(state.fill_fixture_recipe().is_err());
+
+        let mut stock = vec![2, 1, 46];
+        for slot in 0..46 {
+            if slot == 10 { stock.extend([2, 0xa1, 1, 0, 0]); }
+            else { stock.push(0); }
+        }
+        stock.push(0); // no carried item
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT, &stock);
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::Ready);
+        assert_eq!(state.fill_fixture_recipe().unwrap(), [4, 0x27, 2, 7, 0]);
+        assert!(state.pickup_fixture_craft_output().is_err());
+    }
+
+    #[test]
+    fn fixture_table_open_is_pending_only_exact_and_one_lifetime() {
+        for early_screen in [
+            FIXTURE_TABLE_OPEN,
+            &b"\x02\x0b\x08\x00\x05Craft"[..],
+        ] {
+            let (mut state, hit) = fixture_table_test_setup();
+            mining_inventory(&mut state, false);
+            feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, early_screen);
+            assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::NotConfirmed);
+            assert!(state.encode_fixture_table_use(hit, 5310).unwrap().is_empty());
+            feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, FIXTURE_TABLE_OPEN);
+            assert!(state.fill_fixture_recipe().is_err());
+        }
+        let (mut state, hit) = fixture_table_test_setup();
+        mining_inventory(&mut state, false);
+        state.encode_fixture_table_use(hit, 5310).unwrap();
+        feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, b"\x01\x0c\x08\x00\x05Craft");
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::NotConfirmed);
+        feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, FIXTURE_TABLE_OPEN);
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::NotConfirmed);
+
+        let (mut state, hit) = fixture_table_test_setup();
+        mining_inventory(&mut state, false);
+        state.encode_fixture_table_use(hit, 5310).unwrap();
+        // A bundled menu does not become authoritative before the delimiter.
+        feed_swap_fixture(&mut state, 0, &[]);
+        feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, FIXTURE_TABLE_OPEN);
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::WaitingForMenu);
+        feed_swap_fixture(&mut state, 0, &[]);
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::WaitingForSnapshot);
+        feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[1]); // Open before ACK also valid.
+        feed_swap_fixture(&mut state, CLIENTBOUND_OPEN_SCREEN, FIXTURE_TABLE_OPEN);
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::NotConfirmed);
+    }
+
     fn respawn_test_teleport(flags: u32) -> Vec<u8> {
         let mut body = vec![0xac, 2]; // absolute teleport ID 300
         for value in [8.25f64, 64.0, -2.25, 0.25, 0.0, -0.25] {
