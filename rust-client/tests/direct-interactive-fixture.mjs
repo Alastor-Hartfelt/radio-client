@@ -9,6 +9,8 @@ import {
 } from './direct-interactive-peer.mjs';
 import { fixtureSlabChunk, slabFixture } from './slab-terrain-peer.mjs';
 import { createMenuSwapPeer } from './menu-swap-peer.mjs';
+import { createJumpTerrainPeer } from './jump-terrain-peer.mjs';
+import { fixturePlaceholderChunk, placeholderBlock, placeholderNeighbor, replacePlaceholderWithAir } from './placeholder-terrain-peer.mjs';
 
 const webgpu = process.argv.includes('--webgpu');
 
@@ -28,7 +30,7 @@ const server = http.createServer(async ({ url }, res) => {
 const wsServer = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 const errors = [];
 const sessions = new Map();
-const routes = new Set(['/first', '/reconnect', '/early-close', '/slabs', '/inventory', '/gpu-fallback', '/gpu-handoff']);
+const routes = new Set(['/first', '/reconnect', '/early-close', '/slabs', '/inventory', '/gpu-fallback', '/gpu-handoff', '/jump', '/jump-ceiling', '/placeholder']);
 server.on('upgrade', (req, socket, head) => {
   if (!routes.has(req.url) || req.headers.origin !== 'http://127.0.0.1:' + server.address().port) {
     socket.destroy();
@@ -73,7 +75,10 @@ wsServer.on('connection', (socket, { url }) => {
       return true;
     };
   }
-  const peer = url === '/inventory' ? createMenuSwapPeer(options) : createDirectInteractivePeer(options);
+  if (url === '/placeholder') options.column = fixturePlaceholderChunk;
+  const peer = url === '/inventory' ? createMenuSwapPeer(options) :
+    (url === '/jump' || url === '/jump-ceiling') ? createJumpTerrainPeer({ ...options, ceiling: url === '/jump-ceiling' }) :
+    createDirectInteractivePeer(options);
   const session = { peer, socket, slabHits };
   sessions.set(url, session);
   socket.on('message', (bytes, binary) => {
@@ -115,6 +120,10 @@ async function open(route, page = null) {
     let start = () => mod.probe_eagler_local_interactive(url, username);
     if (route === '/inventory') {
       start = () => mod.probe_eagler_local_inventory(url, username);
+    } else if (route === '/jump' || route === '/jump-ceiling') {
+      start = () => mod.probe_eagler_local_jump(url, username);
+    } else if (route === '/placeholder') {
+      start = () => mod.probe_eagler_local_placeholder_terrain(url, username);
     } else if (route === '/gpu-handoff') {
       // This injected callback checks the Rust/Wasm adapter, not GPU pixels.
       const calls = { upload: [], draw: 0 };
@@ -357,8 +366,76 @@ try {
   handoff.socket.close(1000, 'gpu handoff complete');
   assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
   await eventually(() => handoff.peer.closed?.code === 1000);
+
+  for (const route of ['/jump', '/jump-ceiling']) {
+    await open(route, page);
+    await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
+      null, { timeout: 4000 });
+    const jumping = sessions.get(route);
+    await eventually(() => jumping.peer.chunkAcks === 1 && jumping.peer.keepAliveReplies === 1);
+    await canvas.focus();
+    await page.waitForFunction(() => document.querySelector('#game').dataset.grounded === 'true',
+      null, { timeout: 4000 });
+    jumping.peer.beginJump();
+    await page.keyboard.down('Space');
+    try {
+      await eventually(() => jumping.peer.jumpState === 'landed');
+      const order = jumping.peer.jumpOrder;
+      assert.ok(order && Number.isInteger(order.riseAt) && Number.isInteger(order.descentAt) && Number.isInteger(order.landingAt) &&
+        order.riseAt < order.descentAt && order.descentAt < order.landingAt);
+      if (route === '/jump-ceiling') {
+        assert.ok(jumping.peer.peakY <= 1.25, 'head contact must cap jump height');
+      } else {
+        assert.ok(jumping.peer.peakY > 1.5, 'open jump must clear a half block');
+        // One heartbeat after ground contact keeps the held key active across
+        // subsequent frames; the peer rejects an unsolicited second rise.
+        jumping.peer.keepAlive();
+        await eventually(() => jumping.peer.keepAliveReplies === 2);
+      }
+      assert.equal(await canvas.getAttribute('data-grounded'), 'true');
+    } finally {
+      await page.keyboard.up('Space');
+    }
+    jumping.socket.close(1000, 'jump fixture complete');
+    assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
+    await eventually(() => jumping.peer.closed?.code === 1000);
+  }
+
+  await open('/placeholder', page);
+  await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
+    null, { timeout: 4000 });
+  const unknown = sessions.get('/placeholder');
+  await eventually(() => unknown.peer.chunkAcks === 1 && unknown.peer.keepAliveReplies === 1);
+  function placeholderPixels(buffer) {
+    const { data } = PNG.sync.read(buffer);
+    let count = 0;
+    for (let p = 0; p < data.length; p += 4) {
+      if (data[p] > data[p + 1] + 35 && data[p + 2] > data[p + 1] + 25) count++;
+    }
+    return count;
+  }
+  assert.ok(placeholderPixels(await canvas.screenshot()) > 100, 'unknown terrain has explicit placeholder pixels');
+  await canvas.focus();
+  await page.keyboard.down('w');
+  try {
+    await page.waitForFunction(() => document.querySelector('#game').dataset.collision === 'blocked',
+      null, { timeout: 4000 });
+    await eventually(() => unknown.peer.movement.some(({ collided }) => collided));
+  } finally {
+    await page.keyboard.up('w');
+  }
+  const unknownRevision = Number(await canvas.getAttribute('data-terrain-revision'));
+  for (const position of [placeholderBlock, placeholderNeighbor]) {
+    unknown.peer.sendPlay(replacePlaceholderWithAir(position));
+  }
+  await page.waitForFunction(revision => Number(document.querySelector('#game').dataset.terrainRevision) >= revision + 2,
+    unknownRevision, { timeout: 4000 });
+  assert.equal(placeholderPixels(await canvas.screenshot()), 0, 'authoritative air removes the opaque placeholder');
+  unknown.socket.close(1000, 'placeholder fixture complete');
+  assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
+  await eventually(() => unknown.peer.closed?.code === 1000);
   assert.deepEqual(errors, []);
-  console.log('Chromium/WASM ' + (webgpu ? 'WebGPU' : 'WebGL2') + ': sustained direct EaglerX, dynamic terrain, authoritative inventory and startup fallback; WebGPU callback handoff checked separately.');
+  console.log('Chromium/WASM ' + (webgpu ? 'WebGPU' : 'WebGL2') + ': sustained direct EaglerX, dynamic terrain, inventory, jump/ceiling, placeholder terrain and fallback; WebGPU callback handoff checked separately.');
 } finally {
   await browser?.close();
   for (const client of wsServer.clients) client.terminate();
