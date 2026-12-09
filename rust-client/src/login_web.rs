@@ -468,6 +468,7 @@ impl Probe {
                 let mut display = live.terrain.borrow_mut();
                 display.connected = false;
                 display.preview_names = None;
+                display.preview_dimension_loaded = None;
                 display.readonly_observer_drawn_at = None;
                 display.craft_lifetime_drawn_scene = None;
                 if let Some(scope) = display.creative_roundtrip.as_mut() { scope.retire(); }
@@ -613,11 +614,13 @@ impl Probe {
                 let mut world = live.terrain.borrow_mut();
                 world.preview_audio_retired = true;
                 world.preview_names = None;
+                world.preview_dimension_loaded = None;
                 world.sounds.clear();
             }
             if let Some(renderer) = &live.renderer {
                 renderer.mute_preview_audio();
                 renderer.retire_preview_presence();
+                renderer.clear_preview_dimension();
                 renderer.retire_preview_mouse_look();
                 renderer.retire_preview_jump();
             }
@@ -1700,6 +1703,12 @@ impl Probe {
                 [change.x, change.y, change.z] == [8, 1, 8] && change.state_id == crate::world::AIR))
         });
         if reset_scene {
+            if self.direct_preview_leaving == Some(false) {
+                live.terrain.borrow_mut().preview_dimension_loaded = None;
+                if let Some(renderer) = live.renderer.as_ref() {
+                    renderer.clear_preview_dimension();
+                }
+            }
             if let Some(trial) = live.creative_trial.as_mut() {
                 trial.invalidate();
             }
