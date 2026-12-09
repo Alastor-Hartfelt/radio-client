@@ -29,7 +29,7 @@ use crate::{
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
-    loopback_fixture::{combined_target_from_href, craft_target_from_href, direct_creative_target_from_href, direct_observer_target_from_href, door_target_from_href, durability_mining_target_matches, half_step_target_matches, port as fixture_port, stair_ascent_target_matches, wisp_creative_target_matches, HOST},
+    loopback_fixture::{combined_target_from_href, craft_target_from_href, direct_creative_target_from_href, direct_observer_target_from_href, door_target_from_href, durability_mining_target_matches, half_step_target_matches, port as fixture_port, preview_target_from_href, stair_ascent_target_matches, wisp_creative_target_matches, HOST},
     offline_session::{CombatVictim, OfflineSession, Phase, PlayerLoadRequest, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     player_status::GameMode,
@@ -62,6 +62,8 @@ const OBSERVATION_EXCHANGE_LIMIT: usize = 64 * 1024 * 1024;
 const OBSERVATION_JOIN_GRACE_MS: i32 = 15_000;
 const OBSERVATION_COMPLETE: &str = "Synthetic read-only Wisp observation completed";
 const COMBINED_WEBGPU_ABORTED: &str = "combined WebGPU fixture aborted";
+const DIRECT_PREVIEW_LEFT: &str = "Direct local preview left";
+const DIRECT_PREVIEW_OWNED_LIFETIME_MS: i32 = 600_000;
 const DIRECT_OBSERVATION_COMPLETE: &str = "Direct loopback observation completed";
 const DIRECT_OBSERVATION_MS: i32 = 300_000;
 const DIRECT_CLOSE_GRACE_MS: i32 = 5_000;
@@ -387,6 +389,7 @@ struct Probe {
     received: usize,
     observation_minimum_ms: Option<i32>,
     direct_observation: Option<DirectObservationProof>,
+    direct_preview_leaving: Option<bool>,
     opened: bool,
     done: bool,
     waiting_for_flush: bool,
@@ -464,7 +467,9 @@ impl Probe {
             Ok(()) => {
                 let _ = self.resolve.call1(
                     &JsValue::UNDEFINED,
-                    &JsValue::from_str(if self.direct_observation.is_some() {
+                    &JsValue::from_str(if self.direct_preview_leaving.is_some() {
+                        DIRECT_PREVIEW_LEFT
+                    } else if self.direct_observation.is_some() {
                         DIRECT_OBSERVATION_COMPLETE
                     } else if self.observation_minimum_ms.is_some() {
                         OBSERVATION_COMPLETE
@@ -503,6 +508,36 @@ impl Probe {
             .then_some(world.readonly_observer_drawn_at)
             .flatten()
             .filter(|(epoch, _)| *epoch == world.motion_epoch)
+    }
+
+    fn leave_preview(&mut self, owner: &Weak<RefCell<Self>>) {
+        if self.done || self.direct_preview_leaving != Some(false) {
+            return;
+        }
+        if self.direct_draw_mark().is_none() || self.socket.ready_state() != WebSocket::OPEN {
+            self.settle(Err(JsValue::from_str("Local preview canceled before a rendered join")));
+            return;
+        }
+        self.direct_preview_leaving = Some(true);
+        if let Err(error) = self.socket.close_with_code(1000) {
+            self.settle(Err(error));
+            return;
+        }
+        if let Some(timer) = self.timer.take() {
+            self.window.clear_timeout_with_handle(timer);
+        }
+        let owner = owner.clone();
+        let timeout = Closure::once_into_js(move || {
+            if let Some(probe) = owner.upgrade() {
+                probe.borrow_mut().settle(Err(JsValue::from_str("Local preview did not receive normal close")));
+            }
+        });
+        match self.window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            timeout.unchecked_ref(), DIRECT_CLOSE_GRACE_MS,
+        ) {
+            Ok(timer) => self.timer = Some(timer),
+            Err(error) => self.settle(Err(error)),
+        }
     }
 
     fn stop_observation(&mut self, owner: &Weak<RefCell<Self>>) {
@@ -610,7 +645,8 @@ impl Probe {
         force: bool,
         trusted_directional_attempt: bool,
     ) -> Result<(), JsValue> {
-        if self.direct_observation.as_ref().is_some_and(DirectObservationProof::is_closing) {
+        if self.direct_observation.as_ref().is_some_and(DirectObservationProof::is_closing)
+            || self.direct_preview_leaving.is_some_and(|leaving| leaving || !trusted_directional_attempt) {
             return Ok(());
         }
         let draw_mark = if self.direct_observation.is_some() {
@@ -756,6 +792,9 @@ impl Probe {
     }
 
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+        if self.direct_preview_leaving.is_some() {
+            return Ok(());
+        }
         if self.live.as_ref().is_some_and(|live| live.creative_trial.is_some()) {
             return self.send_scoped_creative_break(target, command);
         }
@@ -1008,6 +1047,9 @@ impl Probe {
     }
 
     fn send_selection(&mut self, slot: u8) -> Result<(), JsValue> {
+        if self.direct_preview_leaving.is_some() {
+            return Ok(());
+        }
         if self.done || self.observation_minimum_ms.is_some()
             || !self.live.as_ref().is_some_and(|live| {
                 live.started && !live.system_chat_probe && !live.craft_table_probe && !live.door_probe
@@ -1665,7 +1707,7 @@ impl Probe {
                 live.half_step_probe,
                 live.stair_ascent_probe,
                 live.creative_trial.is_some(),
-                self.direct_observation.is_some(),
+                self.direct_observation.is_some() || self.direct_preview_leaving.is_some(),
             )?;
             live.renderer = Some(renderer);
             live.started = true;
@@ -1857,8 +1899,9 @@ impl Probe {
         event: MessageEvent,
         probe: &Weak<RefCell<Self>>,
     ) -> Result<bool, JsValue> {
-        if self.direct_observation.as_ref().is_some_and(DirectObservationProof::is_closing) {
-            return Err(JsValue::from_str("Direct observation received data during close"));
+        if self.direct_observation.as_ref().is_some_and(DirectObservationProof::is_closing)
+            || self.direct_preview_leaving == Some(true) {
+            return Err(JsValue::from_str("Direct operator received data during close"));
         }
         if !self.opened {
             return Err(JsValue::from_str("login fixture sent data before opening"));
@@ -2141,7 +2184,25 @@ pub fn probe_eagler_local_observe(proxy_port: JsValue) -> Result<Object, JsValue
     let done = local_direct_live_impl(&url, "RadioFixture", DirectFixtureOptions {
         jump_probe: true, // Normal grounded collision; the observer ignores Space.
         ..Default::default()
-    }, Some((output.clone(), DIRECT_OBSERVATION_MS)))?;
+    }, Some((output.clone(), DIRECT_OBSERVATION_MS)), None)?;
+    Reflect::set(&output, &JsValue::from_str("done"), &done)?;
+    Ok(output)
+}
+
+/// Read-only local preview. Only its built-in loopback relay path is dialed.
+#[wasm_bindgen]
+pub fn probe_eagler_local_preview() -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Local preview requires the exact numeric-loopback page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href")).ok()
+        .and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let target = preview_target_from_href(&href).ok_or_else(invalid)?;
+    let output = Object::new();
+    let done = local_direct_live_impl(&target, "RadioFixture", DirectFixtureOptions {
+        jump_probe: true, // Grounded movement; separate trusted WASD gate disables Space.
+        ..Default::default()
+    }, None, Some(output.clone()))?;
     Reflect::set(&output, &JsValue::from_str("done"), &done)?;
     Ok(output)
 }
@@ -2626,7 +2687,7 @@ fn local_direct_live(
     username: &str,
     options: DirectFixtureOptions,
 ) -> Result<Promise, JsValue> {
-    local_direct_live_impl(url, username, options, None)
+    local_direct_live_impl(url, username, options, None, None)
 }
 
 fn local_direct_live_impl(
@@ -2634,6 +2695,7 @@ fn local_direct_live_impl(
     username: &str,
     options: DirectFixtureOptions,
     observation: Option<(Object, i32)>,
+    preview: Option<Object>,
 ) -> Result<Promise, JsValue> {
     fixture_port(url)
         .ok_or_else(|| JsValue::from_str("direct fixture requires ws://127.0.0.1:<port>"))?;
@@ -2691,8 +2753,8 @@ fn local_direct_live_impl(
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
     let mut live = LiveProbe::new()?;
     if options.creative_trial {
-        if observation.is_some() {
-            return Err(JsValue::from_str("Direct Creative witness cannot share a read-only observer"));
+        if observation.is_some() || preview.is_some() {
+            return Err(JsValue::from_str("Direct Creative witness cannot share a read-only operator"));
         }
         live.creative_trial = Some(CreativeTrial { direct_only: true, ..Default::default() });
     }
@@ -2741,6 +2803,7 @@ fn local_direct_live_impl(
         true,
         observation,
         options.abort_signal,
+        preview,
     )
 }
 
@@ -2809,6 +2872,7 @@ fn local_login_impl(
         test_terrain,
         observation,
         None,
+        None,
     )
 }
 
@@ -2823,6 +2887,7 @@ fn start_probe(
     test_terrain: bool,
     observation: Option<(Object, i32)>,
     abort_signal: Option<AbortSignal>,
+    preview: Option<Object>,
 ) -> Result<Promise, JsValue> {
     let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
@@ -2850,6 +2915,7 @@ fn start_probe(
             received: 0,
             observation_minimum_ms,
             direct_observation,
+            direct_preview_leaving: preview.as_ref().map(|_| false),
             opened: false,
             done: false,
             waiting_for_flush: false,
@@ -2900,6 +2966,21 @@ fn start_probe(
                 return;
             }
         }
+        if let Some(output) = preview.as_ref() {
+            let weak = Rc::downgrade(&probe);
+            let leave = Closure::<dyn FnMut()>::new(move || {
+                if let Some(owner) = weak.upgrade() {
+                    if let Ok(mut state) = owner.try_borrow_mut() {
+                        state.leave_preview(&weak);
+                    }
+                }
+            }).into_js_value();
+            if !matches!(Reflect::set(output, &JsValue::from_str("leave"), &leave), Ok(true)) {
+                probe.borrow_mut().settle(Err(JsValue::from_str("could not mount preview Leave")));
+                return;
+            }
+        }
+
         let state = Rc::clone(&probe);
         let open = Closure::wrap(Box::new(move |_: Event| {
             let mut state = state.borrow_mut();
@@ -2936,6 +3017,19 @@ fn start_probe(
         let closed = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
             let mut state = state.borrow_mut();
             if state.done {
+                return;
+            }
+            if let Some(leaving) = state.direct_preview_leaving {
+                let result = if leaving && event.was_clean() && event.code() == 1000 {
+                    match &mut state.engine {
+                        Engine::Direct(direct) => direct.finish_play_input().map_err(|_|
+                            JsValue::from_str("incomplete local preview stream")),
+                        _ => Err(JsValue::from_str("missing local preview stream")),
+                    }
+                } else {
+                    Err(JsValue::from_str("Direct local preview disconnected without acknowledged Leave"))
+                };
+                state.settle(result);
                 return;
             }
             if let Some(observation) = &state.direct_observation {
@@ -3041,9 +3135,23 @@ fn start_probe(
 
         let state = Rc::clone(&probe);
         let timeout = Closure::wrap(Box::new(move || {
-            state
-                .borrow_mut()
-                .settle(Err(JsValue::from_str("login fixture timed out")));
+            let mut current = state.borrow_mut();
+            if current.direct_preview_leaving == Some(false) && current.direct_draw_mark().is_some() {
+                let owner = Rc::downgrade(&state);
+                let expire = Closure::once_into_js(move || {
+                    if let Some(state) = owner.upgrade() {
+                        state.borrow_mut().settle(Err(JsValue::from_str("Local preview time limit reached")));
+                    }
+                });
+                match current.window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    expire.unchecked_ref(), DIRECT_PREVIEW_OWNED_LIFETIME_MS - timeout_ms,
+                ) {
+                    Ok(timer) => current.timer = Some(timer),
+                    Err(error) => current.settle(Err(error)),
+                }
+            } else {
+                current.settle(Err(JsValue::from_str("login fixture timed out")));
+            }
         }) as Box<dyn FnMut()>)
         .into_js_value();
         match window.set_timeout_with_callback_and_timeout_and_arguments_0(
