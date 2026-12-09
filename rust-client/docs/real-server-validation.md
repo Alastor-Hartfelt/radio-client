@@ -143,8 +143,17 @@ On an authorized disposable survival backend, verify a plain dirt target
 with empty hands and no movement or mining modifiers. Compare accepted
 start, release, and completion to visible server block updates. Keep logs to
 packet identifiers and pass/fail; do not treat a completed local stopwatch
-or sequence acknowledgement as server agreement. No drops, wear, tool
-modifiers, stone completion, or physical touch support is claimed here.
+or sequence acknowledgement as server agreement.
+
+The separate synthetic tool fixture accepts only a server-confirmed single,
+component-free wooden pickaxe (item 941) or stone pickaxe (item 951) on
+ordinary stone (state 1). It compares the two default 26.2 speeds after
+acknowledgement while keeping the block visible until server authority.
+Changing tools and restoring the original tool in the same bundle still
+cancels an active attempt. Use the same dry, grounded conditions and
+ordinary stone when checking a future authorized server; do not generalize
+to effect-modified mining, configurable tool components, wear, drops,
+empty-hand stone completion, or physical touch.
 
 ## Entity feedback scope
 
