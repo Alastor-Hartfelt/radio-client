@@ -10,6 +10,7 @@ import { WebSocketServer } from 'ws';
 import { createLoginPeer, expectedTrace, loginUsername } from './login-relay-peer.mjs';
 import { fixtureChunk, fixtureOverworldDimension, terrainSpawn, terrainYaw } from './network-terrain-peer.mjs';
 
+const portalCorrection = process.argv.includes('--portal-correction');
 const host = '127.0.0.1';
 const path = '/fixture-readiness-credit';
 const mode = '/compression-mixed';
@@ -20,19 +21,28 @@ const chunk = fixtureChunk(fixtureOverworldDimension);
 const dimension = Buffer.from('minecraft:overworld');
 const respawn = Buffer.concat([
   Buffer.from([0x52, 0, dimension.length]), dimension, Buffer.alloc(8),
-  Buffer.from([1, 0xff, 0, 1, 0, 0, 0, 0]),
+  Buffer.from([1, 0xff, 0, 1, 0, 0, 0, portalCorrection ? 3 : 0]),
 ]);
 const nextTeleportId = 45;
 const position = Buffer.alloc(62);
 position.set([0x48, nextTeleportId]);
 const expectedPose = Buffer.alloc(34);
 expectedPose[0] = 0x1f;
-terrainSpawn.forEach((value, index) => {
+const newFeet = portalCorrection ? [9, 1, 11] : terrainSpawn;
+newFeet.forEach((value, index) => {
   position.writeDoubleBE(value, 2 + 8 * index);
   expectedPose.writeDoubleBE(value, 1 + 8 * index);
 });
-position.writeFloatBE(terrainYaw, 50);
-expectedPose.writeFloatBE(terrainYaw, 25);
+// Stock portal-style relative flags: yaw/pitch, XYZ velocity and rotation
+// of the previous velocity (zero here), but absolute XYZ. The initial
+// synthetic server position has yaw 180, pitch 0, and zero velocity.
+position.writeFloatBE(portalCorrection ? -31.25 : terrainYaw, 50);
+if (portalCorrection) {
+  position.writeFloatBE(12.5, 54);
+  position.writeUInt32BE(0x1f8, 58);
+}
+expectedPose.writeFloatBE(portalCorrection ? 148.75 : terrainYaw, 25);
+if (portalCorrection) expectedPose.writeFloatBE(12.5, 29);
 const expectedAck = Buffer.from([0, nextTeleportId]);
 
 function varint(value) {
@@ -95,6 +105,7 @@ let upgraded = 0;
 let staged = false;
 let connected = false;
 let bytesSeen = 0;
+let networkClose = false;
 const wispData = Buffer.from([2, 1, 0, 0, 0]);
 const wispClose = Buffer.from([4, 1, 0, 0, 0, 2]);
 function credit(count) {
@@ -135,6 +146,10 @@ server.on('upgrade', (req, socket, head) => {
           return;
         }
         if (body.equals(wispClose)) return;
+        if (body.equals(Buffer.from([4, 1, 0, 0, 0, 3]))) {
+          networkClose = true;
+          return;
+        }
         assert.deepEqual(body.subarray(0, 5), wispData, 'only Wisp stream-1 DATA');
         assert.ok(streamCredits > 0, 'client attempted DATA at explicit zero credit');
         --streamCredits;
@@ -143,7 +158,13 @@ server.on('upgrade', (req, socket, head) => {
         assert.ok(bytesSeen < 16 * 1024);
         if (manual) received.push({ wire, packets: frames(wire) });
         else {
+          const before = peer.trace.at(-1);
           peer.receive(wire, true);
+          if (portalCorrection && before !== 'play-spawn-position' && peer.trace.at(-1) === 'play-spawn-position') {
+            const initial = frames(wire).find(packet => packet[0] === 0x1f);
+            assert.ok(initial && initial.length === 34, 'exact initial authored pose was echoed');
+            assert.deepEqual([initial.readFloatBE(25), initial.readFloatBE(29)], [180, 0]);
+          }
           credit(1);
         }
       } catch (error) {
@@ -209,8 +230,10 @@ try {
   assert.deepEqual(received, [], 'explicit zero credit forbids sending the compiled old readiness');
 
   play(respawn, position, reason);
-  await until(async () => await field('terrain-remesh-serial') > oldRemesh && await field('vertices') === 0,
-    'valid Respawn did not clear the compiled old feet section');
+  await until(async () => networkClose ||
+    (await field('terrain-remesh-serial') > oldRemesh && await field('vertices') === 0),
+  'valid Respawn did not clear the compiled old feet section');
+  if (networkClose) assert.fail(JSON.stringify(await page.evaluate(() => globalThis.staleReadyDone)));
   assert.deepEqual(received, [], 'new teleport replies are queued at zero credit as well');
   credit(1);
   await until(() => received.length >= 1, 'new teleport packet pair did not drain');
@@ -237,7 +260,9 @@ try {
     'after credited readiness, duplicates must stay silent while ordinary replies drain');
   assert.deepEqual(received.flatMap(event => event.packets).filter(packet => packet[0] === 0x2c), [ready]);
   assert.deepEqual(errors, []);
-  console.log('Packaged Wisp: old queued Player Loaded discarded across Respawn; new exact teleport pair drained first, then one new 776 Player Loaded with no duplicate.');
+  console.log(portalCorrection
+    ? 'Packaged Wisp: stock-style 0x1f8 correction after keep3 Respawn echoed exact absolute XYZ and resolved yaw/pitch before new terrain readiness.'
+    : 'Packaged Wisp: old queued Player Loaded discarded across Respawn; new exact teleport pair drained first, then one new 776 Player Loaded with no duplicate.');
 } finally {
   await browser?.close();
   ws?.terminate();
