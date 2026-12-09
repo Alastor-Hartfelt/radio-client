@@ -2,11 +2,15 @@
 //!
 //! IDs and layouts checked against `mj41/mc26-data@e8fe67509133c2999aaf40fa810f3b6a4a8c2a58`
 //! (`packets.json`, `packet_schema.json`, `docs/protocol.md`). This module
-//! deliberately rejects all item component patches, does not validate registry
-//! membership, and does not implement container clicks or authorize creative mode.
+//! keeps editable inventory component-free. Its separate receipt parser validates
+//! a bounded subset of component patches without converting them into ItemStack.
+//! This module does not implement container clicks or authorize creative mode.
 //! Serverbound encoders return the packet ID separately from the unframed payload.
 
-use crate::protocol::{decode_varint, encode_varint, DecodeError};
+use crate::{
+    network_nbt,
+    protocol::{decode_varint, encode_varint, DecodeError},
+};
 
 pub const CLIENTBOUND_CONTAINER_CONTENT: i32 = 0x12;
 pub const CLIENTBOUND_CONTAINER_SLOT: i32 = 0x14;
@@ -206,6 +210,126 @@ impl Input<'_> {
     }
 }
 
+// Stock Java 26.2 protocol registry domains from the pinned registries.json.
+const RECEIPT_ITEM_COUNT: i32 = 1537;
+const COMPONENT_COUNT: i32 = 111;
+const MAX_RECEIPT_STACK_BYTES: usize = 64 * 1024;
+const MAX_TEXT_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StackReceiptError {
+    Incomplete,
+    InvalidVarInt,
+    InvalidStackCount,
+    InvalidItemId,
+    InvalidComponentCount,
+    InvalidComponentId,
+    DuplicateComponent,
+    UnsupportedComponents,
+    InvalidDamage,
+    InvalidText,
+    InvalidLoreCount,
+}
+
+/// Validate a trusted vanilla OPTIONAL_ITEM_STACK prefix exactly as transmitted.
+/// The returned slice includes the complete component patch; no editable
+/// ItemStack is produced and no byte in an unknown added component is skipped.
+/// This is not the length-delimited untrusted component codec.
+pub(crate) fn validate_received_stack_prefix(bytes: &[u8]) -> Result<&[u8], StackReceiptError> {
+    use StackReceiptError::*;
+    let bounded = &bytes[..bytes.len().min(MAX_RECEIPT_STACK_BYTES)];
+    let mut input = ReceiptInput(bounded);
+    let count = input.varint()?;
+    if count == 0 && bytes.first() == Some(&0) {
+        return Ok(&bytes[..1]);
+    }
+    // Retain the caller's strict canonical empty policy, although the Mojang
+    // decoder also consumes negative counts as empty.
+    if count <= 0 || count as u32 > MAX_STACK_COUNT {
+        return Err(InvalidStackCount);
+    }
+    if !(1..RECEIPT_ITEM_COUNT).contains(&input.varint()?) {
+        return Err(InvalidItemId);
+    }
+    let add = input.varint()?;
+    let remove = input.varint()?;
+    if add < 0 || remove < 0 || i64::from(add) + i64::from(remove) > i64::from(COMPONENT_COUNT) {
+        return Err(InvalidComponentCount);
+    }
+    let mut seen = 0u128;
+    for _ in 0..add {
+        match input.component_id(&mut seen)? {
+            3 => {
+                // DataComponents.DAMAGE uses the nonnegative VarInt codec.
+                if input.varint()? < 0 {
+                    return Err(InvalidDamage);
+                }
+            }
+            4 => {}             // UNBREAKABLE is Unit in 26.2, not an old tooltip Boolean.
+            6 => input.text()?, // CUSTOM_NAME
+            11 => {
+                let lines = input.varint()?;
+                if !(0..=256).contains(&lines) {
+                    return Err(InvalidLoreCount);
+                }
+                for _ in 0..lines {
+                    input.text()?;
+                }
+            }
+            _ => return Err(UnsupportedComponents),
+        }
+    }
+    for _ in 0..remove {
+        // Removal is a registry ID alone. No payload codec is required.
+        input.component_id(&mut seen)?;
+    }
+    Ok(&bytes[..bounded.len() - input.0.len()])
+}
+
+struct ReceiptInput<'a>(&'a [u8]);
+
+impl ReceiptInput<'_> {
+    fn varint(&mut self) -> Result<i32, StackReceiptError> {
+        let (value, used) = decode_varint(self.0).map_err(|error| match error {
+            DecodeError::Incomplete => StackReceiptError::Incomplete,
+            DecodeError::Overflow => StackReceiptError::InvalidVarInt,
+        })?;
+        self.0 = &self.0[used..];
+        Ok(value)
+    }
+
+    fn component_id(&mut self, seen: &mut u128) -> Result<i32, StackReceiptError> {
+        let id = self.varint()?;
+        if !(0..COMPONENT_COUNT).contains(&id) {
+            return Err(StackReceiptError::InvalidComponentId);
+        }
+        let mask = 1u128 << id;
+        if *seen & mask != 0 {
+            return Err(StackReceiptError::DuplicateComponent);
+        }
+        *seen |= mask;
+        Ok(id)
+    }
+
+    fn text(&mut self) -> Result<(), StackReceiptError> {
+        let bounded = &self.0[..self.0.len().min(MAX_TEXT_BYTES)];
+        if bounded.is_empty() {
+            return Err(StackReceiptError::Incomplete);
+        }
+        if !matches!(bounded.first(), Some(8..=10)) {
+            return Err(StackReceiptError::InvalidText);
+        }
+        let (_, used) = network_nbt::decode_prefix(bounded).map_err(|err| match err {
+            network_nbt::NbtError::Incomplete if self.0.len() <= MAX_TEXT_BYTES => {
+                StackReceiptError::Incomplete
+            }
+            _ => StackReceiptError::InvalidText,
+        })?;
+        self.0 = &self.0[used..];
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +338,70 @@ mod tests {
         item_id: 300,
         count: 64,
     });
+
+    #[test]
+    fn receipt_preserves_exact_supported_component_bytes_and_stops_before_next_field() {
+        const STACK: &[u8] =
+            b"\x01\xbf\x07\x04\x01\x03\x07\x04\x06\x08\0\x01X\x0b\x01\x08\0\x01L\0";
+        let mut input = STACK.to_vec();
+        input.extend([0xff, 0x04]);
+        assert_eq!(validate_received_stack_prefix(&input), Ok(STACK));
+        for end in 0..STACK.len() {
+            assert_eq!(
+                validate_received_stack_prefix(&STACK[..end]),
+                Err(StackReceiptError::Incomplete)
+            );
+        }
+        // Same valid component stack cannot become the sendable, component-free
+        // ItemStack representation used by the existing gameplay fixtures.
+        assert_eq!(
+            decode_clientbound(CLIENTBOUND_CURSOR_ITEM, STACK),
+            Err(InventoryError::UnsupportedComponents)
+        );
+        let mut content = vec![0, 1, 2, 0];
+        content.extend(STACK);
+        content.push(0);
+        assert_eq!(
+            decode_clientbound(CLIENTBOUND_CONTAINER_CONTENT, &content),
+            Err(InventoryError::UnsupportedComponents)
+        );
+    }
+
+    #[test]
+    fn unknown_additions_and_invalid_removals_never_desynchronize() {
+        use StackReceiptError::*;
+        let cases: &[(&[u8], StackReceiptError)] = &[
+            (&[1, 1, 1, 0, 1, 0xff], UnsupportedComponents),
+            (&[1, 1, 1, 0, 111], InvalidComponentId),
+            (&[1, 1, 0, 1, 111], InvalidComponentId),
+            (&[1, 1, 0, 2, 110, 110], DuplicateComponent),
+            (&[1, 1, 1, 1, 4, 4], DuplicateComponent),
+            (&[1, 1, 2, 0, 4, 4], DuplicateComponent),
+            (&[1, 1, 111, 1], InvalidComponentCount),
+            (
+                &[1, 1, 1, 0, 3, 0xff, 0xff, 0xff, 0xff, 0x0f],
+                InvalidDamage,
+            ),
+            (&[1, 1, 1, 0, 11, 0x81, 0x02], InvalidLoreCount),
+            (&[1, 1, 1, 0, 6, 8, 0, 1, 0xff], InvalidText),
+        ];
+        for &(bytes, expected) in cases {
+            assert_eq!(validate_received_stack_prefix(bytes), Err(expected));
+        }
+        assert_eq!(
+            validate_received_stack_prefix(&[1, 1, 0, 2, 110, 0, 99]),
+            Ok(&[1, 1, 0, 2, 110, 0][..])
+        );
+        // Exactly 256 lore strings is legal, but a single over-limit text is not.
+        let mut lore = vec![1, 1, 1, 0, 11, 0x80, 2];
+        for _ in 0..256 {
+            lore.extend([8, 0, 0]);
+        }
+        assert_eq!(validate_received_stack_prefix(&lore), Ok(lore.as_slice()));
+        let mut large = vec![1, 1, 1, 0, 6, 8, 0x40, 0];
+        large.resize(8 + MAX_TEXT_BYTES, b'x');
+        assert_eq!(validate_received_stack_prefix(&large), Err(InvalidText));
+    }
 
     #[test]
     fn decodes_exact_full_content_and_optional_stacks() {
