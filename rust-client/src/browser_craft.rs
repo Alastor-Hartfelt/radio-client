@@ -1,7 +1,11 @@
 //! Opt-in controls for the isolated authoritative recipe-fill fixture.
-//! Not a general crafting screen: one known recipe, no predicted items or extraction.
+//! Optional separate pickup path for one confirmed recipe. No predicted items.
 
-use crate::inventory_wire::ItemStack;
+use crate::{fixture_craft::OAK_PLANKS_ID, inventory_wire::ItemStack};
+
+fn fixture_planks(stack: ItemStack) -> bool {
+    stack.item_id == OAK_PLANKS_ID && stack.count == 4
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CraftChoice {
@@ -23,6 +27,9 @@ pub(crate) enum CraftPanelState {
     Pending,
     /// The caller observed authoritative contents after the fill request.
     Confirmed(Option<ItemStack>),
+    PickupReady(CraftChoice, ItemStack),
+    PickupPending,
+    PickupConfirmed(ItemStack),
     Unavailable,
     Closed,
 }
@@ -32,6 +39,7 @@ struct RequestGate {
     // A network callback may accept the request before the fixture's next
     // view update. Until that update, a second event must not resend it.
     in_flight: Option<CraftChoice>,
+    pickup_in_flight: Option<CraftChoice>,
 }
 
 impl RequestGate {
@@ -44,8 +52,22 @@ impl RequestGate {
             CraftPanelState::Ready(choice) if self.in_flight == Some(choice) => {
                 CraftPanelState::Pending
             }
+            CraftPanelState::PickupReady(choice, stack)
+                if !choice.is_valid() || !fixture_planks(stack) =>
+            {
+                self.pickup_in_flight = None;
+                CraftPanelState::Unavailable
+            }
+            CraftPanelState::PickupReady(choice, _) if self.pickup_in_flight == Some(choice) => {
+                CraftPanelState::PickupPending
+            }
+            CraftPanelState::PickupConfirmed(stack) if !fixture_planks(stack) => {
+                self.pickup_in_flight = None;
+                CraftPanelState::Unavailable
+            }
             state => {
                 self.in_flight = None;
+                self.pickup_in_flight = None;
                 state
             }
         }
@@ -57,6 +79,20 @@ impl RequestGate {
         };
         self.in_flight = Some(choice);
         Some(choice)
+    }
+
+    fn begin_pickup(&mut self, state: CraftPanelState) -> Option<CraftChoice> {
+        let CraftPanelState::PickupReady(choice, _) = self.view(state) else {
+            return None;
+        };
+        self.pickup_in_flight = Some(choice);
+        Some(choice)
+    }
+
+    fn cancel_pickup(&mut self, choice: CraftChoice) {
+        if self.pickup_in_flight == Some(choice) {
+            self.pickup_in_flight = None;
+        }
     }
 
     fn cancel(&mut self, choice: CraftChoice) {
@@ -82,12 +118,17 @@ mod dom {
     const RESULT_ID: &str = "fixture-craft-result";
     const HEADING_ID: &str = "fixture-craft-heading";
     const HELP_ID: &str = "fixture-craft-help";
+    const PICKUP_ID: &str = "fixture-craft-pickup";
+    const CURSOR_ID: &str = "fixture-craft-cursor";
+
+    type PickupRequest = Box<dyn FnMut(CraftChoice) -> bool>;
 
     struct PanelState {
         root: Element,
         button: Element,
         status: Element,
         result: Element,
+        pickup: Option<(Element, Element)>,
         current: Box<dyn Fn() -> CraftPanelState>,
         gate: RefCell<RequestGate>,
         displayed: Cell<Option<CraftPanelState>>,
@@ -96,7 +137,17 @@ mod dom {
     impl PanelState {
         fn sync(&self) -> Result<(), JsValue> {
             let current = (self.current)();
-            let view = self.gate.borrow_mut().view(current);
+            let view = if self.pickup.is_none()
+                && matches!(
+                    current,
+                    CraftPanelState::PickupReady(..)
+                        | CraftPanelState::PickupPending
+                        | CraftPanelState::PickupConfirmed(_)
+                ) {
+                CraftPanelState::Unavailable
+            } else {
+                self.gate.borrow_mut().view(current)
+            };
             if self.displayed.get() == Some(view) {
                 return Ok(());
             }
@@ -112,6 +163,19 @@ mod dom {
                     false,
                 ),
                 CraftPanelState::Confirmed(_) => ("confirmed", "Server contents received.", false),
+                CraftPanelState::PickupReady(..) => (
+                    "pickup-ready",
+                    "Server confirmed the result. Ready to request one pickup.",
+                    false,
+                ),
+                CraftPanelState::PickupPending => (
+                    "pickup-pending",
+                    "Pickup requested. Waiting for server confirmation.",
+                    false,
+                ),
+                CraftPanelState::PickupConfirmed(_) => {
+                    ("pickup-confirmed", "Server confirmed the pickup.", false)
+                }
                 CraftPanelState::Unavailable => {
                     ("unavailable", "No recipe result was confirmed.", false)
                 }
@@ -125,7 +189,12 @@ mod dom {
             self.root.set_attribute("data-state", key)?;
             self.status.set_text_content(Some(label));
 
-            if let CraftPanelState::Confirmed(stack) = view {
+            let result = match view {
+                CraftPanelState::Confirmed(stack) => Some(stack),
+                CraftPanelState::PickupReady(_, stack) => Some(Some(stack)),
+                _ => None,
+            };
+            if let Some(stack) = result {
                 let text = match stack {
                     Some(stack) => format!(
                         "Read-only result slot: item #{} × {}.",
@@ -139,6 +208,20 @@ mod dom {
                 self.result.set_attribute("hidden", "")?;
                 self.result.set_text_content(None);
             }
+            if let Some((button, cursor)) = self.pickup.as_ref() {
+                if matches!(view, CraftPanelState::PickupReady(..)) {
+                    button.remove_attribute("disabled")?;
+                } else {
+                    button.set_attribute("disabled", "")?;
+                }
+                if matches!(view, CraftPanelState::PickupConfirmed(_)) {
+                    cursor.set_text_content(Some("Server-confirmed cursor: oak planks × 4."));
+                    cursor.remove_attribute("hidden")?;
+                } else {
+                    cursor.set_attribute("hidden", "")?;
+                    cursor.set_text_content(None);
+                }
+            }
             self.displayed.set(Some(view));
             Ok(())
         }
@@ -147,6 +230,7 @@ mod dom {
     pub(crate) struct CraftPanel {
         state: Rc<PanelState>,
         click: Closure<dyn FnMut(Event)>,
+        pickup_click: Option<Closure<dyn FnMut(Event)>>,
     }
 
     impl CraftPanel {
@@ -158,7 +242,36 @@ mod dom {
             parent: &Element,
             recipe_label: &str,
             current: impl Fn() -> CraftPanelState + 'static,
+            request: impl FnMut(CraftChoice) -> bool + 'static,
+        ) -> Result<Self, JsValue> {
+            Self::mount_inner(document, parent, recipe_label, current, request, None)
+        }
+
+        pub(crate) fn mount_pickup(
+            document: &Document,
+            parent: &Element,
+            recipe_label: &str,
+            current: impl Fn() -> CraftPanelState + 'static,
+            request_fill: impl FnMut(CraftChoice) -> bool + 'static,
+            request_pickup: impl FnMut(CraftChoice) -> bool + 'static,
+        ) -> Result<Self, JsValue> {
+            Self::mount_inner(
+                document,
+                parent,
+                recipe_label,
+                current,
+                request_fill,
+                Some(Box::new(request_pickup)),
+            )
+        }
+
+        fn mount_inner(
+            document: &Document,
+            parent: &Element,
+            recipe_label: &str,
+            current: impl Fn() -> CraftPanelState + 'static,
             mut request: impl FnMut(CraftChoice) -> bool + 'static,
+            mut request_pickup: Option<PickupRequest>,
         ) -> Result<Self, JsValue> {
             if document.get_element_by_id(SECTION_ID).is_some() {
                 return Err(JsValue::from_str(
@@ -178,8 +291,13 @@ mod dom {
 
             let help = document.create_element("p")?;
             help.set_id(HELP_ID);
+            let explanation = if request_pickup.is_some() {
+                "Fill once, then request one pickup after a server-confirmed result."
+            } else {
+                "This requests one ingredient fill and never takes the result."
+            };
             help.set_text_content(Some(&format!(
-                "Known fixture recipe: {recipe_label}. This requests one ingredient fill and never takes the result.",
+                "Known fixture recipe: {recipe_label}. {explanation}"
             )));
             root.append_child(&help)?;
 
@@ -203,11 +321,31 @@ mod dom {
             result.set_attribute("hidden", "")?;
             root.append_child(&result)?;
 
+            let pickup = if request_pickup.is_some() {
+                let button = document.create_element("button")?;
+                button.set_id(PICKUP_ID);
+                button.set_attribute("type", "button")?;
+                button.set_attribute("disabled", "")?;
+                button.set_attribute("aria-describedby", &format!("{HELP_ID} {STATUS_ID}"))?;
+                button.set_attribute("style", "font:inherit;padding:.4rem .65rem")?;
+                button.set_text_content(Some("Take one confirmed result"));
+                root.append_child(&button)?;
+
+                let cursor = document.create_element("p")?;
+                cursor.set_id(CURSOR_ID);
+                cursor.set_attribute("hidden", "")?;
+                root.append_child(&cursor)?;
+                Some((button, cursor))
+            } else {
+                None
+            };
+
             let state = Rc::new(PanelState {
                 root,
                 button,
                 status,
                 result,
+                pickup,
                 current: Box::new(current),
                 gate: RefCell::new(RequestGate::default()),
                 displayed: Cell::new(None),
@@ -231,7 +369,35 @@ mod dom {
             state
                 .button
                 .add_event_listener_with_callback("click", click.as_ref().unchecked_ref())?;
-            let panel = Self { state, click };
+            let mut panel = Self {
+                state,
+                click,
+                pickup_click: None,
+            };
+            if let Some((button, _)) = panel.state.pickup.as_ref() {
+                let observed = panel.state.clone();
+                let pickup_click = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+                    if !event.is_trusted() {
+                        return;
+                    }
+                    let current = (observed.current)();
+                    let choice = observed.gate.borrow_mut().begin_pickup(current);
+                    if let Some(choice) = choice {
+                        if !request_pickup
+                            .as_mut()
+                            .is_some_and(|request| request(choice))
+                        {
+                            observed.gate.borrow_mut().cancel_pickup(choice);
+                        }
+                    }
+                    let _ = observed.sync();
+                });
+                button.add_event_listener_with_callback(
+                    "click",
+                    pickup_click.as_ref().unchecked_ref(),
+                )?;
+                panel.pickup_click = Some(pickup_click);
+            }
             panel.sync()?;
             parent.append_child(&panel.state.root)?;
             Ok(panel)
@@ -249,6 +415,12 @@ mod dom {
                 .state
                 .button
                 .remove_event_listener_with_callback("click", self.click.as_ref().unchecked_ref());
+            if let (Some((button, _)), Some(click)) =
+                (self.state.pickup.as_ref(), self.pickup_click.as_ref())
+            {
+                let _ = button
+                    .remove_event_listener_with_callback("click", click.as_ref().unchecked_ref());
+            }
             self.state.root.remove();
         }
     }
@@ -285,6 +457,36 @@ mod tests {
         assert_eq!(gate.begin(CraftPanelState::Closed), None);
         assert_eq!(gate.begin(CraftPanelState::Unavailable), None);
         assert_eq!(gate.begin(CraftPanelState::Ready(NEXT)), Some(NEXT));
+    }
+
+    #[test]
+    fn pickup_requires_exact_confirmed_result_and_cannot_repeat() {
+        let mut gate = RequestGate::default();
+        let planks = ItemStack {
+            item_id: OAK_PLANKS_ID,
+            count: 4,
+        };
+        let wrong_count = ItemStack { count: 3, ..planks };
+        assert_eq!(
+            gate.begin_pickup(CraftPanelState::Confirmed(Some(planks))),
+            None
+        );
+        assert_eq!(
+            gate.begin_pickup(CraftPanelState::PickupReady(FIRST, wrong_count)),
+            None
+        );
+        assert_eq!(
+            gate.view(CraftPanelState::PickupConfirmed(wrong_count)),
+            CraftPanelState::Unavailable
+        );
+        let ready = CraftPanelState::PickupReady(FIRST, planks);
+        assert_eq!(gate.begin_pickup(ready), Some(FIRST));
+        assert_eq!(gate.view(ready), CraftPanelState::PickupPending);
+        assert_eq!(gate.begin_pickup(ready), None);
+        assert_eq!(
+            gate.begin_pickup(CraftPanelState::PickupConfirmed(planks)),
+            None
+        );
     }
 
     #[test]
