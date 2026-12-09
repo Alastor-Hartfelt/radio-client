@@ -338,3 +338,8 @@ On desktop, focus the Local Preview game canvas and tap Space for
 a single jump. Held Space does not repeat the jump. See the
 [owned native jump check](docs/real-server-validation.md#one-trusted-desktop-jump-in-ordinary-local-preview)
 for the server-observed landing and movement limits.
+
+On coarse-touch devices, tap the separate **Jump** button in Local
+Preview. A completed single-finger tap jumps once. The
+[owned touch jump check](docs/real-server-validation.md#one-coarse-touch-jump-in-android-emulated-local-preview)
+used Android-emulated Chromium, not a physical device.
