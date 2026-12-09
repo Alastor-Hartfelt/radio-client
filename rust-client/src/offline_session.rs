@@ -2282,9 +2282,14 @@ mod tests {
             (0x62, b"\x01\x01v"),
             (0x6e, b"\x01k\x01v\x07\0\0"),
         ];
+        direct_packet(&mut session, crate::play_bundle::BUNDLE_DELIMITER_ID, &[]).unwrap();
         for (id, payload) in receipts {
             assert!(direct_packet(&mut session, *id, payload).unwrap().is_empty());
+            assert_eq!(session.fixture_sidebar_revision(), Some(joined));
+            assert!(session.fixture_sidebar_view().is_none());
         }
+        let close = direct_packet(&mut session, crate::play_bundle::BUNDLE_DELIMITER_ID, &[]).unwrap();
+        assert!(close.is_empty());
         let view = session.fixture_sidebar_view().unwrap();
         assert_eq!(view.title, "Test");
         assert_eq!(view.rows.len(), 1);
@@ -2298,7 +2303,11 @@ mod tests {
             direct_packet(&mut session, *id, payload).unwrap();
         }
         assert!(session.fixture_sidebar_view().is_some());
-        assert!(direct_packet(&mut session, 0x62, b"\x01\x01").is_err());
+        direct_packet(&mut session, crate::play_bundle::BUNDLE_DELIMITER_ID, &[]).unwrap();
+        direct_packet(&mut session, 0x6e, b"\x01k\x01v\x08\0\0").unwrap();
+        direct_packet(&mut session, 0x62, b"\x01\x01").unwrap();
+        assert_eq!(session.fixture_sidebar_view().unwrap().rows[0].score, 7);
+        assert!(direct_packet(&mut session, crate::play_bundle::BUNDLE_DELIMITER_ID, &[]).is_err());
         assert_eq!(session.phase, Phase::Stopped);
         assert_eq!(session.fixture_sidebar_revision(), None);
     }
