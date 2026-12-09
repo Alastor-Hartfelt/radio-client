@@ -87,12 +87,20 @@ const knownPacks = Buffer.concat([
   Buffer.from([0x0e, 1]), string('minecraft'), string('core'), string('26.2'),
 ]);
 
-// Minimal structurally valid data. The empty compound is a wire fixture, not a
-// valid dimension schema and not enough to initialize Play.
+// Synthetic dimension fields needed by the Rust chunk-indexing path.
 const registryPrefix = Buffer.concat([
   Buffer.from([0x07]), string('minecraft:dimension_type'), Buffer.from([1]), string('minecraft:overworld'),
 ]);
-const registry = Buffer.concat([registryPrefix, Buffer.from([1, 0x0a, 0x00])]);
+function nbtField(tag, name, payload) {
+  const nameBytes = Buffer.from(name);
+  return Buffer.concat([Buffer.from([tag, 0, nameBytes.length]), nameBytes, Buffer.from(payload)]);
+}
+const registry = Buffer.concat([
+  registryPrefix, Buffer.from([1, 0x0a]),
+  nbtField(3, 'min_y', [0xff, 0xff, 0xff, 0xc0]),
+  nbtField(3, 'height', [0, 0, 1, 128]),
+  nbtField(1, 'has_skylight', [1]), Buffer.from([0]),
+]);
 const enabled = Buffer.concat([Buffer.from([0x0c, 1]), string('minecraft:vanilla')]);
 
 const modes = {

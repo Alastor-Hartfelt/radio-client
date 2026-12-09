@@ -4,6 +4,7 @@
 use crate::{
     config_extras::{self, ClientboundConfigExtra, ConfigExtraError},
     configuration::{self, ConfigurationError, ConfigurationPacket},
+    dimension::{DimensionError, DimensionLayout},
     framing::{FrameCodec, FrameError, Packet},
     login::{self, ClientboundLogin, LoginError, WireUuid},
     protocol::{decode_uncompressed_frame, decode_varint, encode_login_handshake, StatusError},
@@ -28,6 +29,8 @@ pub enum SessionError {
     ConfigExtra(ConfigExtraError),
     Framing(FrameError),
     Catalog(CatalogError),
+    Dimension(DimensionError),
+    TooManyDimensions,
     WrongPhase,
     RepeatedCompression,
     EncryptionRequired,
@@ -49,12 +52,21 @@ pub struct OfflineSession {
     framing: FrameCodec,
     compression_negotiated: bool,
     catalog: RegistryCatalog,
+    dimensions: Vec<Option<DimensionLayout>>,
 }
 
 impl OfflineSession {
     /// Ordered identifiers received in this exchange, not installed game data.
     pub fn catalog(&self) -> &RegistryCatalog {
         &self.catalog
+    }
+
+    /// Numeric dimension-type IDs index the server's original registry order.
+    pub fn dimension_layout(&self, id: i32) -> Option<DimensionLayout> {
+        self.dimensions
+            .get(usize::try_from(id).ok()?)
+            .copied()
+            .flatten()
     }
 
     pub fn begin(
@@ -174,9 +186,30 @@ impl OfflineSession {
                 self.encode_reply(&configuration::encode_empty_pack_selection())
             }
             ConfigurationPacket::RegistryData(data) => {
+                let layouts = if matches!(
+                    data.registry,
+                    "minecraft:dimension_type" | ":dimension_type" | "dimension_type"
+                ) {
+                    // Cap the registry this client materializes; never synthesize unknown pack data.
+                    if data.entries.len() > 1_024 {
+                        return Err(SessionError::TooManyDimensions);
+                    }
+                    Some(
+                        data.entries
+                            .iter()
+                            .map(|entry| entry.data.map(DimensionLayout::decode).transpose())
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(SessionError::Dimension)?,
+                    )
+                } else {
+                    None
+                };
                 self.catalog
                     .record_registry(data)
                     .map_err(SessionError::Catalog)?;
+                if let Some(layouts) = layouts {
+                    self.dimensions = layouts;
+                }
                 Ok(Vec::new())
             }
             ConfigurationPacket::EnabledFeatures(features) => {
@@ -289,6 +322,20 @@ mod tests {
             b"\x01\x0dminecraft:key\x00"
         );
         assert!(state.step(&frame(0x0d, b"\x00")).unwrap().send.is_empty());
+    }
+
+    #[test]
+    fn installs_dimension_layout_by_wire_index_without_guessing_missing_packs() {
+        let mut state = begin();
+        state.step(&login_finished()).unwrap();
+        let payload = b"\x18minecraft:dimension_type\x02\x07missing\x00\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        let frame = FrameCodec::new().encode(7, payload).unwrap();
+        state.step(&frame).unwrap();
+        assert_eq!(state.dimension_layout(0), None);
+        let layout = state.dimension_layout(1).unwrap();
+        assert_eq!(layout.min_y(), -64);
+        assert_eq!(layout.section_count(), 24);
+        assert_eq!(state.dimension_layout(-1), None);
     }
 
     #[test]
