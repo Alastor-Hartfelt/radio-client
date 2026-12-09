@@ -107,9 +107,12 @@ try {
     await until(() => session.peer.teleportAcks === next, 'raw teleport / echo not acknowledged');
     if (frozen) {
       const [x, feet, z] = pose.position;
-      const camera = `${x.toFixed(3)},${(feet + 1.62).toFixed(3)},${z.toFixed(3)};`;
-      await session.page.waitForFunction(prefix => document.querySelector('#game').dataset.camera?.startsWith(prefix),
-        camera, { timeout: 4000 });
+      // DOM debug coordinates show milliblock precision. Rust and JS can
+      // round exact halfway heights differently; wire rays are checked separately.
+      await session.page.waitForFunction(expected => {
+        const actual = document.querySelector('#game').dataset.camera?.split(';')[0].split(',').map(Number);
+        return actual?.length === 3 && actual.every((value, axis) => Math.abs(value - expected[axis]) <= 0.00051);
+      }, [x, feet + 1.62, z], { timeout: 4000 });
     }
   }
 
