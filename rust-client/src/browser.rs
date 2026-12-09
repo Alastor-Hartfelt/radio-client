@@ -540,6 +540,11 @@ pub(crate) fn start_live_fixture(
     action: ActionHook,
     select: SelectionHook,
 ) -> Result<(), JsValue> {
+    // An already-running preview must not upload a second fixture's mesh
+    // into the caller's renderer before the normal one-frame-loop guard.
+    if FRAME.with(|frame| frame.borrow().is_some()) {
+        return Err(err("Terrain preview is already running."));
+    }
     let vertices = live_vertices(&state.borrow())?;
     let renderer = if let Some(LiveGpuHooks { draw, upload }) = gpu {
         let mut renderer = Renderer::WebGpu {
