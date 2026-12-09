@@ -9,3 +9,4 @@ cp index.html webgpu.js site/
 cp local-play.html local-play.js site/
 cp local-craft.html local-craft.js site/
 cp local-door.html local-door.js site/
+cp local-preview.html local-preview.js site/
