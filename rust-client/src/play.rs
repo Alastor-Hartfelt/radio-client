@@ -2,7 +2,9 @@
 //! Packet IDs and layouts: mc26-data v0.262.2 packets.json and packet_schema.json.
 //! These are packet fields only, not movement simulation or server interoperability.
 use crate::{
+    attribute_wire::{self, AttributeError},
     command_tree_wire::{self, CommandTreeError},
+    play_startup_wire::{self, PlayStartupError},
     framing::MAX_PACKET_BYTES,
     player_info_wire::{self, PlayerInfoError},
     recipe_sync_wire::{self, RecipeSyncError},
@@ -37,6 +39,8 @@ pub enum PlayError {
     TrailingBytes,
     ServerLinks(ServerLinksError),
     CommandTree(CommandTreeError),
+    Attributes(AttributeError),
+    StartupMetadata(PlayStartupError),
     PlayerInfo(PlayerInfoError),
     RecipeSync(RecipeSyncError),
 }
@@ -135,6 +139,12 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
         return Ok(PlayPacket::IgnoredServerLinks);
     }
     match id {
+        attribute_wire::PLAY_UPDATE_ATTRIBUTES_ID =>
+            attribute_wire::validate_update_attributes(payload).map_err(PlayError::Attributes)?,
+        play_startup_wire::DEFAULT_SPAWN_POSITION_ID
+        | play_startup_wire::PERMISSION_ENTITY_EVENT_ID
+        | play_startup_wire::RECIPE_BOOK_SETTINGS_ID =>
+            play_startup_wire::discard_startup_metadata(id, payload).map_err(PlayError::StartupMetadata)?,
         command_tree_wire::CLIENTBOUND_COMMANDS =>
             command_tree_wire::validate_commands(payload).map_err(PlayError::CommandTree)?,
         player_info_wire::PLAY_PLAYER_INFO_UPDATE_ID =>

@@ -141,3 +141,6 @@ pub mod server_links;
 pub mod command_tree_wire;
 pub mod player_info_wire;
 pub mod recipe_sync_wire;
+
+pub mod play_startup_wire;
+pub mod attribute_wire;
