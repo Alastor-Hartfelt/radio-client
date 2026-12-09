@@ -24,6 +24,15 @@ impl World {
         if state == AIR && !self.sections.contains_key(&key) { return; }
         self.sections.entry(key).or_insert_with(|| Box::new([AIR;4096]))[i]=state;
     }
+    pub(crate) fn section_blocks(&self) -> impl Iterator<Item = ([i32; 3], &[BlockState; 4096])> {
+        self.sections.iter().map(|(&(x, y, z), blocks)| ([x, y, z], blocks.as_ref()))
+    }
+
+    /// Move section storage, without copying voxels. Cache callers must validate
+    /// the incoming section ownership/ranges before replacing old data.
+    pub(crate) fn append_sections(&mut self, other: Self) {
+        self.sections.extend(other.sections);
+    }
     pub fn unload_column(&mut self,x:i32,z:i32) {
         self.sections.retain(|&(cx,_,cz),_| cx != x || cz != z);
     }
