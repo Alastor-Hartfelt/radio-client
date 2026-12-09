@@ -199,7 +199,8 @@ impl LiveProbe {
                 motion_anchor_ready: false,
                 motion_epoch: 0,
                 player_load_request: None,
-                mining_empty_hand: false,
+                mining_hand: None,
+                mining_attempt_interrupted: false,
                 mining_continuation: false,
             })),
             renderer: None,
@@ -550,7 +551,16 @@ impl Probe {
             return Ok(false);
         }
         self.send_session_frames(&bytes)?;
+        if let Some(live) = &self.live {
+            Self::sync_mining(self.engine.session(), &mut live.terrain.borrow_mut());
+        }
         Ok(true)
+    }
+
+    fn sync_mining(session: &OfflineSession, terrain: &mut LiveTerrain) {
+        terrain.mining_hand = session.fixture_mining_hand();
+        terrain.mining_continuation = session.fixture_mining_continuation();
+        terrain.mining_attempt_interrupted = session.fixture_mining_interrupted();
     }
 
     fn send_selection(&mut self, slot: u8) -> Result<(), JsValue> {
@@ -572,8 +582,9 @@ impl Probe {
         if let Some(live) = self.live.as_mut() {
             let mut terrain = live.terrain.borrow_mut();
             terrain.hotbar = self.engine.session().hotbar();
-            terrain.mining_empty_hand = live.mining_probe
-                && self.engine.session().fixture_mining_empty_hand();
+            if live.mining_probe {
+                Self::sync_mining(self.engine.session(), &mut terrain);
+            }
         }
         Ok(())
     }
@@ -723,10 +734,6 @@ impl Probe {
                 }
             }
             display.hotbar = self.engine.session().hotbar();
-            display.mining_empty_hand = live.mining_probe
-                && self.engine.session().fixture_mining_empty_hand();
-            display.mining_continuation = live.mining_probe
-                && self.engine.session().fixture_mining_continuation();
             display.player_status = self.engine.session().status_snapshot();
             display.bundle_open = self.engine.session().bundle_open();
             display.layout = self.engine.session().play_entry().map(|entry| entry.layout);
@@ -926,7 +933,14 @@ impl Probe {
                 state.revision = state.revision.wrapping_add(1);
             }
         }
-        live.terrain.borrow_mut().player_load_request = self.engine.session().player_load_request();
+        {
+            let session = self.engine.session();
+            let mut terrain = live.terrain.borrow_mut();
+            terrain.player_load_request = session.player_load_request();
+            if live.mining_probe {
+                Self::sync_mining(session, &mut terrain);
+            }
+        }
         Self::sync_sidebar(&self.window, self.engine.session(), live)?;
         let Some(entry) = self.engine.session().play_entry() else {
             return Ok(());
