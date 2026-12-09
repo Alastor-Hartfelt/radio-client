@@ -439,6 +439,11 @@ fn network_color(state: u32) -> [f32; 3] {
                         Mangrove => [0.28, 0.50, 0.32],
                     }
                 }
+                ShapeMaterial::Plant(kind) => match kind {
+                    crate::block_registry::PlantKind::ShortGrass => [0.52, 0.76, 0.21],
+                    crate::block_registry::PlantKind::Fern => [0.17, 0.59, 0.40],
+                    crate::block_registry::PlantKind::DeadBush => [0.73, 0.48, 0.25],
+                },
                 ShapeMaterial::SoulSand => [0.47, 0.35, 0.30],
                 _ => [0.75, 0.36, 0.75],
             },

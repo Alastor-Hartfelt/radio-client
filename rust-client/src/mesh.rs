@@ -1,5 +1,5 @@
 use crate::{
-    block_registry::{full_terrain_material, glass_kind, leaf_state},
+    block_registry::{full_terrain_material, glass_kind, leaf_state, plant_kind},
     block_shapes::{lookup_block_shape, ShapeLookup},
     terrain_view::unverified_raw_state,
     world::{BlockState, World},
@@ -27,7 +27,9 @@ impl MeshFace {
     pub fn light_position(self) -> [i32; 3] {
         let direction = self.face.direction;
         let position = self.face.position;
-        if (direction == 2 && self.y[1] != CELL_Y) || (direction == 3 && self.y[0] != 0) {
+        if self.surface == FaceSurface::CrossedPlant ||
+            (direction == 2 && self.y[1] != CELL_Y) || (direction == 3 && self.y[0] != 0)
+        {
             position
         } else {
             NORMALS
@@ -124,6 +126,8 @@ fn render_surface(state: BlockState) -> FaceSurface {
         FaceSurface::GlassFrame
     } else if leaf_state(state).is_some_and(|leaf| !leaf.waterlogged) {
         FaceSurface::LeafCutout
+    } else if plant_kind(state).is_some() {
+        FaceSurface::CrossedPlant
     } else {
         FaceSurface::Opaque
     }
@@ -182,6 +186,10 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
                     continue;
                 };
                 let surface = render_surface(state);
+                if surface == FaceSurface::CrossedPlant {
+                    faces.push(MeshFace { face: Face { position, direction: 0, state }, y: own, surface });
+                    continue;
+                }
                 for (direction, normal) in NORMALS.into_iter().enumerate() {
                     let neighbor = adjacent(position, normal).and_then(|[nx, ny, nz]| {
                         let neighbor_state = world.block(nx, ny, nz);
@@ -189,7 +197,9 @@ pub fn mesh_section(world: &World, section: [i32; 3]) -> Vec<MeshFace> {
                         // A solid behind a glass frame must still draw. Merge
                         // touching framed cells at their interior boundary,
                         // without creating a coincident back-to-back surface.
-                        if neighbor_surfaces.is_cutout() && !surface.is_cutout() {
+                        if neighbor_surfaces == FaceSurface::CrossedPlant ||
+                            (neighbor_surfaces.is_cutout() && !surface.is_cutout())
+                        {
                             None
                         } else {
                             solid_span(neighbor_state)

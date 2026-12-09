@@ -23,7 +23,7 @@
 //! No assets copied; no context-dependent collision or weather simulated.
 
 use crate::block_registry::{
-    glass_kind, leaf_state, preview_block, wool_carpet_color, CarpetColor, FullTerrainMaterial, GlassKind, LeafKind, PreviewBlock,
+    glass_kind, leaf_state, plant_kind, preview_block, wool_carpet_color, CarpetColor, FullTerrainMaterial, GlassKind, LeafKind, PlantKind, PreviewBlock,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,6 +75,7 @@ pub enum ShapeMaterial {
     WoolCarpet(CarpetColor),
     Glass(GlassKind),
     Leaves(LeafKind),
+    Plant(PlantKind),
     SoulSand,
     OakSlab,
     StoneSlab,
@@ -128,6 +129,7 @@ impl BlockShape {
                     | ShapeMaterial::WoolCarpet(_)
                     | ShapeMaterial::Glass(_)
                     | ShapeMaterial::Leaves(_)
+                    | ShapeMaterial::Plant(_)
                     | ShapeMaterial::SoulSand
             )
     }
@@ -208,6 +210,18 @@ fn full_width_height(height: u8) -> Aabb {
 
 /// Resolve a raw Java 26.2 state ID, not the renderer's local material IDs.
 pub fn lookup_block_shape(state: u32) -> ShapeLookup {
+    if let Some(kind) = plant_kind(state) {
+        // Pinned 26.2 collision index 0 (empty), static outline index 20.
+        // Grass/fern model randomization does not move this hit outline.
+        return ShapeLookup::Solid(BlockShape {
+            bounds: Aabb { min: [2.0 / 16.0, 0.0, 2.0 / 16.0], max: [14.0 / 16.0, 13.0 / 16.0, 14.0 / 16.0] },
+            collision: None,
+            visual: full_width_height(13),
+            material: ShapeMaterial::Plant(kind),
+            occlusion: SolidOcclusion::NonOpaque,
+            slab: None,
+        });
+    }
     if let Some(leaf) = leaf_state(state).filter(|leaf| !leaf.waterlogged) {
         return ShapeLookup::Solid(BlockShape {
             bounds: FULL,
@@ -333,6 +347,24 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_plant_outline_does_not_turn_non_colliding_growth_into_a_solid() {
+        use crate::terrain_view::{network_preview_voxel, projected_state_blocks_motion};
+        for raw in [2_248, 2_249, 2_250] {
+            let ShapeLookup::Solid(shape) = lookup_block_shape(raw) else { panic!("plant {raw}"); };
+            assert_eq!(shape.bounds.min(), [0.125, 0.0, 0.125]);
+            assert_eq!(shape.bounds.max(), [0.875, 0.8125, 0.875]);
+            assert_eq!(shape.collision_bounds(), None);
+            assert_eq!(shape.occlusion, SolidOcclusion::NonOpaque);
+            assert_eq!(network_preview_voxel(raw).unwrap().world_state(), raw);
+            assert!(!projected_state_blocks_motion(raw));
+        }
+        for raw in [2_247, 2_251, 2_321, 2_324, 2_325, 2_333, 86] {
+            assert_eq!(plant_kind(raw), None);
+            assert_eq!(network_preview_voxel(raw), None);
+        }
+    }
 
     #[test]
     fn dry_ordinary_leaves_keep_full_collision_with_non_opaque_coverage() {

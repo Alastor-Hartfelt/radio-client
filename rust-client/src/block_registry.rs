@@ -128,6 +128,24 @@ pub const fn leaf_state(raw: u32) -> Option<LeafState> {
     })
 }
 
+/// Dry singletons with verified empty collision and a static target outline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlantKind {
+    ShortGrass,
+    Fern,
+    DeadBush,
+}
+
+pub const fn plant_kind(raw: u32) -> Option<PlantKind> {
+    // Pinned Java 26.2 block_behaviour.json L1042–1044; flower offsets are separate.
+    match raw {
+        2_248 => Some(PlantKind::ShortGrass),
+        2_249 => Some(PlantKind::Fern),
+        2_250 => Some(PlantKind::DeadBush),
+        _ => None,
+    }
+}
+
 impl CarpetColor {
     /// Original untextured proxy swatch, not the game's texture.
     pub const fn preview_rgb(self) -> [f32; 3] {
