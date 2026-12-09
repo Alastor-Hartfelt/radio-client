@@ -7,13 +7,15 @@ import { chromium } from 'playwright';
 const source = new Map([
   ['/local-craft.html', 'text/html'],
   ['/local-craft.js', 'text/javascript'],
+  ['/local-door.html', 'text/html'],
+  ['/local-door.js', 'text/javascript'],
   ['/local-play.html', 'text/html'],
   ['/local-play.js', 'text/javascript'],
   ['/pkg/radio_rust_web.js', 'text/javascript'],
   ['/pkg/radio_rust_web_bg.wasm', 'application/wasm'],
 ]);
 
-test('the packaged crafting page and exported bridge deny altered origins and noncrafting routes', async () => {
+async function checkBoundary({ pagePath, otherPath, exportName, failure }) {
   const traffic = [];
   let upgrades = 0;
   const site = createServer(async (request, reply) => {
@@ -48,32 +50,45 @@ test('the packaged crafting page and exported bridge deny altered origins and no
       });
     });
     for (const where of [
-      origin + '/local-craft.html?server=unrelated',
-      origin + '/local-craft.html#other',
-      origin.replace('127.0.0.1', 'localhost') + '/local-craft.html',
-      origin + '/local-play.html',
+      origin + pagePath + '?server=unrelated',
+      origin + pagePath + '#other',
+      origin.replace('127.0.0.1', 'localhost') + pagePath,
+      origin + otherPath,
     ]) {
       traffic.length = 0;
       await page.goto(where);
-      if (where.includes('/local-craft.html')) {
+      if (where.includes(pagePath)) {
         assert.equal(await page.locator('#local-session-status').getAttribute('data-state'), 'blocked');
         assert.equal(await page.locator('#local-join').isDisabled(), true);
         await page.locator('#local-join').dispatchEvent('click');
       }
       assert.equal(traffic.some(name => name.startsWith('/pkg/')), false, 'the page eagerly loaded Wasm');
-      const result = await page.evaluate(async () => {
+      const result = await page.evaluate(async name => {
         const wasm = await import('/pkg/radio_rust_web.js');
         await wasm.default();
         let rejection = '';
-        try { await wasm.probe_eagler_local_craft_table(); }
+        try { await wasm[name](); }
         catch (error) { rejection = String(error); }
         return { rejection, dials: globalThis.craftDialAttempts };
-      });
-      assert.deepEqual(result, { rejection: 'craft table requires the exact loopback fixture page', dials: 0 }, where);
+      }, exportName);
+      assert.deepEqual(result, { rejection: failure, dials: 0 }, where);
     }
     assert.equal(upgrades, 0);
   } finally {
     await browser?.close();
     await new Promise(resolve => site.close(resolve));
   }
-});
+}
+test('the packaged crafting page and Wasm deny altered or unrelated routes', () => checkBoundary({
+  pagePath: '/local-craft.html',
+  otherPath: '/local-play.html',
+  exportName: 'probe_eagler_local_craft_table',
+  failure: 'craft table requires the exact loopback fixture page',
+}));
+
+test('the packaged door page and Wasm deny altered or unrelated routes', () => checkBoundary({
+  pagePath: '/local-door.html',
+  otherPath: '/local-craft.html',
+  exportName: 'probe_eagler_local_door',
+  failure: 'door requires the exact loopback fixture page',
+}));
