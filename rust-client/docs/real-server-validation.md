@@ -53,6 +53,14 @@ even without item interactions. The observer reports bounded evidence, does
 not print packet payloads or credentials, and stops on a first failure. Testing
 the observer against the synthetic TCP peer does not verify a real server.
 
+For a disposable fixture specifically prepared with a solid wall directly in
+front of the spawn, add `--require-wall-collision` to the same observe command.
+After the normal observation it attempts only a brief forward input and
+requires a horizontal collision on both the browser and outbound wire, without
+passing through the wall in the synthetic test. Do not use this option on a
+normal spawn, and do not call it proof of server-side position agreement,
+block interactions, or full playability.
+
 The long synthetic regression is separate from ordinary CI. To use the
 already-packaged browser artifacts against its own disposable synthetic peer,
 run:
