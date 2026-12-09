@@ -26,7 +26,7 @@ use crate::{
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
-    loopback_fixture::{port as fixture_port, HOST},
+    loopback_fixture::{combined_target_from_href, port as fixture_port, HOST},
     offline_session::{CombatVictim, OfflineSession, Phase, PlayerLoadRequest, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     player_input_wire::PlayerInput,
@@ -1728,13 +1728,7 @@ pub fn probe_eagler_local_combined_play() -> Result<Promise, JsValue> {
         .map_err(|_| invalid())?;
     let href = Reflect::get(&location, &JsValue::from_str("href"))
         .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
-    let port = href.strip_prefix("http://127.0.0.1:")
-        .and_then(|tail| tail.strip_suffix("/local-play.html"))
-        .ok_or_else(invalid)?;
-    let parsed = port.parse::<u16>().ok()
-        .filter(|value| *value != 0 && value.to_string() == port)
-        .ok_or_else(invalid)?;
-    let url = format!("ws://127.0.0.1:{parsed}/local-direct-play");
+    let url = combined_target_from_href(&href).ok_or_else(invalid)?;
     local_direct_live(
         &url,
         "Radio",
