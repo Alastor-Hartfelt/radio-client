@@ -293,3 +293,7 @@ items. It does not enable a general editable inventory.
 The separate [Survival stone witness](docs/real-server-validation.md#one-native-direct-survival-stone-break-after-an-early-abort)
 uses a prepared local lane to verify an early abort and one native stone
 removal. It does not establish durability, drops, or full Survival parity.
+
+The [read-only preview entity witness](docs/real-server-validation.md#native-direct-entity-lifecycle-and-scoped-visual-smoothing)
+demonstrates native create, relative movement, visual smoothing and
+removal without moving the camera or altering authoritative targeting.
