@@ -41,6 +41,7 @@ const mime = new Map([
 ]);
 const failures = [], writes = [];
 let browser, socket, peer, origin, connections = 0;
+let closeCode;
 let intent = 'none', startAckAt, ready = 0, allowReady = false, allowWalk = false;
 const server = createServer(async (req,res) => {
   if (req.socket.remoteAddress !== host || req.method !== 'GET' || req.headers.host !== new URL(origin).host)
@@ -68,6 +69,7 @@ server.on('upgrade',(req, connection, head) => {
   }
   relay.handleUpgrade(req, connection, head, wire => {
     socket = wire;
+    wire.on('close', code => { closeCode = code; });
     const accept = bytes => socket.send(bytes);
     peer = createDirectInteractivePeer({
       column,
@@ -154,6 +156,24 @@ try {
     '--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist',
   ]});
   const context = await browser.newContext({viewport:{width:800,height:700},serviceWorkers:'block'});
+  await context.addInitScript(() => {
+    // Capture the production deadlines and advance only the sampled monotonic
+    // clock in this portable run. RAF, actual controls and wire stay real.
+    const native = globalThis.setTimeout.bind(globalThis);
+    const now = performance.now.bind(performance);
+    let offset = 0;
+    const captured = new Map();
+    Object.defineProperty(performance, 'now', { value: () => now() + offset });
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay === 15_000 || delay === 315_000) captured.set(delay, () => fn(...args));
+      return native(fn, delay, ...args);
+    };
+    globalThis.leaseTimers = {
+      captured: () => [...captured.keys()],
+      advance(delta) { offset += delta; },
+      invoke(delay) { captured.get(delay)(); },
+    };
+  });
   const page = await context.newPage();
   const allowed = new Set([path, '/local-preview.html', '/favicon.ico', ...mime.keys()]
     .map(value => origin + value));
@@ -177,6 +197,7 @@ try {
   const join = page.locator('#local-join');
   const canvas = page.locator('#game');
   const status = page.locator('#local-session-status');
+  const leave = page.locator('#local-leave');
   await join.dispatchEvent('click');
   assert.equal(connections,0,'automated synthetic click cannot arm the UI');
   await join.click();
@@ -196,6 +217,8 @@ try {
     assert.equal(await canvas.getAttribute('data-survival-dirt-stage'),'waiting','nonselected occupied slot must not arm sparse hand');
     peer.sendPlay(emptyMenu);
     await stage('ready');
+    assert.equal(await leave.isDisabled(), true, 'operator Leave must not arm before gameplay proof');
+    assert.deepEqual(await page.evaluate(()=>leaseTimers.captured()), [15_000]);
     await canvas.focus();
     await canvas.dispatchEvent('pointerdown', { pointerType:'mouse', isPrimary:true, pointerId:1, button:0, buttons:1 });
     await canvas.dispatchEvent('pointerup', { pointerType:'mouse', isPrimary:true, pointerId:1, button:0, buttons:0 });
@@ -243,15 +266,48 @@ try {
       await page.keyboard.down('w');
       try { await stage('gameplay-verified'); } finally { await page.keyboard.up('w'); }
       assert.ok(peer.movement.some(m => m.onGround && m.z < 7.76));
-      const heartbeats=peer.keepAliveReplies;
-      peer.keepAlive();
-      await until(()=>peer.keepAliveReplies===heartbeats+1,'post-proof signed keepalive');
-      assert.equal(await status.getAttribute('data-state'),'active','local gameplay must not force clean closure');
+      const observing = status.locator('xpath=self::*[@data-state="observing"]');
+      await observing.waitFor({timeout:4000});
+      const heartbeat = async () => {
+        const before = peer.keepAliveReplies;
+        peer.keepAlive();
+        await until(()=>peer.keepAliveReplies===before+1,'post-proof signed keepalive');
+      };
+      await heartbeat();
+      assert.deepEqual(await page.evaluate(()=>leaseTimers.captured()), [15_000,315_000]);
+      await page.evaluate(()=>leaseTimers.invoke(15_000)); // stale setup callback must be harmless
+      await heartbeat();
+      const count = peer.movement.length;
+      const pose = await canvas.getAttribute('data-camera');
+      await canvas.focus();
+      await page.keyboard.down('w');
+      await delay(150);
+      await page.keyboard.up('w');
+      await canvas.click({button:'left'});
+      assert.equal(peer.movement.length,count);
+      assert.equal(await canvas.getAttribute('data-camera'),pose,'camera frozen once proof is complete');
+      assert.equal(await leave.isEnabled(), true);
+      await leave.dispatchEvent('click');
+      assert.equal(await status.getAttribute('data-state'),'observing','synthetic Leave must be ignored');
+      await page.evaluate(()=>leaseTimers.advance(300_000));
+      await heartbeat();
       assert.deepEqual(writes,['start1','swing','finish2']);
       assert.equal(connections,1);
-      if (abnormal) socket.terminate(); else socket.close(1000);
-      await status.locator(`xpath=self::*[@data-state="${abnormal ? 'error' : 'closed'}"]`).waitFor({timeout:4000});
-      console.log('Scoped Dirt runs real Chromium draw/input and exact wire once; socket closure '+(abnormal?'rejected':'normal'));
+      let expected = 'error';
+      if (abnormal) socket.terminate();
+      else {
+        await leave.click();
+        expected = 'closed';
+      }
+      await status.locator(`xpath=self::*[@data-state="${expected}"]`).waitFor({timeout:4000});
+      assert.equal(await leave.isDisabled(), true);
+      assert.equal(peer.teleportAcks, 0);
+      assert.equal(connections, 1);
+      if (expected === 'closed') {
+        await until(()=>closeCode === 1000,'local WS normal Leave acknowledgment');
+        assert.match(await status.textContent(), /Upstream closure was not verified/);
+      }
+      console.log('Scoped Dirt browser lease: real controls and signed keepalives, virtual deadline fence, only trusted Leave can confirm local closure. '+(mode??'trusted Leave'));
     }
   } catch(error) {
     console.error('dirt snapshot',await canvas.evaluate(n=>({...n.dataset})),{writes, motion:peer?.movement.slice(-3),failures});
