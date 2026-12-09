@@ -18,6 +18,7 @@ use crate::{
     browser_scoreboard::ScoreboardPanel,
     browser_system_chat::SystemChatPanel,
     camera::Camera,
+    craft_lifetime::{self, CraftLifetime},
     direct_observer_policy::DirectObservationProof,
     direct_play::DirectPlay,
     direct_transport,
@@ -434,6 +435,7 @@ struct Probe {
     observation_minimum_ms: Option<i32>,
     direct_observation: Option<DirectObservationProof>,
     direct_preview_leaving: Option<bool>,
+    craft_lifetime: Option<CraftLifetime>,
     opened: bool,
     done: bool,
     waiting_for_flush: bool,
@@ -462,6 +464,7 @@ impl Probe {
                 let mut display = live.terrain.borrow_mut();
                 display.connected = false;
                 display.readonly_observer_drawn_at = None;
+                display.craft_lifetime_drawn_scene = None;
                 display.creative_break_open_ready = false;
                 display.creative_break_open_drawn = false;
                 if let Some(hurt) = display.hurt_flash.as_mut() {
@@ -556,6 +559,22 @@ impl Probe {
             .then_some(world.readonly_observer_drawn_at)
             .flatten()
             .filter(|(epoch, _)| *epoch == world.motion_epoch)
+    }
+
+    fn craft_epoch(&self, require_draw: bool) -> Option<u64> {
+        let live = self.live.as_ref()?;
+        let renderer = live.renderer.as_ref()?;
+        if !live.craft_table_probe || !live.started || self.done || !renderer.is_active()
+            || (require_draw
+                && (self.socket.ready_state() != WebSocket::OPEN || !renderer.owns_nonempty_canvas()))
+        {
+            return None;
+        }
+        let world = live.terrain.borrow();
+        (world.connected && world.motion_anchor_ready && world.cache.columns().len() > 0
+            && (!require_draw || (!world.bundle_open && world.correction.is_none()
+                && world.craft_lifetime_drawn_scene == Some((world.motion_epoch, world.scene_stamp)))))
+            .then_some(world.motion_epoch)
     }
 
     fn leave_preview(&mut self, owner: &Weak<RefCell<Self>>) {
@@ -1739,6 +1758,7 @@ impl Probe {
                         live.last_entity_action = None;
                         state.motion_epoch = state.motion_epoch.wrapping_add(1);
                         state.motion_anchor_ready = false;
+                        state.craft_lifetime_drawn_scene = None;
                         state.correction = None;
                         if let Some(hurt) = state.hurt_flash.as_mut() {
                             hurt.clear();
@@ -1929,7 +1949,9 @@ impl Probe {
             {
                 live.craft_close_origin = Some([spawn.position[0], spawn.position[2]]);
             }
-            live.terrain.borrow_mut().correction = Some(camera);
+            let mut world = live.terrain.borrow_mut();
+            world.craft_lifetime_drawn_scene = None;
+            world.correction = Some(camera);
             live.correction_revision = revision;
         } else if !live.started && live.terrain.borrow().cache.columns().len() > 0 {
             let weak = probe.clone();
@@ -3324,9 +3346,12 @@ fn start_probe(
             .take()
             .expect("Promise initializer executes once");
         let interactive = live.is_some();
+        let craft_lifetime = live.as_ref().filter(|live| live.craft_table_probe)
+            .and_then(|_| window.performance().and_then(|clock| CraftLifetime::new(clock.now())));
         let observation_minimum_ms = observation.as_ref().map(|(_, ms)| *ms);
         let timeout_ms = observation_minimum_ms.map_or(
-            if interactive { 15_000 } else { DEADLINE_MS },
+            if craft_lifetime.is_some() { craft_lifetime::INITIAL_MS }
+            else if interactive { 15_000 } else { DEADLINE_MS },
             |ms| ms + OBSERVATION_JOIN_GRACE_MS,
         );
         let direct_observation = (matches!(transport, Transport::Direct) && observation_minimum_ms.is_some())
@@ -3345,6 +3370,7 @@ fn start_probe(
             observation_minimum_ms,
             direct_observation,
             direct_preview_leaving: preview.as_ref().map(|_| false),
+            craft_lifetime,
             opened: false,
             done: false,
             waiting_for_flush: false,
@@ -3570,7 +3596,31 @@ fn start_probe(
         let state = Rc::clone(&probe);
         let timeout = Closure::wrap(Box::new(move || {
             let mut current = state.borrow_mut();
-            if current.direct_preview_leaving == Some(false) && current.direct_draw_mark().is_some() {
+            if current.done {
+                return;
+            }
+            if current.craft_lifetime.is_some() {
+                let epoch = current.craft_epoch(true);
+                let now = current.window.performance().map_or(f64::NAN, |clock| clock.now());
+                let remaining = current.craft_lifetime.as_mut()
+                    .and_then(|lifetime| lifetime.at_initial_timeout(now, epoch));
+                if let Some(delay) = remaining {
+                    let owner = Rc::downgrade(&state);
+                    let expire = Closure::once_into_js(move || {
+                        if let Some(state) = owner.upgrade() {
+                            state.borrow_mut().settle(Err(JsValue::from_str("Local Craft time limit reached")));
+                        }
+                    });
+                    match current.window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                        expire.unchecked_ref(), delay,
+                    ) {
+                        Ok(timer) => current.timer = Some(timer),
+                        Err(error) => current.settle(Err(error)),
+                    }
+                } else {
+                    current.settle(Err(JsValue::from_str("login fixture timed out")));
+                }
+            } else if current.direct_preview_leaving == Some(false) && current.direct_draw_mark().is_some() {
                 let owner = Rc::downgrade(&state);
                 let expire = Closure::once_into_js(move || {
                     if let Some(state) = owner.upgrade() {
