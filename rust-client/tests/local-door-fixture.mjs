@@ -17,6 +17,9 @@ const noChat = process.argv.includes('--missing-chat');
 const noHotbar = process.argv.includes('--missing-hotbar');
 const clearChat = process.argv.includes('--clear-chat');
 const resetScene = process.argv.includes('--respawn-clears');
+const coarseOnly = process.argv.includes('--coarse-without-touch');
+const touchOnly = process.argv.includes('--touch-without-coarse');
+assert.ok(!(coarseOnly && touchOnly), 'choose one contradictory input capability');
 const incomplete = [halfOnly, noPassage, noChat, noHotbar, clearChat, resetScene];
 assert.ok(incomplete.filter(Boolean).length <= 1, 'choose one independent incomplete scenario');
 const completes = !incomplete.some(Boolean);
@@ -165,6 +168,15 @@ try {
     args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
   });
   const context = await browser.newContext({ viewport: { width: 1030, height: 830 } });
+  if (coarseOnly || touchOnly) {
+    await context.addInitScript(({ coarseOnly }) => {
+      Object.defineProperty(navigator, 'maxTouchPoints', { value: coarseOnly ? 0 : 1 });
+      const media = matchMedia.bind(window);
+      window.matchMedia = query => query === '(any-pointer: coarse)'
+        ? { matches: coarseOnly }
+        : media(query);
+    }, { coarseOnly });
+  }
   const sockets = [];
   await context.routeWebSocket('**/*', route => {
     sockets.push(route.url());
@@ -198,6 +210,10 @@ try {
     await status.getAttribute('data-state') === 'active' && await canvas.getAttribute('data-fixture-render-active') === 'true',
   'trusted Join did not reach the packaged Direct door scenario');
   assert.deepEqual(session.peer.trace, expectedDirectInteractiveTrace());
+  assert.equal(await page.locator('#fixture-touch-controls').count(), 0,
+    'desktop or contradictory touch capabilities must preserve mouse controls');
+  assert.match(await status.textContent(), /right-click once/, 'matching desktop guidance');
+
 
   async function aim(x, pitch = 0) {
     const count = session.peer.teleportAcks + 1;
