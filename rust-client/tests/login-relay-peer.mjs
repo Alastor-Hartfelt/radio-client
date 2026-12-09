@@ -87,10 +87,19 @@ const knownPacks = Buffer.concat([
   Buffer.from([0x0e, 1]), string('minecraft'), string('core'), string('26.2'),
 ]);
 
+// Minimal structurally valid data. The empty compound is a wire fixture, not a
+// valid dimension schema and not enough to initialize Play.
+const registryPrefix = Buffer.concat([
+  Buffer.from([0x07]), string('minecraft:dimension_type'), Buffer.from([1]), string('minecraft:overworld'),
+]);
+const registry = Buffer.concat([registryPrefix, Buffer.from([1, 0x0a, 0x00])]);
+const enabled = Buffer.concat([Buffer.from([0x0c, 1]), string('minecraft:vanilla')]);
+
 const modes = {
   '/compression-zero': { threshold: 0, terminal: false },
   '/compression-mixed': { threshold: 8, terminal: false },
   '/uncompressed': { threshold: null, terminal: false },
+  '/invalid-registry': { threshold: 8, terminal: false },
   '/trailing-zlib': { threshold: 0, terminal: true },
   '/encryption': { threshold: null, terminal: true },
 };
@@ -100,8 +109,9 @@ export const loginModes = Object.freeze(Object.keys(modes));
 export function expectedTrace(mode) {
   assert.ok(Object.hasOwn(modes, mode));
   const open = ['handshake-776-login', 'login-start'];
-  return modes[mode].terminal ? open
-    : [...open, 'login-ack', 'empty-known-packs', 'keep-alive', 'pong', 'configuration-finish-ack'];
+  if (modes[mode].terminal) return open;
+  const config = [...open, 'login-ack', 'empty-known-packs', 'keep-alive', 'pong'];
+  return mode === '/invalid-registry' ? config : [...config, 'configuration-finish-ack'];
 }
 
 export function createLoginPeer(mode, port, send) {
@@ -173,9 +183,15 @@ export function createLoginPeer(mode, port, send) {
       case 5:
         assert.deepEqual(body, ping, 'Pong echoes signed 32-bit value');
         trace.push('pong');
-        send(packet(Buffer.from([3]), threshold));
+        if (mode === '/invalid-registry') {
+          const invalid = Buffer.concat([registryPrefix, Buffer.from([2])]);
+          send(Buffer.concat([packet(invalid, threshold), packet(Buffer.from([3]), threshold)]));
+        } else {
+          send(Buffer.concat([packet(registry, threshold), packet(enabled, threshold), packet(Buffer.from([3]), threshold)]));
+        }
         break;
       case 6:
+        assert.notEqual(mode, '/invalid-registry', 'must not finish after malformed registry data');
         assert.deepEqual(body, Buffer.from([3]), 'Configuration Finish Acknowledgement');
         trace.push('configuration-finish-ack');
         break;

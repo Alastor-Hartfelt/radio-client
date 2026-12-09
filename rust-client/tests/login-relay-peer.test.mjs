@@ -35,6 +35,14 @@ for (const mode of loginModes) {
     }
 
     const threshold = mode === '/uncompressed' ? null : mode === '/compression-zero' ? 0 : 8;
+
+    if (mode === '/invalid-registry') {
+      for (const body of replies.slice(0, -1)) peer.receive(reply(body, threshold), true);
+      assert.deepEqual(peer.trace, expectedTrace(mode));
+      assert.equal(sent.length, 5);
+      assert.throws(() => peer.receive(reply(replies.at(-1), threshold), true), /malformed registry data/);
+      return;
+    }
     for (const body of replies) peer.receive(reply(body, threshold), true);
     assert.deepEqual(peer.trace, expectedTrace(mode));
     assert.equal(sent.length, threshold === null ? 6 : 5);

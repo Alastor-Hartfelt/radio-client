@@ -104,6 +104,7 @@ try {
     assert.deepEqual(peer.trace, expectedTrace(mode), mode);
 
     if (mode === '/trailing-zlib') assert.match(result.error ?? '', /zlib|trailing|frame/i, mode);
+    else if (mode === '/invalid-registry') assert.match(result.error ?? '', /presence|registry/i, mode);
     else if (mode === '/encryption') assert.match(result.error ?? '', /encrypt|authenticat/i, mode);
     else assert.deepEqual(result, { success: 'Configuration finished (not in play)' }, mode);
   }
