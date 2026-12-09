@@ -1,6 +1,6 @@
 //! Bounded voxel traversal with exact intersection of verified preview outlines.
 //! Waterlogged fluid and unverified outlines are not modeled.
-use crate::{block_shapes::{lookup_block_shape, Aabb, ShapeLookup}, world::{BlockState, World}};
+use crate::{block_shapes::{dry_straight_oak_stair, lookup_block_shape, Aabb, ShapeLookup}, world::{BlockState, World}};
 
 fn outline_bounds(state: BlockState, position: [i32; 3]) -> Option<Aabb> {
     match lookup_block_shape(state) {
@@ -9,6 +9,24 @@ fn outline_bounds(state: BlockState, position: [i32; 3]) -> Option<Aabb> {
         ShapeLookup::Unverified | ShapeLookup::InvalidState =>
             Aabb::new([0.0; 3], [1.0; 3])?.translated(position.map(f64::from)),
     }
+}
+
+fn outline_parts(state: BlockState, position: [i32; 3]) -> [Option<Aabb>; 2] {
+    let Some(stair) = dry_straight_oak_stair(state) else {
+        return [outline_bounds(state, position), None];
+    };
+    let [base, tread] = stair.boxes();
+    let [min_x, _, min_z] = tread.min();
+    let [max_x, _, max_z] = tread.max();
+    let offset = position.map(f64::from);
+    // Equivalent union, but the higher column is vertically continuous.
+    // A tangent ray along the private seam y=.5 is therefore a valid hit
+    // through the occupied footprint, never a hit in the missing quadrant.
+    [
+        base.translated(offset),
+        Aabb::new([min_x, 0.0, min_z], [max_x, 1.0, max_z])
+            .and_then(|part| part.translated(offset)),
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,19 +93,21 @@ pub fn target(world: &World, origin: [f32; 3], direction: [f32; 3], reach: f32) 
         }
     });
     for cell in 0..MAX_STEPS {
-        if let Some(bounds) = outline_bounds(world.block(block[0], block[1], block[2]), block) {
-            if let Some((distance, face)) = enter_solid(bounds, block, origin, dir) {
-                // Keep the old no-hit behavior when the ray starts within a
-                // solid. An origin in the empty part of a slab may hit later.
-                if cell == 0 && distance <= 0.0 {
-                    return None;
-                }
-                if distance >= 0.0 && distance <= f64::from(reach) {
-                    let cursor = std::array::from_fn(|i| {
-                        (origin[i] + dir[i] * distance - f64::from(block[i])).clamp(0.0, 1.0) as f32
-                    });
-                    return Some(Hit { block, face, cursor, distance: distance as f32 });
-                }
+        let state = world.block(block[0], block[1], block[2]);
+        let closest = outline_parts(state, block).into_iter().flatten()
+            .filter_map(|part| enter_solid(part, block, origin, dir))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((distance, face)) = closest {
+            // No hit when starting in either volume of the solid. An origin
+            // in its unoccupied quadrant may still hit a later external face.
+            if cell == 0 && distance <= 0.0 {
+                return None;
+            }
+            if distance >= 0.0 && distance <= f64::from(reach) {
+                let cursor = std::array::from_fn(|i| {
+                    (origin[i] + dir[i] * distance - f64::from(block[i])).clamp(0.0, 1.0) as f32
+                });
+                return Some(Hit { block, face, cursor, distance: distance as f32 });
             }
         }
         let next = until[0].min(until[1]).min(until[2]);
@@ -232,6 +252,53 @@ mod tests {
         assert_eq!(hit.face, Face::West);
         assert!(target(&world, [f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], 5.0).is_none());
         assert!(target(&world, [0.0; 3], [0.0; 3], 5.0).is_none());
+    }
+
+    #[test]
+    fn straight_oak_stair_rays_select_near_tread_riser_and_exact_negative_coordinates() {
+        let mut world = World::default();
+        let stair = [-2, -2, -3];
+        world.set_block(stair[0], stair[1], stair[2], 3978); // east bottom
+        for (x, top) in [(-1.75, 0.5), (-1.25, 1.0)] {
+            let hit = target(&world, [x, 0., -2.5], [0., -1., 0.], 3.).unwrap();
+            assert_eq!((hit.block, hit.face), (stair, Face::Up));
+            assert_eq!(hit.cursor, [x + 2.0, top, 0.5]);
+        }
+        let base = target(&world, [-2.5, -1.75, -2.5], [1., 0., 0.], 2.).unwrap();
+        assert_eq!((base.block, base.face, base.cursor, base.distance),
+            (stair, Face::West, [0.0, 0.25, 0.5], 0.5));
+        let riser = target(&world, [-1.75, -1.25, -2.5], [1., 0., 0.], 2.).unwrap();
+        assert_eq!((riser.block, riser.face, riser.cursor, riser.distance),
+            (stair, Face::West, [0.5, 0.75, 0.5], 0.25));
+
+        world.set_block(stair[0], stair[1], stair[2], 3968); // east top
+        for (x, bottom) in [(-1.75, 0.5), (-1.25, 0.0)] {
+            let hit = target(&world, [x, -3., -2.5], [0., 1., 0.], 3.).unwrap();
+            assert_eq!((hit.block, hit.face), (stair, Face::Down));
+            assert_eq!(hit.cursor, [x + 2.0, bottom, 0.5]);
+        }
+    }
+
+    #[test]
+    fn straight_oak_stair_outline_union_ignores_missing_volume_not_internal_join() {
+        let mut world = World::default();
+        let stair = [-2, -2, -3];
+        let behind = [-2, -2, -4];
+        world.set_block(behind[0], behind[1], behind[2], 5);
+        for (raw, gap_y) in [(3978, -1.25), (3968, -1.75)] {
+            world.set_block(stair[0], stair[1], stair[2], raw);
+            for y in [gap_y, -1.5] { // exact seam is tangential in the missing quadrant
+                let ray = target(&world, [-1.75, y, -1.5], [0., 0., -1.], 3.).unwrap();
+                assert_eq!(ray.block, behind);
+            }
+            let through_join = target(&world, [-1.25, -1.5, -1.5], [0., 0., -1.], 3.).unwrap();
+            assert_eq!((through_join.block, through_join.face, through_join.cursor),
+                (stair, Face::South, [0.75, 0.5, 1.0]));
+            assert_eq!(through_join.distance, 0.5);
+            // Starting inside the full occupied column at y=.5 is not a ray hit.
+            assert!(target(&world, [-1.25, -1.5, -2.75], [0., 0., -1.], 3.).is_none());
+            assert!(target(&world, [-1.75, gap_y, -1.5], [0., 0., -1.], 1.).is_none());
+        }
     }
 
     #[test]
