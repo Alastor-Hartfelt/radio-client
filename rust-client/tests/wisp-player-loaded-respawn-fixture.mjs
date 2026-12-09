@@ -11,6 +11,8 @@ import { createLoginPeer, expectedTrace, loginUsername } from './login-relay-pee
 import { fixtureChunk, fixtureOverworldDimension, terrainSpawn, terrainYaw } from './network-terrain-peer.mjs';
 
 const portalCorrection = process.argv.includes('--portal-correction');
+const queuedMotion = process.argv.includes('--queued-motion');
+assert.ok(!(portalCorrection && queuedMotion));
 const host = '127.0.0.1';
 const path = '/fixture-readiness-credit';
 const mode = '/compression-mixed';
@@ -205,12 +207,14 @@ try {
     return route.abort();
   });
   await page.goto(origin);
-  await page.evaluate(async ({ endpoint, username }) => {
+  await page.evaluate(async ({ endpoint, username, queuedMotion }) => {
     const wasm = await import('/pkg/radio_rust_web.js');
     await wasm.default();
-    globalThis.staleReadyDone = wasm.probe_wisp_local_interactive(endpoint, username)
-      .then(ok => ({ ok }), error => ({ error: String(error) }));
-  }, { endpoint, username: loginUsername });
+    const completion = queuedMotion
+      ? wasm.probe_wisp_local_observe(endpoint, username, 600_000).done
+      : wasm.probe_wisp_local_interactive(endpoint, username);
+    globalThis.staleReadyDone = completion.then(ok => ({ ok }), error => ({ error: String(error) }));
+  }, { endpoint, username: loginUsername, queuedMotion });
 
   await until(() => staged && peer.playTokenPongs === 1 && peer.playPongs === 1,
     'bootstrap reason 13 and independently decoded Java heartbeat replies never completed');
@@ -228,6 +232,14 @@ try {
   const oldRemesh = await field('terrain-remesh-serial');
   assert.ok(oldRemesh > 0);
   assert.deepEqual(received, [], 'explicit zero credit forbids sending the compiled old readiness');
+  const z = async () => Number((await canvas.getAttribute('data-camera'))?.split(';')[0]?.split(',')[2]);
+  if (queuedMotion) {
+    await canvas.focus();
+    await page.keyboard.down('w');
+    await until(async () => (await z()) < terrainSpawn[2] - 0.3,
+      'trusted old-world input never moved the actual canvas while at zero credit');
+    assert.deepEqual(received, [], 'old movement must remain wholly unsent at zero credit');
+  }
 
   play(respawn, position, reason);
   await until(async () => networkClose ||
@@ -238,7 +250,7 @@ try {
   credit(1);
   await until(() => received.length >= 1, 'new teleport packet pair did not drain');
   assert.deepEqual(received[0].packets, [expectedAck, expectedPose],
-    'first post-Respawn grant must send only the exact NEW teleport ACK and pose; never OLD Player Loaded');
+    'first post-Respawn grant must send only the exact NEW teleport ACK and pose; never OLD readiness or movement');
   assert.equal(received.length, 1, 'one resumed credit permits only one Wisp DATA');
 
   // New same-coordinate feet are withheld until the exact reset replies are
@@ -259,6 +271,35 @@ try {
   assert.deepEqual(received[2].packets, [Buffer.from([0x2d, ...ping.subarray(1)])],
     'after credited readiness, duplicates must stay silent while ordinary replies drain');
   assert.deepEqual(received.flatMap(event => event.packets).filter(packet => packet[0] === 0x2c), [ready]);
+  if (queuedMotion) {
+    // A real browser repeat is not fresh input. Credit is available now so
+    // either leaked or newly replayed W would reject this branch.
+    credit(4);
+    await page.evaluate(() => {
+      document.addEventListener('keydown', event => {
+        if (event.code === 'KeyW') globalThis.wispRepeatProof = [event.isTrusted, event.repeat];
+      }, { once: true });
+    });
+    await page.keyboard.down('w');
+    const repeat = await page.evaluate(() => globalThis.wispRepeatProof);
+    assert.deepEqual(repeat, [true, true]);
+    // The renderer intentionally skips unchanged draws. Count real browser
+    // callbacks (independent of rendering) while pose and wire stay quiet.
+    const repeatStart = await page.evaluate(() => performance.now());
+    await page.waitForFunction(start => performance.now() - start >= 175,
+      repeatStart, { polling: 'raf', timeout: 2500 });
+    assert.ok(Math.abs((await z()) - terrainSpawn[2]) < 0.02);
+    assert.equal(received.length, 3);
+    await page.keyboard.up('w');
+    await page.keyboard.down('w');
+    await until(() => received.length >= 4, 'no wire movement after a freshly pressed W');
+    await page.keyboard.up('w');
+    const motion = received[3].packets;
+    assert.equal(motion.length, 1);
+    assert.equal(motion[0][0], 0x1f);
+    assert.ok(motion[0].readDoubleBE(17) < terrainSpawn[2]);
+    console.log('Packaged Wisp: queued old-world W retires; exact new teleport/ready and fresh trusted movement survive.');
+  }
   assert.deepEqual(errors, []);
   console.log(portalCorrection
     ? 'Packaged Wisp: stock-style 0x1f8 correction after keep3 Respawn echoed exact absolute XYZ and resolved yaw/pitch before new terrain readiness.'
