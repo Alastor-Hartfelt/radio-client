@@ -407,6 +407,18 @@ pub fn move_vertical(
     world: &World,
     eye: [f32; 3],
     delta_y: f32,
+    loaded: impl FnMut([i32; 3]) -> bool,
+) -> VerticalMove {
+    move_vertical_stance(world, eye, delta_y, PlayerStance::Standing, loaded)
+}
+
+/// Sweep vertically from the same standing-equivalent motion anchor used by
+/// the horizontal solver. Only the top edge changes with stance.
+pub fn move_vertical_stance(
+    world: &World,
+    eye: [f32; 3],
+    delta_y: f32,
+    stance: PlayerStance,
     mut loaded: impl FnMut([i32; 3]) -> bool,
 ) -> VerticalMove {
     let stopped = |contact| VerticalMove { eye, contact };
@@ -426,7 +438,7 @@ pub fn move_vertical(
     // Compute vertical body edges with the same f32 coordinates used by the
     // caller, so a rounded landing position can be swept again next tick.
     let feet = f64::from(eye[1] - EYE_HEIGHT);
-    let head = f64::from(eye[1] + HEAD_ABOVE_EYES);
+    let head = f64::from(eye[1] + stance.anchor_to_head());
     let min = [x - radius, feet + epsilon, z - radius];
     let max = [x + radius - epsilon, head - epsilon, z + radius - epsilon];
     let Some(body) = Aabb::new(min, max) else {
@@ -500,7 +512,7 @@ pub fn move_vertical(
         // the unknown cell, so a known support face may report contact.
         if distance <= unknown_distance {
             let (eye_offset, contact) = if moving_up {
-                (-f64::from(HEAD_ABOVE_EYES), VerticalContact::Ceiling)
+                (-f64::from(stance.anchor_to_head()), VerticalContact::Ceiling)
             } else {
                 (f64::from(EYE_HEIGHT), VerticalContact::Floor)
             };
@@ -539,6 +551,24 @@ mod tests {
         );
         assert!(unknown.blocked_by_unknown);
         assert!(!unknown.horizontal_collision);
+    }
+
+    #[test]
+    fn crouch_ceiling_changes_head_contact_but_not_landing_height() {
+        let mut world = World::default();
+        world.set_block(0, -1, 0, 1);
+        world.set_block(0, 2, 0, 1);
+        let anchor = [0.5, EYE_HEIGHT, 0.5];
+        let standing = move_vertical(&world, anchor, 0.75, |_| true);
+        let crouched = move_vertical_stance(&world, anchor, 0.75, PlayerStance::Crouching, |_| true);
+        assert_eq!(standing.contact, VerticalContact::Ceiling);
+        assert_eq!(crouched.contact, VerticalContact::Ceiling);
+        assert!((standing.eye[1] - EYE_HEIGHT - 0.2).abs() < 0.00001);
+        assert!((crouched.eye[1] - EYE_HEIGHT - 0.5).abs() < 0.00001);
+        let landed = move_vertical_stance(
+            &world, crouched.eye, -1.0, PlayerStance::Crouching, |_| true,
+        );
+        assert_eq!(landed, VerticalMove { eye: anchor, contact: VerticalContact::Floor });
     }
 
     #[test]
