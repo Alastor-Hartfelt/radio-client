@@ -55,7 +55,7 @@ function replacementColumn() {
 const errors = [];
 const server = createServer(async ({ url }, response) => {
   if (url === '/') return response.writeHead(200, { 'Content-Type': 'text/html' }).end(
-    '<!doctype html><p id="status"></p><canvas id="game" tabindex="0" style="display:block;width:640px;height:400px"></canvas>',
+    '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><p id="status"></p><canvas id="game" tabindex="0" style="display:block;width:640px;height:400px"></canvas>',
   );
   if (!mime.has(url)) return response.writeHead(404).end();
   try {
@@ -154,8 +154,11 @@ async function until(check, label) {
   assert.deepEqual(errors, [], label);
   assert.fail(label);
 }
-async function pixels(canvas) {
-  const image = PNG.sync.read(await canvas.screenshot({ timeout: 3500, animations: 'disabled' }));
+async function pixels(canvas, touchInput) {
+  // Playwright's screenshot emulation can disable touch. The touch driver
+  // captures the same clipped compositor region without changing emulation.
+  const image = PNG.sync.read(touchInput ? await touchInput.screenshot(canvas) :
+    await canvas.screenshot({ timeout: 3500, animations: 'disabled' }));
   const hue = { grass: 0, stone: 0, sky: 0 };
   for (let i = 0; i < image.data.length; i += 4) {
     const [r, g, b] = image.data.subarray(i, i + 3);
@@ -203,7 +206,7 @@ try {
   const pose = async () => (await canvas.getAttribute('data-camera'))?.split(';')[0].split(',').map(Number) ?? [];
   await until(async () => session?.peer.chunkAcks === 1 && session.peer.keepAliveReplies === 1 &&
     await canvas.getAttribute('data-terrain-remeshed-columns') === '0,0' &&
-    (await pixels(canvas)).grass > 1000, 'original grass column not rendered');
+    (await pixels(canvas, touchInput)).grass > 1000, 'original grass column not rendered');
   assert.deepEqual(session.peer.trace, expectedDirectInteractiveTrace());
 
   if (!touch) await canvas.focus();
@@ -220,7 +223,7 @@ try {
   const oldPoseCount = session.peer.movement.length;
   await until(async () => {
     if (await number('terrain-remesh-serial') <= firstRemesh || await number('vertices') !== 0) return false;
-    const colors = await pixels(canvas);
+    const colors = await pixels(canvas, touchInput);
     return colors.grass === 0 && colors.stone === 0 && colors.sky > 1000;
   }, 'old terrain must actually disappear before the new absolute anchor');
   assert.equal(await canvas.getAttribute('data-terrain-remeshed-columns'), '');
@@ -231,9 +234,9 @@ try {
   session.column();
   await until(async () => session.nextAck === 1 &&
     await canvas.getAttribute('data-terrain-remeshed-columns') === '0,0' &&
-    (await pose())[1] === 5.62 && (await pixels(canvas)).stone > 1000,
+    (await pose())[1] === 5.62 && (await pixels(canvas, touchInput)).stone > 1000,
   'replacement stone column did not render at new feet anchor');
-  assert.equal((await pixels(canvas)).grass, 0, 'old grass must not reappear over replacement stone');
+  assert.equal((await pixels(canvas, touchInput)).grass, 0, 'old grass must not reappear over replacement stone');
   // A correct idle world intentionally skips new draws. Wait for actual
   // animation callbacks (not draw counters or sleeps) to exercise input ticks.
   const inputTicks = () => page.evaluate(() => new Promise(resolve => {
