@@ -547,6 +547,31 @@ fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
     Ok(all)
 }
 
+fn aim_target(world: &LiveTerrain, camera: Camera) -> Option<ActionTarget> {
+    let block = voxel_target::target(world.cache.world(), camera.position, camera.forward(), 5.0);
+    let entity = entity_target::nearest(
+        camera.position,
+        camera.forward(),
+        block.map_or(5.0, |hit| hit.distance),
+        world.entities.iter().filter_map(|entity| {
+            let bounds = entity_type(entity.kind)?.default_dimensions()?;
+            Some(TargetBounds {
+                id: entity.id,
+                origin: entity.position,
+                width: f64::from(bounds.width),
+                height: f64::from(bounds.height),
+            })
+        }),
+    );
+    if let Some(hit) =
+        entity.filter(|hit| block.is_none_or(|block| hit.distance < f64::from(block.distance)))
+    {
+        Some(ActionTarget::Entity(hit))
+    } else {
+        block.map(ActionTarget::Block)
+    }
+}
+
 pub(crate) struct LiveGpuHooks {
     pub draw: js_sys::Function,
     pub upload: js_sys::Function,
@@ -1017,30 +1042,9 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         if let (Some(command), Some(TerrainPreview::Live { state, action, .. })) =
             (requested_action, &mut terrain)
         {
-            let scene = state.borrow();
-            let block =
-                voxel_target::target(scene.cache.world(), camera.position, camera.forward(), 5.0);
-            let entity = entity_target::nearest(
-                camera.position,
-                camera.forward(),
-                block.map_or(5.0, |hit| hit.distance),
-                scene.entities.iter().filter_map(|entity| {
-                    let bounds = entity_type(entity.kind)?.default_dimensions()?;
-                    Some(TargetBounds {
-                        id: entity.id,
-                        origin: entity.position,
-                        width: f64::from(bounds.width),
-                        height: f64::from(bounds.height),
-                    })
-                }),
-            );
-            drop(scene);
-            if let Some(hit) = entity
-                .filter(|hit| block.is_none_or(|block| hit.distance < f64::from(block.distance)))
-            {
-                action(ActionTarget::Entity(hit), command);
-            } else if let Some(hit) = block {
-                action(ActionTarget::Block(hit), command);
+            let target = aim_target(&state.borrow(), camera);
+            if let Some(target) = target {
+                action(target, command);
             }
         }
         let ratio = browser.device_pixel_ratio().clamp(1.0, 2.0);
