@@ -456,6 +456,57 @@ mod tests {
     }
 
     #[test]
+    fn strict_soul_sand_stays_raw_and_collides_below_its_full_selection() {
+        use crate::{
+            block_registry::FullTerrainMaterial,
+            block_updates::decode_block_update,
+            terrain_cache::TerrainCache,
+            terrain_view::{unverified_raw_state, UNVERIFIED_STATE_TAG},
+            voxel_collision::{move_vertical, VerticalContact, EYE_HEIGHT},
+            voxel_target::target,
+        };
+        let nbt = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(nbt).unwrap().0).unwrap();
+        let column = |section: &[u8]| {
+            let mut data = vec![0; 9];
+            data.push(section.len() as u8);
+            data.extend_from_slice(section);
+            data.extend([0; 7]); // no block entities and empty lighting lists
+            data
+        };
+        // Non-air count 4096, no fluids, singleton raw 6998 (d6 36), biome zero.
+        let cols = &[0x10, 0, 0, 0, 0, 0xd6, 0x36, 0, 0];
+        let sand = NetworkChunk::decode(&column(cols), layout, 1).unwrap();
+        assert_eq!(sand.world.block(3, 5, 5), 6_998);
+        assert_eq!(sand.projected.solid_blocks, 4096);
+        assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | 6_998), None);
+
+        let mut cache = TerrainCache::new(1).unwrap();
+        cache.insert(NetworkChunk::decode(&column(&[0; 8]), layout, 1).unwrap()).unwrap();
+        let at = [3, 5, 5];
+        let update = |byte| [0, 0, 0, 0xc0, 0, 0, 0x50, 5, byte, 0x36];
+        for (byte, raw, projected, collision_y) in [
+            (0xd6, 6_998, 6_998, 5.875),
+            (0xd7, 6_999, FullTerrainMaterial::SoulSoil.world_state(), 6.0),
+        ] {
+            let change = decode_block_update(&update(byte)).unwrap();
+            assert_eq!([change.x, change.y, change.z], at);
+            assert_eq!(change.state_id, raw);
+            assert_eq!(cache.apply_blocks(&[(at, raw)]).unwrap().changed, 1);
+            assert_eq!(cache.world().block(3, 5, 5), projected);
+            assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 1);
+            let surface = target(cache.world(), [3.5, 7.0, 5.5], [0., -1., 0.], 2.).unwrap();
+            assert_eq!(surface.block, at);
+            assert_eq!(surface.cursor[1], 1.0);
+            let high_side = target(cache.world(), [2.5, 5.95, 5.5], [1., 0., 0.], 2.).unwrap();
+            assert_eq!(high_side.block, at);
+            let rest = move_vertical(cache.world(), [3.5, 7.85, 5.5], -1.0, |_| true);
+            assert_eq!(rest.contact, VerticalContact::Floor);
+            assert!((rest.eye[1] - (collision_y + EYE_HEIGHT)).abs() < 0.0001);
+        }
+    }
+
+    #[test]
     fn strict_wool_carpet_preserves_wire_state_target_and_thin_floor() {
         use crate::{
             block_updates::decode_block_update,
