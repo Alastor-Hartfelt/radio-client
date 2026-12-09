@@ -451,6 +451,7 @@ pub struct OfflineSession {
     server_hotbar_selection: Option<u8>,
     server_full_player_menu: bool,
     readonly_inventory: Option<ReadonlyInventory>,
+    local_preview_inventory_optional: bool,
     inventory_swap: InventorySwap,
     fixture_craft: FixtureCraft,
     fixture_table: FixtureTableAcquisition,
@@ -483,6 +484,25 @@ impl OfflineSession {
         }
         self.readonly_inventory = Some(ReadonlyInventory::default());
         Ok(())
+    }
+
+    /// Fixed Local Preview only. An unreadable inventory must not take
+    /// away its independent read-only movement or enable the editable model.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_local_preview_inventory(&mut self) -> Result<(), SessionError> {
+        self.arm_fixture_readonly_inventory()?;
+        self.local_preview_inventory_optional = true;
+        Ok(())
+    }
+
+    /// Complete player-menu contents and a valid explicit server-selected slot
+    /// must both come from the current authority window.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn local_preview_inventory_view(&self) -> Option<inventory_wire::ReadonlyInventoryView> {
+        if !self.local_preview_inventory_optional || self.phase != Phase::Play {
+            return None;
+        }
+        self.readonly_inventory_view().filter(|view| view.selected_hotbar.is_some())
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
@@ -2147,7 +2167,7 @@ impl OfflineSession {
                             .is_ok_and(|(id, width)| id >= 0 && width == packet.payload.len()),
                         _ => false,
                     };
-                    if clears || self.fixture_mining.readonly_authority {
+                    if clears || self.fixture_mining.readonly_authority || self.local_preview_inventory_optional {
                         inventory.clear();
                         if let Some(fence) = self.fixture_mining.wear_fence.as_mut() {
                             fence.updated = None;
@@ -2283,7 +2303,7 @@ impl OfflineSession {
             | inventory_wire::CLIENTBOUND_PLAYER_INVENTORY
                 if self.phase == Phase::Play =>
             {
-                self.apply_inventory_packet(packet.id, &packet.payload)?;
+                self.apply_inventory_packet(packet.id, &packet.payload, direct)?;
                 return Ok(Vec::new());
             }
             play_metadata::CLEAR_TITLES_ID if self.phase == Phase::Play => {
