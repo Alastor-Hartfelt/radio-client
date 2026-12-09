@@ -11,6 +11,8 @@ export function wispMetadataBodies(malformed = false) {
     // Initial leash relation (source 300, holder 23), then explicit detach.
     Buffer.from('640000012c00000017', 'hex'),
     Buffer.from('640000012c00000000', 'hex'),
+    // Standalone anonymous compound: validate, discard text and location.
+    Buffer.from('06ffffffffffffefc0070a080001780002486900', 'hex'),
     // Start waiting for level chunks (game event 13), then respawn marker.
     Buffer.from('260d00000000', 'hex'),
     // Local entity status code 24 (permission zero) and eight recipe book flags.
