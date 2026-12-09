@@ -8,6 +8,9 @@ export function wispMetadataBodies(malformed = false) {
     // Vanilla initializes unlocked recipes on join: this scoped Wisp vector
     // includes one unlocked oak-log-to-four-planks shapeless display.
     Buffer.from('4a0107000104a101053f04000004e8020000010102a1010201', 'hex'),
+    // Remote break progress and projectile power; validated but not simulated.
+    Buffer.from('05ac02ffffffffffffefc007', 'hex'),
+    Buffer.from('8701ac023fc0000000000000', 'hex'),
     // Initial leash relation (source 300, holder 23), then explicit detach.
     Buffer.from('640000012c00000017', 'hex'),
     Buffer.from('640000012c00000000', 'hex'),
