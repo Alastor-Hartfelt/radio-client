@@ -2110,4 +2110,35 @@ mod tests {
         ));
         assert_eq!(state.phase, Phase::Stopped);
     }
+
+    #[test]
+    fn startup_environment_and_attributes_are_not_teleports_or_state_changes() {
+        let mut state = swap_fixture_session();
+        let prior_status = state.player_status;
+        let prior_position = state.play_entry().unwrap().position;
+        let prior_dimension = state.play_entry().unwrap().dimension.clone();
+        let prior_entity_revision = state.entity_revision;
+        state.take_scene_updates();
+
+        let mut default_spawn = vec![0x61, 20];
+        default_spawn.extend_from_slice(b"minecraft:the_nether");
+        default_spawn.extend([0xff, 0xff, 0xff, 0x80, 0, 0, 0x30, 0x40]);
+        default_spawn.extend([0x42, 0xb4, 0, 0, 0, 0, 0, 0]);
+        let permissions: &[u8] = &[0x22, 0, 0, 0, 23, 28];
+        let recipe_book: &[u8] = &[0x4c, 1, 0, 0, 1, 0, 0, 0, 1];
+        let attributes: &[u8] = &[0x83, 1, 23, 1, 23, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0];
+
+        for packet in [&default_spawn, permissions, recipe_book, attributes] {
+            let input = state.encode_body(packet).unwrap();
+            let step = state.step(&input).unwrap();
+            assert_eq!(step.consumed, input.len());
+            assert!(step.send.is_empty());
+            assert_eq!(state.phase, Phase::Play);
+            assert_eq!(state.player_status, prior_status);
+            assert_eq!(state.play_entry().unwrap().position, prior_position);
+            assert_eq!(state.play_entry().unwrap().dimension, prior_dimension);
+            assert_eq!(state.entity_revision, prior_entity_revision);
+            assert!(state.take_scene_updates().is_empty());
+        }
+    }
 }
