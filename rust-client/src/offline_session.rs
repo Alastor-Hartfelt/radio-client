@@ -482,6 +482,42 @@ impl OfflineSession {
                 send: Vec::new(),
             });
         };
+        let send = self.handle_packet(packet)?;
+        Ok(Step {
+            consumed,
+            packet_complete: true,
+            send,
+        })
+    }
+
+    // EaglerX completes login before handing us unframed Minecraft Configuration
+    // messages. Do not send a vanilla Login Acknowledgement on this route.
+    pub(crate) fn begin_direct_configuration(&mut self) -> Result<Vec<u8>, SessionError> {
+        if self.phase != Phase::Fresh {
+            return Err(SessionError::WrongPhase);
+        }
+        let preferences = config_extras::ClientInformation::default()
+            .encode()
+            .map_err(SessionError::ConfigExtra)?;
+        self.phase = Phase::Configuration;
+        Ok(preferences)
+    }
+
+    pub(crate) fn step_direct_packet(&mut self, packet: Packet) -> Result<Vec<u8>, SessionError> {
+        if !matches!(
+            self.phase,
+            Phase::Configuration | Phase::AwaitingPlayLogin | Phase::Play
+        ) {
+            return Err(SessionError::WrongPhase);
+        }
+        let result = self.handle_packet(packet);
+        if result.is_err() {
+            self.phase = Phase::Stopped;
+        }
+        result
+    }
+
+    fn handle_packet(&mut self, packet: Packet) -> Result<Vec<u8>, SessionError> {
         let send = match self.phase {
             Phase::Login => self.step_login(&packet)?,
             Phase::Configuration => self.step_configuration(&packet)?,
@@ -503,11 +539,7 @@ impl OfflineSession {
 
             _ => return Err(SessionError::WrongPhase),
         };
-        Ok(Step {
-            consumed,
-            packet_complete: true,
-            send,
-        })
+        Ok(send)
     }
 
     pub fn bundle_open(&self) -> bool {
