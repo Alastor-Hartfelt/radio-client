@@ -2,7 +2,7 @@
 //! Separate bounded horizontal/vertical sweeps and opt-in fixture lifts for
 //! dry slabs and straight oak stair treads. No gravity, jumping or fluid simulation.
 use crate::{
-    block_shapes::{lookup_block_shape, Aabb, ShapeLookup},
+    block_shapes::{dry_straight_oak_stair, lookup_block_shape, Aabb, ShapeLookup},
     world::{BlockState, World},
 };
 
@@ -353,6 +353,36 @@ pub(crate) fn try_step_half_block(
     verified_dry_half_slab_support(world, landed.eye, &mut verified).then_some(landed)
 }
 
+/// Separately armed preview path for a cardinal walk up the low face and
+/// then the riser of an exact dry bottom straight oak stair. This function
+/// is one same-frame, grounded lift; it stores no latent movement or stage.
+/// Standing, focus and no-jump gates belong to the caller, as for slabs.
+pub(crate) fn try_step_dry_oak_stair(
+    world: &World,
+    eye: [f32; 3],
+    delta: [f32; 2],
+    mut loaded: impl FnMut([i32; 3]) -> bool,
+) -> Option<HorizontalMove> {
+    // An arbitrarily small lateral residue from a cardinal camera direction
+    // is tolerated (at most one millionth of a block, not a diagonal stride).
+    const CARDINAL_RESIDUE: f32 = 0.000_001;
+    let axis = match (delta[0].abs() > CARDINAL_RESIDUE, delta[1].abs() > CARDINAL_RESIDUE) {
+        (true, false) => 0,
+        (false, true) => 2,
+        _ => return None,
+    };
+    let mut verified = |cell| verified_movement_cell(world, cell, &mut loaded);
+    let (floor, landed) = sweep_fixture_half_step(world, eye, delta, &mut verified)?;
+    verified_dry_oak_stair_support(
+        world,
+        floor,
+        landed.eye,
+        axis,
+        delta[axis / 2] > 0.0,
+        &mut verified,
+    ).then_some(landed)
+}
+
 fn verified_movement_cell(
     world: &World,
     cell: [i32; 3],
@@ -407,6 +437,89 @@ fn sweep_fixture_half_step(
         return None;
     }
     Some((floor.eye, HorizontalMove { eye: landed.eye, ..retry }))
+}
+
+fn verified_dry_oak_stair_support(
+    world: &World,
+    from: [f32; 3],
+    to: [f32; 3],
+    axis: usize,
+    positive: bool,
+    loaded: &mut impl FnMut([i32; 3]) -> bool,
+) -> bool {
+    let source = horizontal_body(from, PlayerStance::Standing);
+    let target = horizontal_body(to, PlayerStance::Standing);
+    let [min_x, _, min_z] = target.min();
+    let [max_x, _, max_z] = target.max();
+    let from_feet = f64::from(from[1] - EYE_HEIGHT);
+    let to_feet = f64::from(to[1] - EYE_HEIGHT);
+    let epsilon = f64::from(EDGE_EPSILON);
+    let landing_face = (to_feet * 2.0).round() * 0.5;
+    if (to_feet - landing_face).abs() > epsilon || (from_feet - (landing_face - 0.5)).abs() > epsilon {
+        return false;
+    }
+    // If the landing surface is integer Y, it still belongs to the block one
+    // below that plane. floor(feet) would inspect the air on the upper tread.
+    let stair_y = landing_face.ceil() as i32 - 1;
+    let high = landing_face == f64::from(stair_y) + 1.0;
+    let mut witnessed = false;
+    for z in min_z.floor() as i32..=max_z.ceil() as i32 - 1 {
+        for x in min_x.floor() as i32..=max_x.ceil() as i32 - 1 {
+            let position = [x, stair_y, z];
+            if !loaded(position) {
+                return false;
+            }
+            let state = world.block(x, stair_y, z);
+            if state == crate::world::AIR {
+                continue;
+            }
+            // Refuse mixed unsupported support and all top/corner/wet stairs.
+            let Some(stair) = dry_straight_oak_stair(state) else { return false; };
+            let [base, tread] = stair.boxes();
+            if base.min()[1] != 0.0 {
+                return false;
+            }
+            let cuts_nominated_axis = if positive {
+                tread.min()[axis] == 0.5 && tread.max()[axis] == 1.0
+            } else {
+                tread.min()[axis] == 0.0 && tread.max()[axis] == 0.5
+            };
+            if !cuts_nominated_axis {
+                return false;
+            }
+            let offset = position.map(f64::from);
+            let mut low_min = base.min();
+            let mut low_max = base.max();
+            if positive { low_max[axis] = 0.5; }
+            else { low_min[axis] = 0.5; }
+            let Some(low) = Aabb::new(low_min, low_max).and_then(|part| part.translated(offset)) else {
+                return false;
+            };
+            let Some(tread) = tread.translated(offset) else { return false; };
+            let destination = if high { tread } else { low };
+            let in_plane = |body: Aabb, part: Aabb| {
+                [0, 2].into_iter().all(|i| {
+                    body.max()[i].min(part.max()[i]) - body.min()[i].max(part.min()[i]) > epsilon
+                })
+            };
+            let edge = if positive { destination.min()[axis] } else { destination.max()[axis] };
+            let crosses_front = if positive {
+                source.max()[axis] <= edge + epsilon && target.max()[axis] > edge + epsilon
+            } else {
+                source.min()[axis] >= edge - epsilon && target.min()[axis] < edge - epsilon
+            };
+            if crosses_front && in_plane(target, destination)
+                && (!high || in_plane(source, low))
+            {
+                // Real overlap on the low side of THIS stair before the high
+                // lift, not ground beside or behind an otherwise matching box.
+                witnessed = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    witnessed
 }
 
 fn verified_dry_half_slab_support(
