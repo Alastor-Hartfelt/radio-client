@@ -46,6 +46,16 @@ pub(crate) fn demo_vertices() -> Vec<f32> {
     data
 }
 
+pub(crate) const MAX_PREVIEW_SECTIONS: usize = 8;
+type LightDependency = ([i32; 3], Option<u8>);
+
+fn face_light(lighting: Option<&crate::light_cache::LightCache>, [x,y,z]: [i32;3]) -> Option<u8> {
+    lighting.and_then(|cache| {
+        let sample = cache.light_at(x, y, z);
+        sample.sky.into_iter().chain(sample.block).max()
+    })
+}
+
 /// Generates a bounded mesh for one projected column. Each section sees the
 /// same World, so boundaries shared with the next section cull correctly.
 pub(crate) fn network_vertices(
@@ -55,7 +65,17 @@ pub(crate) fn network_vertices(
     min_y: i32,
     section_count: usize,
 ) -> Option<Vec<f32>> {
-    const MAX_PREVIEW_SECTIONS: usize = 8;
+    network_vertices_with_light(world, lighting, column, min_y, section_count, None)
+}
+
+fn network_vertices_with_light(
+    world: &World,
+    lighting: Option<&crate::light_cache::LightCache>,
+    column: [i32; 2],
+    min_y: i32,
+    section_count: usize,
+    mut dependencies: Option<&mut Vec<LightDependency>>,
+) -> Option<Vec<f32>> {
     const MAX_PREVIEW_FACES: usize = 65_536;
     if section_count == 0 || section_count > MAX_PREVIEW_SECTIONS {
         return None;
@@ -73,11 +93,11 @@ pub(crate) fn network_vertices(
         let triangles = geometry::triangles(&faces);
         for (surface, vertices) in faces.iter().zip(triangles.chunks_exact(6)) {
             let color = network_color(surface.face.state);
-            let light = lighting.and_then(|cache| {
-                let [x, y, z] = surface.light_position();
-                let sample = cache.light_at(x, y, z);
-                sample.sky.into_iter().chain(sample.block).max()
-            });
+            let position = surface.light_position();
+            let light = face_light(lighting, position);
+            if let Some(dependencies) = dependencies.as_deref_mut() {
+                dependencies.push((position, light));
+            }
             // Face-level preview only. No smooth lighting, occlusion, or time-of-day shaping yet.
             let shade = light.map_or(1.0, |level| 0.32 + 0.68 * f32::from(level) / 15.0);
             for vertex in vertices {
