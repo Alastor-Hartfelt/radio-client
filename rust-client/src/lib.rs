@@ -1,3 +1,4 @@
+pub mod world;
 pub mod protocol;
 use wasm_bindgen::prelude::*;
 
