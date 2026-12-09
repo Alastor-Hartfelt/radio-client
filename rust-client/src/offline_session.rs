@@ -33,6 +33,7 @@ use crate::{
     registry_catalog::{CatalogError, RegistryCatalog},
     sound_preview::{self, PreviewCue},
     sound_registry::{sound_event, sound_event_by_identifier},
+    terrain_view::ProjectionPolicy,
     world_sounds::{self, SoundEmitter, SoundError, SoundHolder},
 };
 
@@ -171,6 +172,7 @@ pub struct OfflineSession {
     catalog: RegistryCatalog,
     dimensions: Vec<Option<DimensionLayout>>,
     play_entry: Option<PlayEntry>,
+    projection_policy: ProjectionPolicy,
     scene_updates: Vec<SceneUpdate>,
     position_revision: u64,
     interactions: InteractionAck,
@@ -187,6 +189,16 @@ pub struct OfflineSession {
 }
 
 impl OfflineSession {
+    /// Controlled synthetic preview only; choose the block projection before
+    /// beginning the protocol so initial chunks and corrections agree.
+    pub fn set_fixture_projection(&mut self, policy: ProjectionPolicy) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh {
+            return Err(SessionError::WrongPhase);
+        }
+        self.projection_policy = policy;
+        Ok(())
+    }
+
     /// Ordered identifiers received in this exchange, not installed game data.
     pub fn catalog(&self) -> &RegistryCatalog {
         &self.catalog
@@ -1064,10 +1076,11 @@ impl OfflineSession {
                 .registry("minecraft:worldgen/biome")
                 .filter(|registry| !registry.entries.is_empty())
                 .ok_or(SessionError::MissingBiomeRegistry)?;
-            let (terrain, lighting) = NetworkChunk::decode_and_take_light(
+            let (terrain, lighting) = NetworkChunk::decode_and_take_light_with_policy(
                 &packet.payload,
                 entry.layout,
                 biomes.entries.len() as u32,
+                self.projection_policy,
             )
             .map_err(SessionError::NetworkChunk)?;
             if let Some(pacer) = self
@@ -1280,6 +1293,25 @@ mod tests {
         }
         body.push(0);
         body
+    }
+
+    #[test]
+    fn preview_projection_defaults_to_verified_and_cannot_change_after_join() {
+        let mut session = OfflineSession::default();
+        assert_eq!(session.projection_policy, ProjectionPolicy::VerifiedOnly);
+        assert_eq!(
+            session.set_fixture_projection(ProjectionPolicy::IncludeUnverified),
+            Ok(())
+        );
+        session.phase = Phase::Login;
+        assert_eq!(
+            session.set_fixture_projection(ProjectionPolicy::VerifiedOnly),
+            Err(SessionError::WrongPhase)
+        );
+        assert_eq!(
+            session.projection_policy,
+            ProjectionPolicy::IncludeUnverified
+        );
     }
 
     #[test]
