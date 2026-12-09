@@ -149,7 +149,7 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
     [8, 1, 10].forEach((value, index) => coords.writeDoubleBE(value, index * 8));
     const body = Buffer.concat([Buffer.from([1, entityId]), Buffer.alloc(16, 0x44), varint(156),
       coords, Buffer.from([0, 0, 0, 0, 0])]); // zero velocity, three angles, data
-    send(packet(body, threshold));
+    send(Buffer.concat([packet(Buffer.from([0]), threshold), packet(body, threshold)]));
   }
   function moveEntity(delta) {
     const data = Buffer.alloc(9);
@@ -163,6 +163,28 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
   const selections = [];
   const packId = Buffer.alloc(16, 0x19);
   const playPing = Buffer.from([0x3d, 0xff, 0x80, 0x12, 0x34]);
+  function stats() {
+    const health = Buffer.alloc(10);
+    health[0] = 0x68;
+    health.writeFloatBE(17.5, 1);
+    health[5] = 18;
+    health.writeFloatBE(5, 6);
+    const xp = Buffer.alloc(7);
+    xp[0] = 0x67;
+    xp.writeFloatBE(0.4, 1);
+    xp.set([7, 30], 5);
+    return [health, xp];
+  }
+  function stoneSound() {
+    const payload = Buffer.alloc(29);
+    payload[0] = 4; // blocks source
+    payload.writeInt32BE(64, 1);
+    payload.writeInt32BE(16, 5);
+    payload.writeInt32BE(88, 9);
+    payload.writeFloatBE(1, 13);
+    payload.writeFloatBE(1, 17);
+    send(packet(Buffer.concat([Buffer.from([0x75]), varint(1597), payload]), threshold));
+  }
   function hotbar() {
     const items = Array.from({ length: 46 }, (_, i) =>
       i === 36 ? Buffer.from([2, 1, 0, 0]) :
@@ -390,7 +412,7 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
         ]));
         if (terrain) sendChunk();
         if (live) send(Buffer.concat([packet(keepAlivePlay, threshold), packet(playPing, threshold),
-          packet(hotbar(), threshold), packet(Buffer.from([0x69, 0]), threshold)]));
+          packet(hotbar(), threshold), packet(Buffer.from([0x69, 0]), threshold), ...stats().map(body => packet(body, threshold))]));
         break;
       default:
         assert.fail('unexpected packet after leaving configuration');
@@ -407,6 +429,8 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
     get entitySwings() { return entitySwings; },
     spawnEntity,
     moveEntity,
+    closeBundle() { send(packet(Buffer.from([0]), threshold)); },
+    stoneSound,
     get packDeclines() { return packDeclines; },
     get playTokenPongs() { return playTokenPongs; },
     selections,

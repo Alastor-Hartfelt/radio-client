@@ -208,6 +208,16 @@ try {
     livePage.on('pageerror', error => pageErrors.push(error.message));
     const offOrigin = [];
     livePage.on('request', request => { if (!request.url().startsWith(origin + '/')) offOrigin.push(request.url()); });
+    await livePage.addInitScript(() => {
+      const start = AudioBufferSourceNode.prototype.start;
+      globalThis.fixtureAudioStarts = [];
+      AudioBufferSourceNode.prototype.start = function(...args) {
+        const pcm = this.buffer.getChannelData(0);
+        globalThis.fixtureAudioStarts.push({ frames: pcm.length, sampleRate: this.buffer.sampleRate,
+          nonZero: pcm.some(value => Math.abs(value) > 0.005) });
+        return start.apply(this, args);
+      };
+    });
     await livePage.goto(origin);
     await livePage.evaluate(async url => {
       const bindings = await import('/pkg/radio_rust_web.js');
@@ -234,7 +244,29 @@ try {
     assert.equal(active.peer.playTokenPongs, 1);
     assert.deepEqual(offOrigin, [], 'pack decline must not fetch the offered URL');
 
+    const status = livePage.locator('#fixture-player-status');
+    assert.match(await status.textContent(), /Health 17\.5 · Food 18 · XP level 7 · Creative/);
+    const audio = livePage.locator('#fixture-audio');
+    assert.equal(await audio.getAttribute('data-state'), 'disabled');
+    active.peer.stoneSound();
+    await livePage.waitForFunction(() => Number(document.querySelector('#fixture-audio').dataset.discarded) >= 1,
+      null, { timeout: 3500 });
+    assert.deepEqual(await livePage.evaluate(() => globalThis.fixtureAudioStarts), []);
+    await audio.click();
+    await livePage.waitForFunction(() => document.querySelector('#fixture-audio').dataset.state === 'ready',
+      null, { timeout: 3500 });
+    active.peer.stoneSound();
+    await livePage.waitForFunction(() => Number(document.querySelector('#fixture-audio').dataset.played) === 1,
+      null, { timeout: 3500 });
+    const tones = await livePage.evaluate(() => globalThis.fixtureAudioStarts);
+    assert.equal(tones.length, 1);
+    assert.equal(tones[0].sampleRate, 22050);
+    assert.ok(tones[0].nonZero && tones[0].frames > 100);
     active.peer.spawnEntity();
+    await livePage.waitForFunction(() => document.querySelector('#game').dataset.bundleOpen === 'true',
+      null, { timeout: 3500 });
+    assert.equal(await liveCanvas.getAttribute('data-entities'), '0', 'entity must not be visible in incomplete bundle');
+    active.peer.closeBundle();
     await livePage.waitForFunction(() => document.querySelector('#game').dataset.entities === '1',
       null, { timeout: 3500 });
     const figure = PNG.sync.read(await liveCanvas.screenshot());
@@ -309,7 +341,7 @@ try {
     assert.deepEqual(peerErrors, []);
     await livePage.close();
   }
-  console.log('Chromium/WASM exchanged live loopback movement and keepalives, sent a block action, crossed the server-opened wall, acknowledged chunk batches, applied light, verified hotbar and pack refusal, rendered/moved/targeted a remote entity, and reconnected.');
+  console.log('Chromium/WASM exchanged live loopback movement and keepalives, sent a block action, crossed the server-opened wall, acknowledged chunk batches, applied light, verified hotbar and pack refusal, played an original cue after consent, updated HUD stats, committed an entity bundle, and reconnected.');
   assert.deepEqual(pageErrors, [], 'uncaught browser errors');
   console.log('Chromium/WASM passed synthetic protocol-776 login and configuration (compression, split/coalesced frames, and explicit failures).');
 } finally {
