@@ -863,6 +863,7 @@ impl OfflineSession {
         {
             return Ok(Vec::new());
         }
+        self.interrupt_fixture_mining_if_ineligible();
         self.framing
             .encode(id, &payload)
             .map_err(SessionError::Framing)
@@ -1991,6 +1992,10 @@ mod tests {
     fn respawn_test_session() -> OfflineSession {
         let mut state = begin();
         state.step(&login_finished()).unwrap();
+        respawn_test_configure(state)
+    }
+
+    fn respawn_test_configure(mut state: OfflineSession) -> OfflineSession {
         let mut registry = Vec::new();
         respawn_test_string(&mut registry, "minecraft:dimension_type");
         registry.push(2);
@@ -2024,6 +2029,100 @@ mod tests {
         feed_swap_fixture(&mut state, play::CLIENTBOUND_LOGIN, &login);
         feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &[0; 61]);
         state
+    }
+
+    fn mining_fixture_setup() -> (OfflineSession, BlockHit) {
+        let mut state = OfflineSession::default();
+        state.enable_fixture_mining().unwrap();
+        state.begin_direct_configuration().unwrap();
+        let mut state = respawn_test_configure(state);
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_GAME_EVENT, &[3, 0, 0, 0, 0]);
+        let hit = BlockHit {
+            position: BlockPosition { x: 8, y: 2, z: 8 },
+            face: BlockFace::South,
+            cursor: [0.5, 0.6, 1.0],
+            inside_block: false,
+            world_border: false,
+        };
+        (state, hit)
+    }
+
+    fn mining_inventory(state: &mut OfflineSession, tool: bool) {
+        let mut data = vec![0, 1, 46];
+        data.extend([0; 36]);
+        if tool {
+            data.extend([1, 1, 0, 0]);
+        } else {
+            data.push(0);
+        }
+        data.extend([0; 10]);
+        feed_swap_fixture(state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT, &data);
+    }
+
+    #[test]
+    fn fixture_mining_emits_exact_start_stop_abort_and_does_not_release_on_stale_ack() {
+        let (mut state, hit) = mining_fixture_setup();
+        mining_inventory(&mut state, false);
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap(),
+            [12, 0x29, 0, 0, 0, 2, 0, 0, 0, 0x80, 2, 3, 1, 2, 0x3f, 0]);
+        assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+        assert!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap().is_empty());
+        feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[0]);
+        assert!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap().is_empty());
+        feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+        let mut other = hit;
+        other.position.z += 1;
+        assert!(state.encode_fixture_mining(other, DigAction::Finish).unwrap().is_empty());
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap(),
+            [12, 0x29, 2, 0, 0, 2, 0, 0, 0, 0x80, 2, 3, 2]);
+        feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[2]);
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 3);
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Abort).unwrap(),
+            [12, 0x29, 1, 0, 0, 2, 0, 0, 0, 0x80, 2, 0, 0]);
+        assert!(state.encode_fixture_mining(hit, DigAction::Abort).unwrap().is_empty());
+        assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+        feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[0]);
+        assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+        feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[3]);
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 4);
+        assert!(state.take_scene_updates().is_empty());
+        assert!(state.inventory.held().is_none());
+    }
+
+    #[test]
+    fn fixture_mining_denies_unknown_tool_mode_bundle_and_clears_on_respawn() {
+        let (mut state, hit) = mining_fixture_setup();
+        assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_SLOT, &[0, 0, 0, 36, 0]);
+        assert!(!state.fixture_mining_empty_hand());
+        mining_inventory(&mut state, true);
+        assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+        mining_inventory(&mut state, false);
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_GAME_EVENT, &[3, 0x3f, 0x80, 0, 0]);
+        assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_GAME_EVENT, &[3, 0, 0, 0, 0]);
+        feed_swap_fixture(&mut state, 0, &[]);
+        assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+        feed_swap_fixture(&mut state, 0, &[]);
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 1);
+        state.select_hotbar(1).unwrap();
+        state.select_hotbar(0).unwrap();
+        feed_swap_fixture(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+        assert!(state.encode_fixture_mining(hit, DigAction::Finish).unwrap().is_empty());
+        let mut respawn = respawn_test_spawn(1, "minecraft:the_nether");
+        let mode = respawn.len() - 7;
+        respawn[mode] = 0;
+        respawn.push(0);
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn);
+        assert!(!state.fixture_mining_empty_hand());
+        assert!(state.encode_fixture_mining(hit, DigAction::Abort).unwrap().is_empty());
+        mining_inventory(&mut state, false);
+        assert!(state.encode_fixture_mining(hit, DigAction::Start).unwrap().is_empty());
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &respawn_test_teleport(0));
+        assert_eq!(state.encode_fixture_mining(hit, DigAction::Start).unwrap()[12], 2);
+        state.finish_play_input().unwrap();
+        assert!(!state.fixture_mining_empty_hand());
+        assert!(state.encode_fixture_mining(hit, DigAction::Abort).unwrap().is_empty());
     }
 
     fn respawn_test_teleport(flags: u32) -> Vec<u8> {
