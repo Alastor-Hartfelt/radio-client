@@ -8,6 +8,7 @@ use crate::{
     config_extras::{self, ClientboundConfigExtra, ConfigExtraError},
     config_safety::{self, ConfigSafetyError, ConfigSafetyPacket, PackDecision},
     configuration::{self, ConfigurationError, ConfigurationPacket},
+    container_click::{HotbarButton, PlayerMenuSlot},
     dimension::{DimensionError, DimensionLayout},
     entity_cache::{EntityCache, EntityCacheError, EntitySnapshot},
     entity_interaction::{self, EntityInteractionError},
@@ -16,6 +17,7 @@ use crate::{
     framing::{FrameCodec, FrameError, Packet},
     interaction_ack::{AckError, InteractionAck, BLOCK_CHANGED_ACK_ID},
     interactions::{self, BlockHit, DigAction, Hand, InteractionError},
+    inventory_swap::{InventorySwap, InventorySwapError},
     inventory_wire::{self, InventoryError, InventoryPacket, ItemStack},
     login::{self, ClientboundLogin, LoginError, WireUuid},
     network_chunk::{NetworkChunk, NetworkChunkError, NetworkLight},
@@ -54,6 +56,8 @@ pub enum SessionError {
     ConfigExtra(ConfigExtraError),
     InventoryWire(InventoryError),
     InventoryState(ClientInventoryError),
+    InventorySwap(InventorySwapError),
+    FixtureMenuUnsafe,
     ConfigSafety(ConfigSafetyError),
     ConfigurationDisconnected,
     RequiredResourcePackUnsupported,
@@ -143,6 +147,14 @@ pub struct SoundCue {
 const MAX_PENDING_SCENE_EVENTS: usize = 32;
 const MAX_PENDING_SCENE_COLUMNS: usize = 4;
 
+// Java 26.2 Play, pinned mc26-data v0.262.2 packet IDs. A foreign
+// screen or container close invalidates the fixture's menu-0 assumption.
+const CLIENTBOUND_CONTAINER_CLOSE: i32 = 0x11;
+const CLIENTBOUND_MOUNT_SCREEN_OPEN: i32 = 0x29;
+const CLIENTBOUND_OPEN_BOOK: i32 = 0x3a;
+const CLIENTBOUND_OPEN_SCREEN: i32 = 0x3b;
+const CLIENTBOUND_OPEN_SIGN_EDITOR: i32 = 0x3c;
+
 pub enum SceneUpdate {
     Column(NetworkChunk, NetworkLight),
     Light(NetworkLight),
@@ -165,6 +177,8 @@ pub struct OfflineSession {
     chunk_pacer: Option<ChunkPacer>,
     play_bundle: PlayBundle,
     inventory: ClientInventory,
+    inventory_swap: InventorySwap,
+    fixture_menu_unsafe: bool,
     player_status: StatusSnapshot,
     sounds: Vec<SoundCue>,
     entities: EntityCache,
@@ -333,6 +347,60 @@ impl OfflineSession {
         }
     }
 
+    /// Arm a controlled loopback fixture whose active window is known to be
+    /// the player menu. Never called implicitly by login or a menu-0 packet.
+    /// Call after initial spawn and before the fixture's full menu snapshot.
+    pub fn enable_fixture_inventory_swaps(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Play || self.play_entry().and_then(|entry| entry.position).is_none()
+        {
+            return Err(SessionError::WrongPhase);
+        }
+        if self.fixture_menu_unsafe {
+            return Err(SessionError::FixtureMenuUnsafe);
+        }
+        self.inventory_swap.set_player_menu_active(true);
+        Ok(())
+    }
+
+    /// Fail closed after a foreign screen, respawn, or uncertain fixture write.
+    pub fn disable_fixture_inventory_swaps(&mut self) {
+        self.fixture_menu_unsafe = true;
+        self.inventory_swap.set_player_menu_active(false);
+    }
+
+    pub fn fixture_inventory_swap_pending(&self) -> bool {
+        self.phase == Phase::Play && self.inventory_swap.waiting_for_snapshot()
+    }
+
+    /// Emit exactly one framed fixture click. An independent, newer full
+    /// server snapshot, not the predicted click, supplies subsequent stacks.
+    pub fn swap_fixture_hotbar(
+        &mut self,
+        source_menu_slot: i16,
+        hotbar_button: u8,
+    ) -> Result<Vec<u8>, SessionError> {
+        if self.phase != Phase::Play {
+            return Err(SessionError::WrongPhase);
+        }
+        if self.fixture_menu_unsafe {
+            return Err(SessionError::FixtureMenuUnsafe);
+        }
+        let invalid_click = |error| SessionError::InventorySwap(InventorySwapError::Click(error));
+        let source = PlayerMenuSlot::try_from(source_menu_slot).map_err(invalid_click)?;
+        let button = HotbarButton::try_from(hotbar_button).map_err(invalid_click)?;
+        let (id, payload) = self
+            .inventory_swap
+            .prepare_swap(source, button)
+            .map_err(SessionError::InventorySwap)?;
+        match self.framing.encode(id, &payload) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                self.disable_fixture_inventory_swaps();
+                Err(SessionError::Framing(error))
+            }
+        }
+    }
+
     pub fn select_hotbar(&mut self, slot: u8) -> Result<Vec<u8>, SessionError> {
         if self.phase != Phase::Play {
             return Err(SessionError::WrongPhase);
@@ -352,8 +420,20 @@ impl OfflineSession {
     }
 
     fn apply_inventory_packet(&mut self, id: i32, bytes: &[u8]) -> Result<(), SessionError> {
-        let packet =
-            inventory_wire::decode_clientbound(id, bytes).map_err(SessionError::InventoryWire)?;
+        let packet = inventory_wire::decode_clientbound(id, bytes).map_err(|error| {
+            self.disable_fixture_inventory_swaps();
+            SessionError::InventoryWire(error)
+        })?;
+        if matches!(
+            &packet,
+            InventoryPacket::Content { container_id, .. } | InventoryPacket::Slot { container_id, .. }
+                if *container_id > 0
+        ) {
+            self.disable_fixture_inventory_swaps();
+        }
+        self.inventory_swap
+            .apply_packet(&packet)
+            .map_err(SessionError::InventorySwap)?;
         match packet {
             InventoryPacket::Content {
                 container_id: 0,
@@ -790,6 +870,18 @@ impl OfflineSession {
 
     fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
         match packet.id {
+            CLIENTBOUND_CONTAINER_CLOSE
+            | CLIENTBOUND_MOUNT_SCREEN_OPEN
+            | CLIENTBOUND_OPEN_BOOK
+            | CLIENTBOUND_OPEN_SCREEN
+            | CLIENTBOUND_OPEN_SIGN_EDITOR
+                if self.phase == Phase::Play =>
+            {
+                // These screens are not implemented. Even an unrecognized
+                // payload makes the fixture's menu-0 assumption unsafe.
+                self.disable_fixture_inventory_swaps();
+                return Ok(Vec::new());
+            }
             world_sounds::CLIENTBOUND_SOUND | world_sounds::CLIENTBOUND_SOUND_ENTITY
                 if self.phase == Phase::Play =>
             {
@@ -985,6 +1077,7 @@ impl OfflineSession {
                 Ok(Vec::new())
             }
             PlayPacket::Respawn(respawn) if self.phase == Phase::Play => {
+                self.disable_fixture_inventory_swaps();
                 let layout = self
                     .dimension_layout(respawn.spawn.dimension_type)
                     .ok_or(SessionError::UnknownDimension(respawn.spawn.dimension_type))?;
@@ -1124,6 +1217,141 @@ mod tests {
                 payload: expected.to_vec()
             })
         );
+    }
+
+    fn swap_fixture_session() -> OfflineSession {
+        let mut state = begin();
+        let wire = FrameCodec::new();
+        state.step(&login_finished()).unwrap();
+        let dimension = b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        state.step(&wire.encode(7, dimension).unwrap()).unwrap();
+        state.step(&[1, 3]).unwrap();
+        state.enter_play().unwrap();
+        assert_eq!(
+            state.enable_fixture_inventory_swaps(),
+            Err(SessionError::WrongPhase)
+        );
+        let login = b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00";
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_LOGIN, login);
+        assert_eq!(
+            state.enable_fixture_inventory_swaps(),
+            Err(SessionError::WrongPhase)
+        );
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &[0; 61]);
+        state
+    }
+
+    fn feed_swap_fixture(state: &mut OfflineSession, id: i32, fields: &[u8]) -> Step {
+        let frame = FrameCodec::new().encode(id, fields).unwrap();
+        state.step(&frame).unwrap()
+    }
+
+    /// Independent snapshot vectors with one source slot and an optional
+    /// server-confirmed move to the last hotbar slot.
+    fn fixture_container_fields(state: u8, after_swap: bool) -> Vec<u8> {
+        let mut body = vec![0, state, 46];
+        for index in 0..46 {
+            if index == if after_swap { 44 } else { 9 } {
+                body.extend([64, 0xac, 2, 0, 0]);
+            } else {
+                body.push(0);
+            }
+        }
+        body.push(0);
+        body
+    }
+
+    #[test]
+    fn fixture_inventory_swap_stays_off_through_normal_play_entry_and_menu_content() {
+        let mut pre_play = OfflineSession::default();
+        assert_eq!(
+            pre_play.enable_fixture_inventory_swaps(),
+            Err(SessionError::WrongPhase)
+        );
+        assert_eq!(
+            pre_play.swap_fixture_hotbar(9, 8),
+            Err(SessionError::WrongPhase)
+        );
+        let mut state = swap_fixture_session();
+        feed_swap_fixture(&mut state, 0x12, &fixture_container_fields(7, false));
+        assert_eq!(
+            state.swap_fixture_hotbar(9, 8),
+            Err(SessionError::InventorySwap(
+                InventorySwapError::InactiveMenu
+            ))
+        );
+        state.enable_fixture_inventory_swaps().unwrap();
+        // Snapshots received before explicit arming cannot authorize swaps.
+        assert_eq!(
+            state.swap_fixture_hotbar(9, 8),
+            Err(SessionError::InventorySwap(
+                InventorySwapError::MissingSnapshot
+            ))
+        );
+    }
+
+    #[test]
+    fn fixture_inventory_swap_frames_authoritative_cursor_and_never_predicts_visible_items() {
+        let mut state = swap_fixture_session();
+        state.enable_fixture_inventory_swaps().unwrap();
+        feed_swap_fixture(&mut state, 0x12, &fixture_container_fields(7, false));
+        feed_swap_fixture(&mut state, 0x60, &[2, 3, 0, 0]);
+        let outbound = state.swap_fixture_hotbar(9, 8).unwrap();
+        assert_eq!(
+            decode_uncompressed_frame(&outbound).unwrap().0,
+            [0x12, 0, 7, 0, 9, 8, 2, 2, 0, 9, 0, 0, 44, 1, 0xac, 2, 64, 0, 0, 1, 3, 2, 0, 0]
+        );
+        assert_eq!(state.hotbar().slots[8], None);
+        assert!(state.fixture_inventory_swap_pending());
+        let waiting = Err(SessionError::InventorySwap(
+            InventorySwapError::WaitingForSnapshot,
+        ));
+        assert_eq!(state.swap_fixture_hotbar(9, 8), waiting);
+        // A real single-slot correction applies without enabling a second click.
+        feed_swap_fixture(&mut state, 0x14, &[0, 8, 0, 44, 64, 0xac, 2, 0, 0]);
+        assert_eq!(
+            state.hotbar().slots[8],
+            Some(ItemStack {
+                item_id: 300,
+                count: 64
+            })
+        );
+        assert_eq!(state.swap_fixture_hotbar(9, 8), waiting);
+        feed_swap_fixture(&mut state, 0x12, &fixture_container_fields(8, true));
+        assert!(!state.fixture_inventory_swap_pending());
+        let subsequent = state.swap_fixture_hotbar(9, 8).unwrap();
+        assert_eq!(
+            decode_uncompressed_frame(&subsequent).unwrap().0,
+            [0x12, 0, 8, 0, 9, 8, 2, 2, 0, 9, 1, 0xac, 2, 64, 0, 0, 0, 44, 0, 0]
+        );
+    }
+
+    #[test]
+    fn fixture_inventory_swap_does_not_rearm_after_foreign_screen_or_container() {
+        for (id, fields) in [
+            (0x3b, &[2, 0, 8, 0, 0][..]),
+            (0x29, &[2, 3, 0, 0, 0, 1][..]),
+            (0x14, &[2, 3, 0, 9, 0][..]),
+        ] {
+            let mut early = swap_fixture_session();
+            feed_swap_fixture(&mut early, id, fields);
+            assert_eq!(
+                early.enable_fixture_inventory_swaps(),
+                Err(SessionError::FixtureMenuUnsafe)
+            );
+
+            let mut active = swap_fixture_session();
+            active.enable_fixture_inventory_swaps().unwrap();
+            feed_swap_fixture(&mut active, 0x12, &fixture_container_fields(7, false));
+            active.swap_fixture_hotbar(9, 8).unwrap();
+            feed_swap_fixture(&mut active, id, fields);
+            assert!(!active.fixture_inventory_swap_pending());
+            feed_swap_fixture(&mut active, 0x12, &fixture_container_fields(8, true));
+            assert_eq!(
+                active.swap_fixture_hotbar(9, 8),
+                Err(SessionError::FixtureMenuUnsafe)
+            );
+        }
     }
 
     #[test]
