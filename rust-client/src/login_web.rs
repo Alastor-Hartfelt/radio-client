@@ -113,6 +113,7 @@ struct LiveProbe {
     placement_probe: bool,
     craft_probe: bool,
     entity_visual_probe: bool,
+    hurt_observed: bool,
     projection_policy: ProjectionPolicy,
     inventory_armed: bool,
     swap_control: Option<InventorySwapControl>,
@@ -136,6 +137,7 @@ impl LiveProbe {
             placement_probe: false,
             craft_probe: false,
             entity_visual_probe: false,
+            hurt_observed: false,
             projection_policy: ProjectionPolicy::VerifiedOnly,
             inventory_armed: false,
             swap_control: None,
@@ -556,7 +558,8 @@ impl Probe {
                         });
                     }
                     for lifetime in candidates {
-                        let _ = hurt.observe(now, lifetime, entities.generation(lifetime.id));
+                        live.hurt_observed |=
+                            hurt.observe(now, lifetime, entities.generation(lifetime.id));
                     }
                 }
             }
@@ -570,6 +573,7 @@ impl Probe {
                         if let Some(hurt) = state.hurt_flash.as_mut() {
                             hurt.clear();
                         }
+                        live.hurt_observed = false;
                         state.scene_stamp.bump(SceneLayer::Terrain);
                         state.cache = TerrainCache::new(4)
                             .map_err(|_| JsValue::from_str("invalid terrain cache"))?;
@@ -1297,12 +1301,11 @@ fn start_probe(
         let state = Rc::clone(&probe);
         let closed = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
             let mut state = state.borrow_mut();
-            let had_controls = state
-                .live
-                .as_ref()
-                .is_some_and(|live| live.started && live.last_motion.is_some());
+            let has_fixture_evidence = state.live.as_ref().is_some_and(|live| {
+                live.started && (live.last_motion.is_some() || live.hurt_observed)
+            });
             let result = if let Engine::Direct(direct) = &mut state.engine {
-                if event.was_clean() && event.code() == 1000 && had_controls {
+                if event.was_clean() && event.code() == 1000 && has_fixture_evidence {
                     direct.finish_play_input().map_err(|error| {
                         JsValue::from_str(&format!(
                             "incomplete direct fixture play stream: {error:?}"
