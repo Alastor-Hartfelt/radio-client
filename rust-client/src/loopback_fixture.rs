@@ -51,6 +51,16 @@ pub(crate) fn wisp_creative_target_matches(href: &str, endpoint: &str) -> bool {
         && port(endpoint).is_some_and(|port| endpoint == format!("ws://127.0.0.1:{port}/local-wisp-v1/"))
 }
 
+pub(crate) fn direct_observer_target_from_href(href: &str, proxy_port: u16) -> Option<String> {
+    if proxy_port == 0 {
+        return None;
+    }
+    let page_target = fixed_page_target(href, "/local-direct-observe.html", "/")?;
+    let endpoint = format!("{WS_PREFIX}{proxy_port}/");
+    // The operator hosts the page and dials its separately owned proxy.
+    (page_target != endpoint).then_some(endpoint)
+}
+
 fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
     let raw_port = href.strip_prefix("http://127.0.0.1:")?.strip_suffix(page)?;
     let port = raw_port.parse::<u16>().ok()?;
@@ -63,6 +73,24 @@ fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_observer_requires_exact_page_and_distinct_numeric_proxy() {
+        let page = "http://127.0.0.1:43000/local-direct-observe.html";
+        assert_eq!(direct_observer_target_from_href(page, 30267).as_deref(),
+            Some("ws://127.0.0.1:30267/"));
+        assert!(direct_observer_target_from_href(page, 43000).is_none());
+        assert!(direct_observer_target_from_href(page, 0).is_none());
+        for bad in [
+            "https://127.0.0.1:43000/local-direct-observe.html",
+            "http://localhost:43000/local-direct-observe.html",
+            "http://127.0.0.1:043000/local-direct-observe.html",
+            "http://127.0.0.1:43000/local-direct-observe.html?foo=bar",
+            "http://127.0.0.1:43000/local-direct-operator.html",
+        ] {
+            assert!(direct_observer_target_from_href(bad, 30267).is_none());
+        }
+    }
 
     #[test]
     fn creative_wisp_requires_both_exact_numeric_loopback_endpoints() {
