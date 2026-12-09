@@ -2,6 +2,7 @@
 //! Packet IDs and layouts: mc26-data v0.262.2 packets.json and packet_schema.json.
 //! These are packet fields only, not movement simulation or server interoperability.
 use crate::{
+    advancement_wire::{self, AdvancementWireError},
     attribute_wire::{self, AttributeError},
     boss_bar_wire::{self, BossBarError},
     block_entity_data_wire::{self, BlockEntityDataError},
@@ -67,6 +68,7 @@ pub enum PlayError {
     MobEffect(MobEffectWireError),
     Passengers(PassengerWireError),
     Attributes(AttributeError),
+    Advancement(AdvancementWireError),
     StartupMetadata(PlayStartupError),
     BorderDelta(PlayMetadataError),
     SystemChat(SystemChatError),
@@ -214,6 +216,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             player_info_wire::validate_player_info_update(payload).map_err(PlayError::PlayerInfo)?,
         player_info_wire::PLAY_PLAYER_INFO_REMOVE_ID =>
             player_info_wire::validate_player_info_remove(payload).map_err(PlayError::PlayerInfo)?,
+        advancement_wire::UPDATE_ADVANCEMENTS_ID =>
+            advancement_wire::discard_update_advancements(payload).map_err(PlayError::Advancement)?,
         recipe_sync_wire::RECIPE_BOOK_ADD_ID =>
             recipe_sync_wire::discard_recipe_book_add(payload).map_err(PlayError::RecipeSync)?,
         recipe_sync_wire::CLIENTBOUND_PLAY =>

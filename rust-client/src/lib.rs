@@ -131,6 +131,7 @@ pub mod eagler_sideband;
 
 pub mod container_click;
 
+pub mod advancement_wire;
 pub mod block_entity_data_wire;
 pub mod block_shapes;
 
