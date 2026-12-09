@@ -417,3 +417,50 @@ drained in FIFO order without duplicating readiness. Both held W repeats
 were retired until release and a fresh press. The browser issued a voluntary
 Wisp close and the TCP stream finished normally. This checks server-driven
 instance transfers, not vanilla portals, Direct EaglerX, or full play.
+
+## Independent Direct EaglerX first column
+
+The packaged Rust/Wasm preview reached Play and rendered one terrain column
+in Chromium through an actual EaglerXServer proxy in an isolated loopback
+test. The backend was the separately pinned, independently maintained
+Minestom Java 26.2 fixture. This is a distinct route from Wisp, not a raw Java
+socket or a synthetic Eagler wire peer.
+
+- [EaglerXServer v1.1.1](https://github.com/lax1dude/eaglerxserver/releases/tag/v1.1.1),
+  unmodified author-distributed core JAR SHA-256
+  `468cb07eb7ca466b21b439be75156d3d01579327f4c6dae5b67d471137a64208`.
+  The author documents installing this binary on Velocity; its license does
+  not allow treating its source or assets as redistributable project code.
+- [PaperMC Velocity 4.0.0 build 6](https://fill.papermc.io/v3/projects/velocity/versions/4.0.0/builds),
+  SHA-256 `4540289f48c83e305fc2f2c495a84d1f4d0b7f360830251e169dd5a208740e70`.
+  Velocity added Java 26.2 support in
+  [its upstream protocol change](https://github.com/PaperMC/Velocity/pull/1807).
+
+Only the dedicated synthetic profile was admitted. There were no external
+servers, game accounts, Mojang server executables, or proprietary runtime
+assets in the Radio package. The empty identity hint in the old ClientHello
+failed on the actual proxy. Radio sends the same canonical player name in
+ClientHello and RequestLogin without sending credentials. It accepts bounded
+registration and the exact empty tab notice before Play Login without enabling
+channels or displaying anything. During Play it silently validates the
+standard Boolean Clear Titles shape without synthesizing title UI. The
+standard world handler processes the server's absolute pose and terrain.
+
+Prepare the private test-only topology separately; the
+[Minestom fixture instructions](../tests/minestom-interop/README.md#direct-eaglerx-read-only-fixture)
+describe the dedicated backend profile. Use a self-contained network namespace
+with only loopback and no outbound routes; keep the authorized proxy and
+backend on distinct numeric loopback ports. Do not use a production proxy.
+From `rust-client/` after packaging:
+
+```sh
+node tests/local-direct-operator-smoke.mjs --proxy-port 25565 --authorize-disposable-direct-backend
+```
+
+The operator does not provision or change any server, and the capture stops
+after its first terrain proof. In a separate short interactive run on the
+same stack, a trusted W moved the browser from z=12.5 to the front of the
+prepared wall at z=9.333. Captured position reports included grounded motion
+and horizontal collision before the browser closed. That was not a sustained
+session or a reconnect, and neither run establishes ordinary account auth,
+general gameplay, or hardware/device parity.
