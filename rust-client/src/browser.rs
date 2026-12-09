@@ -433,6 +433,10 @@ fn fixture_canvas_active(document: &web_sys::Document, canvas: &HtmlCanvasElemen
             active.is_same_node(Some(canvas.as_ref())))
 }
 
+fn readonly_preview_page_inventory(document: &web_sys::Document, read_only: bool) -> bool {
+    read_only && document.get_element_by_id("local-preview-inventory-view").is_some()
+}
+
 fn attach_controls(
     window: &web_sys::Window,
     canvas: &HtmlCanvasElement,
@@ -1625,7 +1629,9 @@ fn start(
             },
         ),
     };
-    let hotbar = if interactive {
+    let preview_has_own_inventory =
+        readonly_preview_page_inventory(&document, readonly_direct_observer);
+    let hotbar = if interactive && !preview_has_own_inventory {
         let bar = document.create_element("output")?;
         bar.set_id("fixture-hotbar");
         bar.set_attribute("aria-label", "Fixture hotbar")?;
