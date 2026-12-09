@@ -18,6 +18,7 @@ mod loopback_fixture;
 pub mod login;
 
 pub mod configuration;
+pub mod network_nbt;
 
 pub mod offline_session;
 
