@@ -53,6 +53,20 @@ even without item interactions. The observer reports bounded evidence, does
 not print packet payloads or credentials, and stops on a first failure. Testing
 the observer against the synthetic TCP peer does not verify a real server.
 
+The long synthetic regression is separate from ordinary CI. To use the
+already-packaged browser artifacts against its own disposable synthetic peer,
+run:
+
+```sh
+RADIO_TEST_OPERATOR_SOAK=1 node --test --test-name-pattern='five-minute synthetic soak' tests/local-wisp-operator-smoke.test.mjs
+```
+
+This consumes five real minutes from verified rendered Play and outbound
+movement, checks independent heartbeat responses, then confirms a second
+fresh join. It does not accept a license, run Minecraft, or substitute for
+the authorized real-world checks below.
+
+
 
 ## Separate transport smoke from playability
 
