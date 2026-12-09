@@ -232,10 +232,208 @@ impl FixtureVertical {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Debug, Default)]
+pub(crate) struct DesktopPreviewJump {
+    ready: bool,
+    grounded: bool,
+    held: bool,
+    queued: bool,
+    cancel_pending: bool,
+    active: bool,
+    retired: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl DesktopPreviewJump {
+    pub(crate) fn set_ready(&mut self, ready: bool, grounded: bool) -> bool {
+        let ready = ready && !self.retired;
+        if !ready {
+            self.clear();
+        }
+        self.ready = ready;
+        self.grounded = grounded && ready;
+        ready
+    }
+
+    pub(crate) fn key(&mut self, pressed: bool, repeat: bool, plain: bool) -> bool {
+        if !pressed {
+            self.held = false;
+            return self.ready && plain;
+        }
+        if !self.ready || !plain {
+            return false;
+        }
+        if !repeat && !self.held {
+            self.held = true;
+            self.queued = self.grounded && !self.active;
+        }
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.ready = false;
+        self.grounded = false;
+        self.held = false;
+        self.queued = false;
+        self.active = false;
+        self.cancel_pending = true;
+    }
+
+    pub(crate) fn retire(&mut self) {
+        self.retired = true;
+        self.clear();
+    }
+
+    pub(crate) fn sample(&mut self, physics: &mut FixtureVertical) -> bool {
+        if std::mem::take(&mut self.cancel_pending) {
+            physics.cancel_pending_jump();
+        }
+        self.ready && std::mem::take(&mut self.queued)
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        frame: VerticalFrame,
+        previous_height: f32,
+        was_on_ground: Option<bool>,
+    ) -> bool {
+        if !self.ready || matches!(frame.contact,
+            VerticalContact::Unloaded | VerticalContact::Invalid | VerticalContact::Overlapping)
+        {
+            self.clear();
+            return false;
+        }
+        if frame.jump_started && frame.eye[1] > previous_height && !frame.on_ground {
+            self.active = true;
+        }
+        let attributed = self.active && (frame.eye[1] != previous_height
+            || was_on_ground != Some(frame.on_ground));
+        if frame.on_ground {
+            self.active = false;
+        }
+        self.grounded = frame.on_ground;
+        attributed
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.active
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::voxel_collision::EYE_HEIGHT;
+
+    fn desktop_frame(
+        input: &mut DesktopPreviewJump, physics: &mut FixtureVertical,
+        world: &World, position: [f32; 3], on_ground: Option<bool>, elapsed: f64,
+    ) -> (VerticalFrame, bool) {
+        let held = input.sample(physics);
+        let received = physics.advance(world, position, elapsed, VerticalInput {
+            focused: true, jump_held: held,
+        }, |_| true);
+        let allowed = input.observe(received, position[1], on_ground);
+        (received, allowed)
+    }
+
+    #[test]
+    fn desktop_quick_tap_authorizes_one_real_flight_through_landing() {
+        let mut world = World::default();
+        world.set_block(0, 0, 0, 1);
+        let anchor = [0.5, EYE_HEIGHT + 1.0, 0.5];
+        let mut physics = FixtureVertical::default();
+        let mut jump = DesktopPreviewJump::default();
+        jump.set_ready(true, false);
+        let (mut frame, idle) = desktop_frame(&mut jump, &mut physics, &world, anchor, None, TICK_MS);
+        assert!(frame.on_ground && !idle);
+        assert!(jump.key(true, false, true));
+        assert!(jump.key(false, false, true)); // released before the next RAF
+        let (queued, wire) = desktop_frame(&mut jump, &mut physics, &world, anchor, Some(true), 7.0);
+        assert!(!wire && !queued.jump_started && queued.on_ground);
+        let (launch, wire) = desktop_frame(&mut jump, &mut physics, &world, anchor, Some(true), 43.0);
+        assert!(wire && launch.jump_started && !launch.on_ground && jump.active());
+        assert!((launch.eye[1] - anchor[1] - 0.42).abs() < 0.00001);
+        frame = launch;
+        // A fresh key pressed in midair and then held/repeated cannot buffer
+        // a launch when support is reacquired.
+        assert!(jump.key(true, false, true));
+        let mut peak = launch.eye[1];
+        let mut landed = false;
+        for _ in 0..25 {
+            assert!(jump.key(true, true, true));
+            let (next, by_jump) = desktop_frame(&mut jump, &mut physics,
+                &world, frame.eye, Some(frame.on_ground), TICK_MS);
+            assert!(!next.jump_started);
+            if !landed && next.on_ground {
+                assert!(by_jump && !jump.active());
+                landed = true;
+            } else if landed {
+                assert!(!by_jump && !jump.active());
+            } else {
+                assert!(by_jump && jump.active());
+            }
+            peak = peak.max(next.eye[1]);
+            frame = next;
+        }
+        assert!(landed && peak > anchor[1] + 1.0);
+        assert_eq!(frame.eye, anchor);
+        assert!(jump.key(false, false, true));
+        assert!(jump.key(true, false, true));
+        let (fresh, wire) = desktop_frame(&mut jump, &mut physics, &world, anchor, Some(true), TICK_MS);
+        assert!(wire && fresh.jump_started);
+    }
+
+    #[test]
+    fn desktop_clears_pending_edge_even_if_focus_restores_before_the_next_tick() {
+        let mut world = World::default();
+        world.set_block(0, 0, 0, 1);
+        let anchor = [0.5, EYE_HEIGHT + 1.0, 0.5];
+        let mut physics = FixtureVertical::default();
+        let mut jump = DesktopPreviewJump::default();
+        jump.set_ready(true, false);
+        let (at_rest, _) = desktop_frame(&mut jump, &mut physics, &world, anchor, None, TICK_MS);
+        assert!(at_rest.on_ground);
+        assert!(!jump.key(true, false, false)); // modified press
+        assert!(jump.key(true, true, true)); // orphan repeat
+        let (still, wire) = desktop_frame(&mut jump, &mut physics, &world, anchor, Some(true), TICK_MS);
+        assert!(still.on_ground && !wire);
+        assert!(jump.key(true, false, true));
+        let (delayed, wire) = desktop_frame(&mut jump, &mut physics, &world, anchor, Some(true), 12.0);
+        assert!(delayed.on_ground && !wire);
+        jump.clear(); // a trusted blur / absolute correction
+        jump.set_ready(true, true);
+        let (cleared, wire) = desktop_frame(&mut jump, &mut physics, &world, anchor, Some(true), 38.0);
+        assert!(cleared.on_ground && !wire && !jump.active());
+        jump.retire();
+        assert!(!jump.set_ready(true, true));
+        assert!(!jump.key(true, false, true));
+    }
+
+    #[test]
+    fn desktop_never_attributes_unrelated_fall_or_a_blocked_jump() {
+        let mut world = World::default();
+        world.set_block(0, 0, 0, 1);
+        world.set_block(0, 3, 0, 1);
+        let anchor = [0.5, EYE_HEIGHT + 1.0, 0.5];
+        let mut physics = FixtureVertical::default();
+        let mut jump = DesktopPreviewJump::default();
+        jump.set_ready(true, true);
+        let (rest, _) = desktop_frame(&mut jump, &mut physics, &world, anchor, None, TICK_MS);
+        assert!(rest.on_ground);
+        assert!(jump.key(true, false, true));
+        let held = jump.sample(&mut physics);
+        let blocked = physics.advance(&world, rest.eye, TICK_MS, input(held), |cell| cell[1] <= 2); // upward sweep can not certify the missing upper layer
+        assert!(!blocked.jump_started && !jump.observe(blocked, anchor[1], Some(true)));
+        assert!(!jump.active());
+        jump.set_ready(true, false);
+        let airborne = [2.5, 4.0, 0.5];
+        let previous = physics.advance(&world, airborne, TICK_MS, input(false), |_| true);
+        assert!(!previous.on_ground && !previous.jump_started);
+        assert!(!jump.observe(previous, airborne[1], None));
+    }
 
     #[test]
     fn crouch_support_uses_the_smaller_body_without_fake_fall_or_motion() {
