@@ -372,6 +372,27 @@ impl OfflineSession {
         self.phase == Phase::Play && self.inventory_swap.waiting_for_snapshot()
     }
 
+    /// Read-only state for the opt-in browser fixture button. It doesn't
+    /// produce a transmitted packet or predict any visible inventory change.
+    pub fn check_fixture_hotbar_swap(
+        &self,
+        source_menu_slot: i16,
+        hotbar_button: u8,
+    ) -> Result<(), SessionError> {
+        if self.phase != Phase::Play {
+            return Err(SessionError::WrongPhase);
+        }
+        if self.fixture_menu_unsafe {
+            return Err(SessionError::FixtureMenuUnsafe);
+        }
+        let invalid_click = |error| SessionError::InventorySwap(InventorySwapError::Click(error));
+        let source = PlayerMenuSlot::try_from(source_menu_slot).map_err(invalid_click)?;
+        let button = HotbarButton::try_from(hotbar_button).map_err(invalid_click)?;
+        self.inventory_swap
+            .check_swap(source, button)
+            .map_err(SessionError::InventorySwap)
+    }
+
     /// Emit exactly one framed fixture click. An independent, newer full
     /// server snapshot, not the predicted click, supplies subsequent stacks.
     pub fn swap_fixture_hotbar(
@@ -1290,6 +1311,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fixture_swap_button_check_never_reserves_a_request() {
+        let mut state = swap_fixture_session();
+        state.enable_fixture_inventory_swaps().unwrap();
+        assert_eq!(
+            state.check_fixture_hotbar_swap(9, 8),
+            Err(SessionError::InventorySwap(
+                InventorySwapError::MissingSnapshot
+            ))
+        );
+        feed_swap_fixture(&mut state, 0x12, &fixture_container_fields(7, false));
+        assert_eq!(state.check_fixture_hotbar_swap(9, 8), Ok(()));
+        assert_eq!(state.check_fixture_hotbar_swap(9, 8), Ok(()));
+        assert!(!state.fixture_inventory_swap_pending());
+        assert!(state.swap_fixture_hotbar(9, 8).is_ok());
+        assert_eq!(
+            state.check_fixture_hotbar_swap(9, 8),
+            Err(SessionError::InventorySwap(
+                InventorySwapError::WaitingForSnapshot
+            ))
+        );
+        state.disable_fixture_inventory_swaps();
+        assert_eq!(
+            state.check_fixture_hotbar_swap(9, 8),
+            Err(SessionError::FixtureMenuUnsafe)
+        );
+    }
     #[test]
     fn fixture_inventory_swap_frames_authoritative_cursor_and_never_predicts_visible_items() {
         let mut state = swap_fixture_session();

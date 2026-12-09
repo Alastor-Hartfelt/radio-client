@@ -196,17 +196,40 @@ impl InventorySwap {
         source: PlayerMenuSlot,
         button: HotbarButton,
     ) -> Result<(i32, Vec<u8>), InventorySwapError> {
+        let state = self.actionable_snapshot()?;
+        let packet = Self::swap_packet(state, source, button)?;
+        self.pending_revision = Some(state.revision);
+        Ok(packet)
+    }
+
+    /// Check the same gate and exact slot/cursor encoding without consuming
+    /// the send allowance, so browser controls can start disabled.
+    pub fn check_swap(
+        &self,
+        source: PlayerMenuSlot,
+        button: HotbarButton,
+    ) -> Result<(), InventorySwapError> {
+        Self::swap_packet(self.actionable_snapshot()?, source, button).map(|_| ())
+    }
+
+    fn actionable_snapshot(&self) -> Result<&Snapshot, InventorySwapError> {
         if !self.player_menu_active {
             return Err(InventorySwapError::InactiveMenu);
         }
         if self.waiting_for_snapshot() {
             return Err(InventorySwapError::WaitingForSnapshot);
         }
-        let state = self
-            .snapshot
+        self.snapshot
             .as_ref()
-            .ok_or(InventorySwapError::MissingSnapshot)?;
-        let packet = container_click::encode_hotbar_swap(
+            .ok_or(InventorySwapError::MissingSnapshot)
+    }
+
+    fn swap_packet(
+        state: &Snapshot,
+        source: PlayerMenuSlot,
+        button: HotbarButton,
+    ) -> Result<(i32, Vec<u8>), InventorySwapError> {
+        container_click::encode_hotbar_swap(
             state.revision,
             source,
             button,
@@ -214,9 +237,7 @@ impl InventorySwap {
             state.slots[button.menu_slot() as usize],
             state.carried,
         )
-        .map_err(InventorySwapError::Click)?;
-        self.pending_revision = Some(state.revision);
-        Ok(packet)
+        .map_err(InventorySwapError::Click)
     }
 }
 
