@@ -108,3 +108,5 @@ pub mod sound_preview;
 pub mod direct_transport;
 
 pub mod eagler_sideband;
+
+pub mod container_click;
