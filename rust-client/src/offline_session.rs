@@ -24,7 +24,7 @@ use crate::{
     },
     framing::{FrameCodec, FrameError, Packet},
     interaction_ack::{AckError, InteractionAck, BLOCK_CHANGED_ACK_ID},
-    interactions::{self, BlockHit, DigAction, Hand, InteractionError},
+    interactions::{self, BlockFace, BlockHit, BlockPosition, DigAction, Hand, InteractionError},
     inventory_swap::{InventorySwap, InventorySwapError},
     inventory_wire::{self, InventoryError, InventoryPacket, ItemStack, ReadonlyInventory, ReadonlyInventoryError},
     login::{self, ClientboundLogin, LoginError, WireUuid},
@@ -240,6 +240,19 @@ struct FixtureSidebar {
 }
 
 #[derive(Default)]
+struct FixtureMining {
+    enabled: bool,
+    menu_snapshot_seen: bool,
+    active: Option<MiningAttempt>,
+}
+
+struct MiningAttempt {
+    target: BlockPosition,
+    slot: usize,
+    interrupted: bool,
+}
+
+#[derive(Default)]
 pub struct OfflineSession {
     pub phase: Phase,
     framing: FrameCodec,
@@ -253,6 +266,7 @@ pub struct OfflineSession {
     respawn_correction: Option<RespawnCorrection>,
     player_load: PlayerLoad,
     interactions: InteractionAck,
+    fixture_mining: FixtureMining,
     chunk_pacer: Option<ChunkPacer>,
     play_bundle: PlayBundle,
     inventory: ClientInventory,
@@ -885,6 +899,7 @@ impl OfflineSession {
                 self.inventory
                     .replace_container(state_id, board)
                     .map_err(SessionError::InventoryState)?;
+                self.fixture_mining.menu_snapshot_seen = slots.len() == 46;
             }
             InventoryPacket::Slot {
                 container_id: 0,
@@ -908,7 +923,108 @@ impl OfflineSession {
             }
             _ => {}
         }
+        self.interrupt_fixture_mining_if_ineligible();
         Ok(())
+    }
+
+    /// Arm only from the dedicated synthetic Direct route before it starts.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn enable_fixture_mining(&mut self) -> Result<(), SessionError> {
+        self.require_editable_inventory()?;
+        if self.phase != Phase::Fresh || self.fixture_mining.enabled {
+            return Err(SessionError::WrongPhase);
+        }
+        self.fixture_mining.enabled = true;
+        Ok(())
+    }
+
+    fn clear_fixture_mining_world(&mut self) {
+        self.fixture_mining.active = None;
+        self.fixture_mining.menu_snapshot_seen = false;
+        // Do not touch connection-wide interaction sequences or pending ACKs.
+    }
+
+    pub(crate) fn fixture_mining_empty_hand(&self) -> bool {
+        self.fixture_mining.enabled
+            && self.fixture_mining.menu_snapshot_seen
+            && self.readonly_inventory.is_none()
+            && self.inventory.held().is_none()
+    }
+
+    fn interrupt_fixture_mining_if_ineligible(&mut self) {
+        let eligible = self.fixture_mining_empty_hand()
+            && self.player_status.mode == Some(GameMode::Survival);
+        if let Some(active) = self.fixture_mining.active.as_mut() {
+            active.interrupted |= !eligible || active.slot != self.inventory.selected_slot();
+        }
+    }
+
+    /// The explicit loopback input owner checks resident target/range, grounded
+    /// empty-hand hold timing and a fresh press. This reducer does not predict
+    /// world, inventory, drops or whether the server accepts a dig.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn encode_fixture_mining(
+        &mut self,
+        hit: BlockHit,
+        action: DigAction,
+    ) -> Result<Vec<u8>, SessionError> {
+        if !self.fixture_mining.enabled
+            || self.phase != Phase::Play
+            || self.bundle_open()
+            || self.player_load.anchor.is_none()
+        {
+            return Ok(Vec::new());
+        }
+
+        let eligible = self.fixture_mining_empty_hand()
+            && self.player_status.mode == Some(GameMode::Survival);
+        let active = self.fixture_mining.active.as_ref();
+        match action {
+            DigAction::Start if !eligible || active.is_some() => return Ok(Vec::new()),
+            DigAction::Finish
+                if !eligible || !active.is_some_and(|attempt| {
+                    !attempt.interrupted
+                        && attempt.target == hit.position
+                        && attempt.slot == self.inventory.selected_slot()
+                }) => return Ok(Vec::new()),
+            DigAction::Abort
+                if !active.is_some_and(|attempt| attempt.target == hit.position) =>
+            {
+                return Ok(Vec::new());
+            }
+            _ => {}
+        }
+
+        // Precheck the position before taking a sequence. Abort uses the
+        // vanilla DOWN/0 sentinel and never changes pending ACK state.
+        let face = if action == DigAction::Abort { BlockFace::Down } else { hit.face };
+        let (id, mut payload) = interactions::encode_dig(action, hit.position, face, 0)
+            .map_err(SessionError::Interaction)?;
+        let swing = if action == DigAction::Start {
+            let (id, payload) = interactions::encode_swing(Hand::Main);
+            self.framing.encode(id, &payload).map_err(SessionError::Framing)?
+        } else {
+            Vec::new()
+        };
+        if action != DigAction::Abort {
+            let Some(sequence) = self.interactions.issue().map_err(SessionError::ActionAck)? else {
+                return Ok(Vec::new());
+            };
+            payload.pop(); // sequence 0 is exactly one trailing byte
+            crate::protocol::encode_varint(sequence as i32, &mut payload);
+        }
+        let mut bytes = self.framing.encode(id, &payload).map_err(SessionError::Framing)?;
+        bytes.extend(swing);
+        self.fixture_mining.active = if action == DigAction::Start {
+            Some(MiningAttempt {
+                target: hit.position,
+                slot: self.inventory.selected_slot(),
+                interrupted: false,
+            })
+        } else {
+            None
+        };
+        Ok(bytes)
     }
 
     /// The loopback fixture has a creative-mode test target. Do not simulate
@@ -979,6 +1095,7 @@ impl OfflineSession {
         self.disconnect_fixture_sidebar();
         self.disconnect_fixture_pickup();
         self.disconnect_fixture_head_yaw();
+        self.fixture_mining = FixtureMining::default();
         self.phase = Phase::Login;
         Ok(bytes)
     }
@@ -996,6 +1113,7 @@ impl OfflineSession {
         let result = self.step_active(input);
         if result.is_err() {
             self.phase = Phase::Stopped;
+            self.fixture_mining = FixtureMining::default();
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
             self.disconnect_fixture_pickup();
@@ -1044,6 +1162,7 @@ impl OfflineSession {
         let result = self.handle_packet(packet);
         if result.is_err() {
             self.phase = Phase::Stopped;
+            self.fixture_mining = FixtureMining::default();
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
             self.disconnect_fixture_pickup();
@@ -1084,6 +1203,7 @@ impl OfflineSession {
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
         self.respawn_correction = None;
         self.player_load = PlayerLoad::default();
+        self.fixture_mining = FixtureMining::default();
         self.disconnect_fixture_readonly_inventory();
         self.discard_combat_observations();
         self.disconnect_fixture_sidebar();
@@ -1434,7 +1554,10 @@ impl OfflineSession {
                 {
                     PlayerStatusUpdate::Health(value) => self.player_status.health = Some(value),
                     PlayerStatusUpdate::Experience(value) => self.player_status.xp = Some(value),
-                    PlayerStatusUpdate::GameMode(value) => self.player_status.mode = Some(value),
+                    PlayerStatusUpdate::GameMode(value) => {
+                        self.player_status.mode = Some(value);
+                        self.interrupt_fixture_mining_if_ineligible();
+                    }
                     PlayerStatusUpdate::OtherGameEvent { event, parameter }
                         if event == play_liveness::LEVEL_CHUNKS_LOAD_START && parameter == 0.0 =>
                     {
@@ -1657,6 +1780,7 @@ impl OfflineSession {
                         })
                 });
                 self.begin_player_load();
+                self.clear_fixture_mining_world();
 
                 // Old-world packets may already be queued, including before a
                 // Respawn in a delivered bundle. Drop those receipts atomically
