@@ -468,6 +468,11 @@ impl OfflineSession {
         self.readonly_inventory.as_ref()?.view()
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn scoped_survival_hotbar_proof(&self) -> Option<(i32, u8)> {
+        self.readonly_inventory.as_ref()?.scoped_survival_hotbar_proof()
+    }
+
     pub(crate) fn disconnect_fixture_readonly_inventory(&mut self) {
         if let Some(inventory) = &mut self.readonly_inventory {
             inventory.clear();
