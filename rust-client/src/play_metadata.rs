@@ -84,6 +84,7 @@ pub enum PlayMetadataError {
     NonFiniteNumber,
     InvalidBorder,
     CustomPayload(ConfigExtraError),
+    InvalidChannelRegistration,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -144,6 +145,62 @@ impl Reader<'_> {
             .is_finite()
             .then_some(value)
             .ok_or(PlayMetadataError::NonFiniteNumber)
+    }
+}
+
+/// Discard one early modern registration notice. Velocity's
+/// PluginMessageUtil.constructChannelsPacket writes UTF-8 channel identifiers
+/// separated by NUL (no terminator) in PaperMC/Velocity dev/4.0.0
+/// protocol/util/PluginMessageUtil.java. This does not register or activate any
+/// channel. Keep an independent small cap for this pre-Login exception.
+pub(crate) fn discard_early_channel_registration(payload: &[u8]) -> Result<(), PlayMetadataError> {
+    const MAX_NOTICE_BYTES: usize = 2_048;
+    const MAX_CHANNELS: usize = 32;
+    const MAX_CHANNEL_BYTES: usize = 96;
+    let invalid = PlayMetadataError::InvalidChannelRegistration;
+    if payload.len() > MAX_NOTICE_BYTES {
+        return Err(invalid);
+    }
+    let PlayMetadata::CustomPayload { channel: "minecraft:register", data } =
+        decode_clientbound(CUSTOM_PAYLOAD_ID, payload)?
+    else {
+        return Err(PlayMetadataError::UnsupportedPacket(CUSTOM_PAYLOAD_ID));
+    };
+    let ordinary = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit()
+        || matches!(byte, b'_' | b'-' | b'.');
+    for (index, entry) in data.split(|&byte| byte == 0).enumerate() {
+        if index >= MAX_CHANNELS || entry.len() > MAX_CHANNEL_BYTES {
+            return Err(invalid);
+        }
+        let Some(colon) = entry.iter().position(|&byte| byte == b':') else {
+            return Err(invalid);
+        };
+        let (namespace, path) = (&entry[..colon], &entry[colon + 1..]);
+        if namespace.is_empty() || path.is_empty()
+            || !namespace.iter().copied().all(ordinary)
+            || !path.iter().copied().all(|b| ordinary(b) || b == b'/')
+        {
+            return Err(invalid);
+        }
+    }
+    Ok(())
+}
+
+
+#[cfg(test)]
+#[test]
+fn early_registration_count_entry_and_total_are_independently_bounded() {
+    let notice = |data: &[u8]| [b"\x12minecraft:register".as_slice(), data].concat();
+    assert_eq!(discard_early_channel_registration(&notice(&[b"test:a".as_slice(); 32].join(&0))), Ok(()));
+    let individually_valid = [b"x:".as_slice(), &[b'z'; 94]].concat();
+    assert_eq!(discard_early_channel_registration(&notice(&individually_valid)), Ok(()));
+    for data in [
+        [b"test:a".as_slice(); 33].join(&0),
+        [b"t:".as_slice(), &[b'x'; 95]].concat(),
+        [individually_valid.as_slice(); 22].join(&0),
+    ] {
+        assert_eq!(discard_early_channel_registration(&notice(&data)),
+            Err(PlayMetadataError::InvalidChannelRegistration));
     }
 }
 
