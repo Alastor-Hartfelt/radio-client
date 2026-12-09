@@ -16,6 +16,7 @@ use crate::{
     mob_effect_wire::{self, MobEffectWireError},
     map_data_wire::{self, MapDataWireError},
     item_cooldown_wire::{self, ItemCooldownWireError},
+    block_event_wire::{self, BlockEventWireError},
     passengers_wire::{self, PassengerWireError},
     play_startup_wire::{self, PlayStartupError},
     play_metadata::{self, PlayMetadataError},
@@ -75,6 +76,7 @@ pub enum PlayError {
     TrackingNotice(TrackingNoticeError),
     MapData(MapDataWireError),
     ItemCooldown(ItemCooldownWireError),
+    BlockEvent(BlockEventWireError),
     StartupMetadata(PlayStartupError),
     BorderDelta(PlayMetadataError),
     SystemChat(SystemChatError),
@@ -224,6 +226,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             player_info_wire::validate_player_info_remove(payload).map_err(PlayError::PlayerInfo)?,
         tracking_notice_wire::BLOCK_DESTRUCTION_ID | tracking_notice_wire::PROJECTILE_POWER_ID =>
             tracking_notice_wire::discard_tracking_notice(id, payload).map_err(PlayError::TrackingNotice)?,
+        block_event_wire::BLOCK_EVENT_ID =>
+            block_event_wire::discard_block_event(payload).map_err(PlayError::BlockEvent)?,
         item_cooldown_wire::ITEM_COOLDOWN_ID =>
             item_cooldown_wire::discard_item_cooldown(payload).map_err(PlayError::ItemCooldown)?,
         map_data_wire::MAP_ITEM_DATA_ID =>
