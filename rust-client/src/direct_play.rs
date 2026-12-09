@@ -8,6 +8,7 @@ use crate::{
     network_chunk::NetworkChunk,
     offline_session::{OfflineSession, Phase, SceneUpdate, SessionError, SoundCue},
     play::{Movement, PlayerPosition},
+    play_updates,
 };
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -39,6 +40,7 @@ pub struct DirectPlay {
     session: OfflineSession,
     terrain: Option<DirectTerrain>,
     finished: bool,
+    play_keep_alive_reply: bool,
 }
 
 impl DirectPlay {
@@ -59,6 +61,7 @@ impl DirectPlay {
             session: OfflineSession::default(),
             terrain: None,
             finished: false,
+            play_keep_alive_reply: false,
         })
     }
 
@@ -69,6 +72,7 @@ impl DirectPlay {
     }
 
     pub fn receive(&mut self, message: &[u8]) -> Result<Vec<Vec<u8>>, DirectPlayError> {
+        self.play_keep_alive_reply = false;
         if self.finished {
             return Err(DirectPlayError::WrongPhase);
         }
@@ -77,6 +81,12 @@ impl DirectPlay {
             self.finished = true;
         }
         result
+    }
+
+    /// Consumes evidence that the latest successful receive returned the exact
+    /// raw Play Keep Alive echo. The caller must separately confirm it was sent.
+    pub fn take_play_keep_alive_reply(&mut self) -> bool {
+        std::mem::take(&mut self.play_keep_alive_reply)
     }
 
     fn advance(&mut self, message: &[u8]) -> Result<Vec<Vec<u8>>, DirectPlayError> {
@@ -107,6 +117,13 @@ impl DirectPlay {
         }
         let packet = direct_transport::decode_message(message)
             .map_err(|err| DirectPlayError::Transport(format!("{err:?}")))?;
+        let keep_alive = if self.session.phase == Phase::Play
+            && packet.id == play_updates::CLIENTBOUND_KEEP_ALIVE
+        {
+            play_updates::decode_keep_alive(&packet.payload).ok()
+        } else {
+            None
+        };
         let replies = self
             .session
             .step_direct_packet(packet)
@@ -122,6 +139,11 @@ impl DirectPlay {
         if self.mode == Mode::Capture {
             self.capture_terrain()?;
         }
+        self.play_keep_alive_reply = keep_alive.is_some_and(|counter| {
+            let (id, body) = play_updates::encode_keep_alive(counter);
+            matches!(reply.as_slice(), [raw]
+                if raw.first() == Some(&(id as u8)) && raw[1..] == body)
+        });
         Ok(reply)
     }
 
@@ -240,6 +262,7 @@ impl DirectPlay {
         if self.finished || self.mode != Mode::Live || !self.handshake_complete() {
             return Err(DirectPlayError::WrongPhase);
         }
+        self.play_keep_alive_reply = false;
         self.finished = true;
         self.session
             .finish_play_input()
@@ -308,8 +331,15 @@ mod tests {
             fixture.receive(b"\x05\x00\x00\x12\x34").unwrap(),
             [b"\x05\x00\x00\x12\x34".to_vec()]
         );
+        assert_eq!(
+            fixture.receive(b"\x04\x80\x01\x02\x03\x04\x05\x06\x07").unwrap(),
+            [b"\x04\x80\x01\x02\x03\x04\x05\x06\x07".to_vec()]
+        );
+        assert!(!fixture.take_play_keep_alive_reply());
         assert_eq!(fixture.receive(&[3]).unwrap(), [vec![3]]);
         assert_eq!(fixture.session.phase, Phase::AwaitingPlayLogin);
+        assert!(fixture.receive(b"\x2c\x80\x01\x02\x03\x04\x05\x06\x07").is_err());
+        assert!(!fixture.take_play_keep_alive_reply());
     }
 
     fn enter_fixture_play(fixture: &mut DirectPlay) {
@@ -428,6 +458,35 @@ mod tests {
             live.take_scene_updates().is_empty(),
             "no speculative block mutation"
         );
+    }
+
+    #[test]
+    fn reports_only_an_immediate_exact_play_keep_alive_echo_once() {
+        let mut live = DirectPlay::new_live("Radio").unwrap();
+        enter_fixture_play(&mut live);
+        let heartbeat = b"\x2c\x80\x01\x02\x03\x04\x05\x06\x07";
+        let echo = b"\x1c\x80\x01\x02\x03\x04\x05\x06\x07";
+        assert_eq!(live.receive(heartbeat).unwrap(), [echo.to_vec()]);
+        assert!(live.take_play_keep_alive_reply());
+        assert!(!live.take_play_keep_alive_reply());
+
+        assert_eq!(live.receive(heartbeat).unwrap(), [echo.to_vec()]);
+        assert!(live.receive(&[0xee, 0xa0, 0x7f]).unwrap().is_empty());
+        assert!(!live.take_play_keep_alive_reply());
+
+        assert!(live.receive(&[0]).unwrap().is_empty());
+        assert!(live.receive(heartbeat).unwrap().is_empty());
+        assert!(!live.take_play_keep_alive_reply());
+        assert_eq!(live.receive(&[0]).unwrap(), [echo.to_vec()]);
+        assert!(!live.take_play_keep_alive_reply());
+
+        for malformed in [&heartbeat[..8], &b"\x2c\x80\x01\x02\x03\x04\x05\x06\x07\x00"[..]] {
+            let mut live = DirectPlay::new_live("Radio").unwrap();
+            enter_fixture_play(&mut live);
+            assert_eq!(live.receive(heartbeat).unwrap(), [echo.to_vec()]);
+            assert!(live.receive(malformed).is_err());
+            assert!(!live.take_play_keep_alive_reply());
+        }
     }
 
     #[test]
