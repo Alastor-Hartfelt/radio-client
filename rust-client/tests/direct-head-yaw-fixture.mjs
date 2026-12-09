@@ -94,15 +94,15 @@ function pinkMasks(image) {
   return { left, right };
 }
 
-function compare(reference, newer, bodyStart) {
+function compare(reference, newer, bodyEnd) {
   assert.deepEqual([newer.width, newer.height], [reference.width, reference.height]);
-  const difference = { targetHead: 0, targetLower: 0, otherHalf: 0 };
+  const difference = { targetHead: 0, targetBody: 0, otherHalf: 0 };
   for (let i = 0; i < reference.data.length; i += 4) {
     if (reference.data[i] === newer.data[i] && reference.data[i + 1] === newer.data[i + 1] &&
         reference.data[i + 2] === newer.data[i + 2] && reference.data[i + 3] === newer.data[i + 3]) continue;
     const x = (i / 4) % reference.width;
     const y = Math.floor(i / 4 / reference.width);
-    const region = x >= reference.width / 2 ? 'otherHalf' : y >= bodyStart ? 'targetLower' : 'targetHead';
+    const region = x >= reference.width / 2 ? 'otherHalf' : y <= bodyEnd ? 'targetBody' : 'targetHead';
     ++difference[region];
   }
   return difference;
@@ -157,8 +157,10 @@ try {
   const row = index => Math.floor(index / 4 / baseline.width);
   const targetRows = actors.left.map(row);
   const bounds = [Math.min(...targetRows), Math.max(...targetRows)];
-  const bodyStart = Math.round(bounds[0] + (bounds[1] - bounds[0]) * 0.77);
-  assert.ok(actors.left.filter(i => row(i) >= bodyStart).length > 150, 'lower-body control must include actual pig pixels');
+  // The downward camera sees the rear torso at the top of the target
+  // silhouette; the closer +Z snout projects much lower and can occlude legs.
+  const bodyEnd = Math.floor(bounds[0] + (bounds[1] - bounds[0]) / 8);
+  assert.ok(actors.left.filter(i => row(i) <= bodyEnd).length > 800, 'rear-body control must include actual pig pixels');
   const baselineView = await canvas.evaluate(el => {
     const { camera, terrainColumnBuilds, terrainMeshBuilds, vertices, entityLeadX } = el.dataset;
     return { camera, terrainColumnBuilds, terrainMeshBuilds, vertices, entityLeadX };
@@ -177,35 +179,35 @@ try {
   assert.equal(await headYaw() ?? '', '');
   await barrier(head(99, 0x40)); // Never-spawned actor is ignored.
   assert.equal(await headYaw() ?? '', '');
-  assert.deepEqual(compare(baseline, await image(), bodyStart), { targetHead: 0, targetLower: 0, otherHalf: 0 });
+  assert.deepEqual(compare(baseline, await image(), bodyEnd), { targetHead: 0, targetBody: 0, otherHalf: 0 });
 
   await barrier(head(target, 0x40)); // Packed angle 0x40 = +90 degrees.
   await until(async () => Number(await headYaw()) === 90, 'submitted +90 degree head diagnostic missing');
   let diff;
   const clockwise = await until(async () => {
     const current = await image();
-    diff = compare(baseline, current, bodyStart);
+    diff = compare(baseline, current, bodyEnd);
     return diff.targetHead > 120 && current;
   }, 'the turned pig head must actually change canvas pixels');
-  assert.equal(diff.targetLower, 0, 'the turned head may not change the target lower-body pixels');
+  assert.equal(diff.targetBody, 0, 'the turned head may not change the visible rear torso');
   assert.equal(diff.otherHalf, 0, 'the untouched pig and terrain half must remain pixel-identical');
 
   await barrier(head(target, 0xc0)); // Packed signed -90 is normalized to 270.
   await until(async () => Number(await headYaw()) === 270, 'normalized 270 degree head diagnostic missing');
   let reverseDiff;
   await until(async () => {
-    reverseDiff = compare(clockwise, await image(), bodyStart);
+    reverseDiff = compare(clockwise, await image(), bodyEnd);
     return reverseDiff.targetHead > 120;
   }, 'reverse swivel must actually change the head pixels again');
-  assert.equal(reverseDiff.targetLower, 0);
+  assert.equal(reverseDiff.targetBody, 0);
   assert.equal(reverseDiff.otherHalf, 0);
 
   await barrier(remove(target), spawn(target, targetX, 0x66));
   await until(async () => (await headYaw() ?? '') === '' && (await canvas.getAttribute('data-entities')) === '2',
     'new UUID on the reused ID must drop old head yaw');
   await until(async () => {
-    const fresh = compare(baseline, await image(), bodyStart);
-    return fresh.targetHead === 0 && fresh.targetLower === 0 && fresh.otherHalf === 0;
+    const fresh = compare(baseline, await image(), bodyEnd);
+    return fresh.targetHead === 0 && fresh.targetBody === 0 && fresh.otherHalf === 0;
   }, 'new lifetime must return exactly to the ordinary head pose, not keep the old turn');
   assert.deepEqual(await canvas.evaluate(el => {
     const { camera, terrainColumnBuilds, terrainMeshBuilds, vertices, entityLeadX } = el.dataset;
@@ -222,7 +224,7 @@ try {
     { ok: 'Synthetic direct EaglerX interactive session completed' });
   assert.deepEqual(sockets, [endpoint]);
   assert.deepEqual(errors, []);
-  console.log('Chromium/WebGL2 Direct: independent pig head turn, unchanged lower body/control actor/camera/terrain and byte-identical new lifetime.', { clockwise: diff, reverse: reverseDiff });
+  console.log('Chromium/WebGL2 Direct: independent pig head turn, unchanged rear body/control actor/camera/terrain and byte-identical new lifetime.', { clockwise: diff, reverse: reverseDiff });
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
