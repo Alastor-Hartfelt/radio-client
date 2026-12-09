@@ -840,3 +840,38 @@ native column with WebGL2, stopped at the far wall, crossed the seam
 back, and matched signed native keepalives. The server's terrain and
 inventory baselines stayed unchanged. Only normal browser-to-adapter
 Leave was verified.
+
+## One owned native crafting-table round trip
+
+The fixed Local Craft page can earn one longer window only when its
+original deadline finds live, nonempty terrain actually drawn for
+the current movement epoch and scene. An unready connection still
+times out at 15 seconds. An eligible session has at most 60 seconds
+total from launch. Input and keepalives do not renew that cap, and
+losing the world anchor invalidates the extension. Expiry is not
+reported as successful completion. This does not alter other pages'
+deadlines or the required clean close for a complete Craft session.
+
+In the owned, no-egress Direct proxy and protocol-776 Minestom
+fixture, Chromium drew the crafting table and opened it only on a
+trusted right-click. It sent one fill and one output pickup.
+The server used its native block acknowledgement and inventory
+click, with a fixture-owned rule for one oak log into four planks.
+Full authoritative menu revisions 1, 2, and 3 confirmed the result.
+Chromium displayed four oak planks on the cursor; the server
+independently checked its real cursor, all menu and player slots,
+and every cell of the unchanged terrain on the next tick. The
+browser matched signed keepalives before and after pickup, and sent
+no other gameplay writes.
+
+The operator then disposed of the browser; independent logs showed
+session retirement, not a normal upstream close. This proves the
+single fixture-owned recipe across the native path, not stock
+vanilla recipe discovery, general inventory actions, or stable play.
+
+A separate packaged Chromium test injects a synchronous failure in
+the selected renderer's initial mesh upload or draw. It observes
+one owned socket retire in each case, no automatic retry, and a
+new WebGL2 session only after another trusted Join. A late callback
+from the retired renderer cannot affect that session. These are
+injected failures, not measurements of a physical GPU.
