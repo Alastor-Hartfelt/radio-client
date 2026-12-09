@@ -712,8 +712,7 @@ mod tests {
         };
         let layout = DimensionLayout::decode(
             decode_prefix(
-                b"
- min_y     height    has_skylight ",
+                b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00",
             )
             .unwrap()
             .0,
