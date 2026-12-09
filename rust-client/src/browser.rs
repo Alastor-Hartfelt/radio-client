@@ -27,7 +27,7 @@ use crate::{
     entity_visual::EntityVisual,
     fixture_mining_timing::{mining_supported, MiningHold, MAX_MINING_FRAME_GAP_MS},
     fixture_placement::preflight_placement,
-    fixture_vertical::{FixtureVertical, VerticalInput},
+    fixture_vertical::{DesktopPreviewJump, FixtureVertical, VerticalInput},
     input::{FixtureInputIntent, Input},
     interactions::{BlockFace, BlockHit, BlockPosition, DigAction},
     light_cache::LightCache,
@@ -350,6 +350,7 @@ struct Controls {
     action: Option<FixtureAction>,
     selection: Option<u8>,
     jump_held: bool,
+    desktop_jump: DesktopPreviewJump,
     mining_contact: Option<u64>,
     mining_serial: u64,
 }
@@ -422,6 +423,7 @@ fn clear_fixture_controls(control: &RefCell<Controls>) -> Option<u8> {
     control.action = None;
     control.selection = None;
     control.jump_held = false;
+    control.desktop_jump.clear();
     control.fixture_intent.clear()
 }
 
@@ -450,6 +452,7 @@ fn attach_controls(
     creative_break_fixture: bool,
     creative_place_fixture: bool,
     readonly_direct_observer: bool,
+    desktop_preview_jump: bool,
     scoped_survival_hotbar: bool,
     scoped_survival_stone: bool,
     input_intent: Option<SharedInputIntentHook>,
@@ -474,6 +477,13 @@ fn attach_controls(
                     fixture_canvas_active(document, &target))
                 {
                     clear_fixture_controls(&control);
+                    return;
+                }
+                if desktop_preview_jump && code == "Space" {
+                    let plain = !event.alt_key() && !event.ctrl_key() && !event.meta_key() && !event.shift_key();
+                    if control.borrow_mut().desktop_jump.key(pressed, event.repeat(), plain) {
+                        event.prevent_default();
+                    }
                     return;
                 }
                 if scoped_survival_hotbar && code == "Digit2" && pressed && !event.repeat()
@@ -806,6 +816,7 @@ struct FixtureResources {
     canvas: HtmlCanvasElement,
     controls: Rc<RefCell<Controls>>,
     mouse_look: Option<Rc<PreviewLook>>,
+    desktop_preview_jump: bool,
     audio: Option<(Element, Rc<RefCell<PreviewAudio>>)>,
     system_chat: Option<Rc<RefCell<SystemChatPanel>>>,
     craft_pickup: Option<Rc<CraftPanel>>,
@@ -939,6 +950,18 @@ impl LiveFixtureHandle {
         }
     }
 
+    pub(crate) fn retire_preview_jump(&self) {
+        let owned = FRAME.with(|slot| {
+            let slot = slot.borrow();
+            let frame = slot.as_ref().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            let resources = frame.fixture.as_ref().filter(|r| r.desktop_preview_jump)?;
+            Some((resources.canvas.clone(), resources.controls.clone()))
+        });
+        if let Some((canvas, controls)) = owned {
+            retire_desktop_preview_jump(&canvas, &controls);
+        }
+    }
+
     pub(crate) fn stop(&self) {
         retire_fixture(&self.0);
     }
@@ -972,6 +995,12 @@ fn frame_is_current(owner: &Rc<()>) -> bool {
     })
 }
 
+fn retire_desktop_preview_jump(canvas: &HtmlCanvasElement, controls: &RefCell<Controls>) {
+    controls.borrow_mut().desktop_jump.retire();
+    let _ = canvas.set_attribute("data-desktop-jump-enabled", "false");
+    let _ = canvas.set_attribute("data-desktop-jump-active", "false");
+}
+
 fn retire_fixture(owner: &Rc<()>) {
     let retired = FRAME.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -993,6 +1022,9 @@ fn retire_fixture(owner: &Rc<()>) {
     retired.listeners.clear();
     drop(retired.touch.take());
     let fixture = retired.fixture.take().unwrap();
+    if fixture.desktop_preview_jump {
+        retire_desktop_preview_jump(&fixture.canvas, &fixture.controls);
+    }
     let controls = std::mem::take(&mut *fixture.controls.borrow_mut());
     let _ = fixture
         .canvas
@@ -1080,7 +1112,7 @@ pub(crate) enum ActionTarget {
     Entity(EntityHit),
 }
 type ActionHook = Box<dyn FnMut(ActionTarget, FixtureAction)>;
-type MotionHook = Box<dyn FnMut(f64, Camera, bool, bool, bool, bool)>;
+type MotionHook = Box<dyn FnMut(f64, Camera, bool, bool, bool, bool, bool)>;
 pub(crate) type PlayerLoadHook = Box<dyn FnMut(PlayerLoadRequest)>;
 pub(crate) type MiningHook = Box<dyn FnMut(Hit, DigAction) -> bool>;
 
@@ -1631,6 +1663,10 @@ fn start(
         _ => None,
     });
     let readonly_preview_touch = preview_look_kind == Some(PreviewLookKind::Touch);
+    let media = |query| window.match_media(query).ok().flatten().is_some_and(|value| value.matches());
+    let desktop_preview_jump = jump_enabled && preview_look_kind == Some(PreviewLookKind::Mouse)
+        && window.navigator().max_touch_points() == 0
+        && media("(hover: hover) and (pointer: fine)") && !media("(any-pointer: coarse)");
     let scoped_survival_hotbar = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { scoped_survival_hotbar: true, .. }));
     let scoped_survival_stone = preview.as_ref().is_some_and(|p|
@@ -1645,7 +1681,8 @@ fn start(
     }
     attach_controls(
         &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
-        door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer, scoped_survival_hotbar, scoped_survival_stone, input_intent.clone(), &mut listeners,
+        door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer,
+        desktop_preview_jump, scoped_survival_hotbar, scoped_survival_stone, input_intent.clone(), &mut listeners,
     )?;
 
     let touch_controls = if readonly_preview_touch {
@@ -1801,6 +1838,8 @@ fn start(
     let mut last_touch_active = None;
     let mut last_preview_look_enabled = None;
     let mut last_preview_look_active = None;
+    let mut last_desktop_jump_enabled = None;
+    let mut last_desktop_jump_active = None;
     let mut last_bundle_open = None;
     let mut last_diagnostic_revision = None;
     let mut last_diagnostic_mesh_builds = None;
@@ -1817,6 +1856,7 @@ fn start(
         canvas: canvas.clone(),
         controls: Rc::clone(&controls),
         mouse_look: preview_look.as_ref().filter(|look| look.kind() == PreviewLookKind::Mouse).cloned(),
+        desktop_preview_jump,
         audio: audio.clone(),
     });
     let owner = live_owner.unwrap_or_else(|| Rc::new(()));
@@ -1989,6 +2029,11 @@ fn start(
             if let Some(input) = &touch_input {
                 input.clear();
             }
+        }
+        if desktop_preview_jump {
+            let enabled = controls.borrow_mut().desktop_jump.set_ready(look_ready, grounded == Some(true));
+            publish_changed(&canvas, "data-desktop-jump-enabled", &mut last_desktop_jump_enabled,
+                enabled, bool_attr);
         }
         let hotbar_motion_ready = scoped_survival_hotbar && observer_focused && motion_ready && matches!(&terrain,
             Some(TerrainPreview::Live { state, .. }) if {
@@ -2277,6 +2322,11 @@ fn start(
                                 element.is_same_node(Some(canvas.as_ref()))
                             }));
                     let previous_height = camera.position[1];
+                    let jump_held = if desktop_preview_jump {
+                        controls.borrow_mut().desktop_jump.sample(vertical)
+                    } else {
+                        jump_held
+                    };
                     let frame = vertical.advance_stance(
                         world.cache.world(),
                         camera.position,
@@ -2290,6 +2340,11 @@ fn start(
                     let lower_support = frame.settled_on_lower_support(previous_height, grounded);
                     let changed_ground = grounded != Some(frame.on_ground);
                     let report_ground = changed_ground && (frame.on_ground || grounded.is_some());
+                    let trusted_preview_jump_motion = if desktop_preview_jump {
+                        controls.borrow_mut().desktop_jump.observe(frame, previous_height, grounded)
+                    } else {
+                        false
+                    };
                     grounded = Some(frame.on_ground);
                     if changed_ground {
                         let _ = canvas.set_attribute(
@@ -2309,16 +2364,22 @@ fn start(
                             // last movement; don't discard it in the throttle.
                             released_touch_motion || lower_support || (stepped_up && frame.on_ground),
                             trusted_directional_attempt,
+                            trusted_preview_jump_motion,
                         );
                     }
                 } else if moved {
                     drop(world);
-                    motion(timestamp, camera, blocked, true, false, trusted_directional_attempt);
+                    motion(timestamp, camera, blocked, true, false, trusted_directional_attempt, false);
                 }
             }
         }
         if !frame_is_current(&frame_owner) {
             return;
+        }
+        if desktop_preview_jump {
+            let active = controls.borrow().desktop_jump.active();
+            publish_changed(&canvas, "data-desktop-jump-active", &mut last_desktop_jump_active,
+                active, bool_attr);
         }
         // Motion reports above intentionally retain their standing-equivalent
         // anchor. Camera and local rays use the separate view height.
@@ -2871,6 +2932,8 @@ fn start(
             "data-touch-look-active",
             "data-mouse-look-enabled",
             "data-mouse-look-active",
+            "data-desktop-jump-enabled",
+            "data-desktop-jump-active",
             "data-selected",
             "data-residency-blocked",
             "data-grounded",

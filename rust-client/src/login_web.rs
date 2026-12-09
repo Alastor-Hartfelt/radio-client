@@ -734,9 +734,11 @@ impl Probe {
         on_ground: bool,
         force: bool,
         trusted_directional_attempt: bool,
+        trusted_preview_jump_motion: bool,
     ) -> Result<(), JsValue> {
         if self.direct_observation.as_ref().is_some_and(DirectObservationProof::is_closing)
-            || self.direct_preview_leaving.is_some_and(|leaving| leaving || !trusted_directional_attempt) {
+            || self.direct_preview_leaving.is_some_and(|leaving|
+                leaving || !(trusted_directional_attempt || trusted_preview_jump_motion)) {
             return Ok(());
         }
         let draw_mark = if self.direct_observation.is_some() {
@@ -2011,10 +2013,12 @@ impl Probe {
                 live.placement_probe,
                 Rc::clone(&live.terrain),
                 camera,
-                Box::new(move |time, camera, collided, grounded, force, trusted_directional_attempt| {
+                Box::new(move |time, camera, collided, grounded, force, trusted_directional_attempt,
+                    trusted_preview_jump_motion| {
                     if let Some(state) = weak.upgrade() {
                         let mut state = state.borrow_mut();
-                        if let Err(e) = state.send_motion(time, camera, collided, grounded, force, trusted_directional_attempt) {
+                        if let Err(e) = state.send_motion(time, camera, collided, grounded, force,
+                            trusted_directional_attempt, trusted_preview_jump_motion) {
                             state.settle(Err(e));
                         }
                     }
