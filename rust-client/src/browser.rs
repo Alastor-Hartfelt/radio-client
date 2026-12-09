@@ -90,6 +90,13 @@ struct WebGlRenderer {
     _vertices: WebGlBuffer,
 }
 
+impl Drop for WebGlRenderer {
+    fn drop(&mut self) {
+        self.gl.delete_buffer(Some(&self._vertices));
+        self.gl.delete_program(Some(&self._program));
+    }
+}
+
 impl WebGlRenderer {
     fn new(canvas: &HtmlCanvasElement, data: &[f32]) -> Result<Self, JsValue> {
         let gl = canvas
