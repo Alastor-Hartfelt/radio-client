@@ -738,6 +738,13 @@ impl ReadonlyInventory {
         Some((snapshot.revision, selected))
     }
 
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn scoped_survival_empty_menu(&self) -> bool {
+        matches!(self.authoritative_selected_slot(), Some((0, None, true)))
+            && self.snapshot.as_ref().is_some_and(|menu|
+                menu.slots.len() == PLAYER_MENU_SLOTS && menu.slots.iter().all(Option::is_none))
+    }
+
     fn authoritative_selected_slot(&self) -> Option<(u8, Option<&StoredStack>, bool)> {
         if !self.hand_snapshot_current || !self.hand_selection_current {
             return None;
@@ -1005,6 +1012,27 @@ mod tests {
         fields.extend([0; 9]);
         fields.push(0);
         fields
+    }
+
+    #[test]
+    fn scoped_empty_dirt_hand_requires_exact_whole_inventory_authority() {
+        let mut inv = ReadonlyInventory::default();
+        let mut empty = vec![0, 0, 46];
+        empty.extend([0; 47]);
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &empty).unwrap();
+        assert!(!inv.scoped_survival_empty_menu());
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[1]).unwrap();
+        assert!(!inv.scoped_survival_empty_menu());
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[0]).unwrap();
+        assert!(inv.scoped_survival_empty_menu());
+        inv.observe(CLIENTBOUND_CURSOR_ITEM, &[1, 1, 0, 0]).unwrap();
+        assert!(!inv.scoped_survival_empty_menu());
+        inv.observe(CLIENTBOUND_CURSOR_ITEM, &[0]).unwrap();
+        assert!(inv.scoped_survival_empty_menu());
+        let mut tool_elsewhere = vec![0, 1, 46, 1, 1, 0, 0];
+        tool_elsewhere.extend([0; 46]);
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &tool_elsewhere).unwrap();
+        assert!(!inv.scoped_survival_empty_menu());
     }
 
     #[test]

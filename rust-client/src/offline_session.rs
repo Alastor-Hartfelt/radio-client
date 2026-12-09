@@ -1593,6 +1593,13 @@ impl OfflineSession {
         })
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn scoped_dirt_mining_hand(&self) -> bool {
+        self.fixture_mining_observed_hand() == Some(MiningHandEvidence {
+            slot: 0, hand: FixtureMiningHand::Empty, damage: 0,
+        }) && self.readonly_inventory.as_ref().is_some_and(ReadonlyInventory::scoped_survival_empty_menu)
+    }
+
     pub(crate) fn fixture_mining_hand(&self) -> Option<FixtureMiningHand> {
         self.fixture_mining_eligible_hand().map(|evidence| evidence.hand)
     }
