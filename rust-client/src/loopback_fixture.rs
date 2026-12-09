@@ -71,6 +71,10 @@ pub(crate) fn direct_survival_hotbar_target_from_href(href: &str, proxy_port: u1
     fixed_direct_operator_target(href, "/local-direct-survival-hotbar.html", proxy_port)
 }
 
+pub(crate) fn direct_survival_stone_target_from_href(href: &str, proxy_port: u16) -> Option<String> {
+    fixed_direct_operator_target(href, "/local-direct-survival-stone.html", proxy_port)
+}
+
 fn fixed_direct_operator_target(href: &str, page: &str, proxy_port: u16) -> Option<String> {
     if proxy_port == 0 {
         return None;
@@ -164,6 +168,26 @@ mod tests {
             "http://127.0.0.1:43000/local-direct-survival-hotbar.html#join",
         ] {
             assert!(direct_survival_hotbar_target_from_href(bad, 30267).is_none());
+        }
+    }
+
+    #[test]
+    fn survival_stone_on_its_own_exact_operator_origin() {
+        let good = "http://127.0.0.1:43000/local-direct-survival-stone.html";
+        assert_eq!(direct_survival_stone_target_from_href(good, 30267).as_deref(),
+            Some("ws://127.0.0.1:30267/"));
+        assert!(direct_survival_hotbar_target_from_href(good, 30267).is_none());
+        assert!(direct_creative_target_from_href(good, 30267).is_none());
+        assert!(direct_survival_stone_target_from_href(good, 43000).is_none());
+        assert!(direct_survival_stone_target_from_href(good, 0).is_none());
+        for bad in [
+            "http://127.0.0.1:43000/local-direct-survival-hotbar.html",
+            "http://127.0.0.1:43000/local-preview.html",
+            "http://localhost:43000/local-direct-survival-stone.html",
+            "http://127.0.0.1:43000/local-direct-survival-stone.html?",
+            "http://127.0.0.1:43000/local-direct-survival-stone.html#play",
+        ] {
+            assert!(direct_survival_stone_target_from_href(bad, 30267).is_none());
         }
     }
 
