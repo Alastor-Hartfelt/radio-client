@@ -5,6 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { formatPreviewSizes, previewSizes } from '../scripts/preview-size.mjs';
+import { formatLocalPlaySizes, localPlaySizes } from '../scripts/report-preview-size.mjs';
 
 async function makePackage(t) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'radio-preview-size-'));
@@ -41,4 +42,63 @@ test('missing or empty required package assets cannot silently reduce the estima
   await writeFile(wasm, '');
   await assert.rejects(previewSizes(site), /Empty preview asset/);
   await assert.rejects(previewSizes(new URL('https://example.invalid/site/')), /local package/);
+});
+
+const localHTML = '<script src="./local-play.js" type="module"></script>';
+const localJS = "const wasm = await import('./pkg/radio_rust_web.js');";
+
+async function makeLocalPlay(site) {
+  await writeFile(new URL('local-play.html', site), localHTML);
+  await writeFile(new URL('local-play.js', site), localJS);
+}
+
+test('complete standalone local play is gzip-accounted separately from both preview startup paths', async t => {
+  const site = await makePackage(t);
+  const before = await previewSizes(site);
+  await makeLocalPlay(site);
+  assert.deepEqual(await previewSizes(site), before);
+  const addOn = await localPlaySizes(site);
+  assert.deepEqual(addOn.assets.map(a => [a.name, a.raw]), [
+    ['local-play.html', Buffer.byteLength(localHTML)],
+    ['local-play.js', Buffer.byteLength(localJS)],
+  ]);
+  assert.equal(addOn.total.raw, Buffer.byteLength(localHTML) + Buffer.byteLength(localJS));
+  assert.equal(addOn.total.gzip, addOn.assets[0].gzip + addOn.assets[1].gzip);
+  assert.match(formatLocalPlaySizes(addOn), /not preview startup/);
+  assert.match(formatLocalPlaySizes(addOn), /not measured network transfer/);
+});
+
+test('fails closed on missing, invalid or unlinked standalone package assets', async t => {
+  const site = await makePackage(t);
+  await assert.rejects(localPlaySizes(site), { code: 'ENOENT' });
+  await makeLocalPlay(site);
+  const html = new URL('local-play.html', site);
+  const js = new URL('local-play.js', site);
+  await writeFile(js, '');
+  await assert.rejects(localPlaySizes(site), /source size or type/);
+  await writeFile(js, Buffer.alloc(512 * 1024 + 1));
+  await assert.rejects(localPlaySizes(site), /source size or type/);
+  await writeFile(js, '// missing glue');
+  await assert.rejects(localPlaySizes(site), /packaged shared Wasm glue/);
+  await writeFile(js, localJS);
+  await writeFile(html, '<script type="module" data-src="./local-play.js"></script>');
+  await assert.rejects(localPlaySizes(site), /must load its own local-play.js module/);
+  await writeFile(html, '<script src="./local-play.js"></script>');
+  await assert.rejects(localPlaySizes(site), /must load its own local-play.js module/);
+  await assert.rejects(localPlaySizes(new URL('https://example.invalid/')), /local package/);
+});
+
+test('ordinary index, glue and conditional WebGPU sources cannot reference local play', async t => {
+  const site = await makePackage(t);
+  await makeLocalPlay(site);
+  for (const [file, original] of [
+    ['index.html', '<link rel="prefetch" href="./local-play.html">'],
+    ['pkg/radio_rust_web.js', 'import "../local-play.js";'],
+    ['webgpu.js', 'await import("./local-play.js");'],
+  ]) {
+    await writeFile(new URL(file, site), original);
+    await assert.rejects(localPlaySizes(site), /must not be referenced by startup source/);
+    await writeFile(new URL(file, site), 'ordinary source');
+  }
+  assert.equal((await localPlaySizes(site)).assets.length, 2);
 });
