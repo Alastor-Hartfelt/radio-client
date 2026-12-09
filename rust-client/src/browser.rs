@@ -445,6 +445,7 @@ fn attach_controls(
     creative_break_fixture: bool,
     creative_place_fixture: bool,
     readonly_direct_observer: bool,
+    scoped_survival_hotbar: bool,
     input_intent: Option<SharedInputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
@@ -463,13 +464,20 @@ fn attach_controls(
                     return;
                 }
                 let code = event.code();
-                if !matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
-                    return;
-                }
                 if !observer_document.as_ref().is_some_and(|document|
                     fixture_canvas_active(document, &target))
                 {
                     clear_fixture_controls(&control);
+                    return;
+                }
+                if scoped_survival_hotbar && code == "Digit2" && pressed && !event.repeat()
+                    && !event.alt_key() && !event.ctrl_key() && !event.meta_key() && !event.shift_key()
+                {
+                    control.borrow_mut().selection = Some(1);
+                    event.prevent_default();
+                    return;
+                }
+                if !matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
                     return;
                 }
                 if !pressed || !event.repeat() {
@@ -994,6 +1002,7 @@ pub(crate) struct LiveTerrain {
     pub mining_attempt_interrupted: bool,
     pub door_open_proof: Option<BlockPosition>,
     pub door_rendered_open: Option<BlockPosition>,
+    pub hotbar_travel_ready: bool,
     pub creative_break_open_ready: bool,
     pub creative_break_open_drawn: bool,
     pub(crate) readonly_observer_drawn_at: Option<(u64, f64)>,
@@ -1036,6 +1045,7 @@ enum TerrainPreview {
         creative_place_fixture: bool,
         readonly_direct_observer: bool,
         readonly_preview_touch: bool,
+        scoped_survival_hotbar: bool,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -1381,6 +1391,7 @@ pub(crate) fn start_live_fixture(
     creative_place_fixture: bool,
     readonly_direct_observer: bool,
     readonly_preview_touch: bool,
+    scoped_survival_hotbar: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1435,6 +1446,7 @@ pub(crate) fn start_live_fixture(
                 creative_place_fixture,
                 readonly_direct_observer,
                 readonly_preview_touch,
+                scoped_survival_hotbar,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1552,7 +1564,10 @@ fn start(
         matches!(&p.source, TerrainPreview::Live { readonly_direct_observer: true, .. }));
     let readonly_preview_touch = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { readonly_preview_touch: true, .. }));
-    if (readonly_preview_touch && !readonly_direct_observer) || (creative_place_fixture && !creative_break_fixture)
+    let scoped_survival_hotbar = preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { scoped_survival_hotbar: true, .. }));
+    if ((readonly_preview_touch || scoped_survival_hotbar) && !readonly_direct_observer)
+        || (readonly_preview_touch && scoped_survival_hotbar) || (creative_place_fixture && !creative_break_fixture)
         || (readonly_direct_observer && (touch_enabled || intent_enabled || mining_enabled
             || aimed_use_only || creative_break_fixture))
     {
@@ -1560,7 +1575,7 @@ fn start(
     }
     attach_controls(
         &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
-        door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer, input_intent.clone(), &mut listeners,
+        door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer, scoped_survival_hotbar, input_intent.clone(), &mut listeners,
     )?;
 
     let touch_controls = if readonly_preview_touch {
@@ -1675,6 +1690,7 @@ fn start(
     let mut rendered_pickup_id = None;
     let mut rendered_head_yaw = None;
     let mut last_head_yaw = None;
+    let mut hotbar_motion_armed = false;
     let mut motion_was_held = false;
     let mut revision = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => state.borrow().revision,
@@ -1856,6 +1872,14 @@ fn start(
                 input.clear();
             }
         }
+        let hotbar_motion_ready = scoped_survival_hotbar && observer_focused && motion_ready && matches!(&terrain,
+            Some(TerrainPreview::Live { state, .. }) if {
+                let scene = state.borrow();
+                scene.hotbar_travel_ready && !scene.bundle_open
+                    && scene.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == scene.motion_epoch)
+            });
+        let discard_old_hotbar_motion = scoped_survival_hotbar && (!hotbar_motion_ready || !hotbar_motion_armed);
+        hotbar_motion_armed = hotbar_motion_ready;
         let dt = (elapsed_ms * 0.001).clamp(0.0, 0.05) as f32;
         let (dx, dy, side, forward, requested_action, selection, jump_held, sneak_held) = {
             let mut controls = controls.borrow_mut();
@@ -1866,9 +1890,12 @@ fn start(
                 publish_changed(&canvas, "data-touch-active", &mut last_touch_active,
                     touch.is_some_and(|sample| sample.active), bool_attr);
             }
-            let [side, forward] = controls
-                .input
-                .movement_with_touch(touch.as_ref().map_or([0.0; 2], |input| input.movement));
+            let [side, forward] = if discard_old_hotbar_motion {
+                controls.input.clear();
+                [0.0, 0.0]
+            } else {
+                controls.input.movement_with_touch(touch.as_ref().map_or([0.0; 2], |input| input.movement))
+            };
             (
                 dx + touch_dx,
                 dy + touch_dy,

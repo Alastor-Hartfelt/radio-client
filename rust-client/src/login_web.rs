@@ -1774,6 +1774,7 @@ impl Probe {
                     && self.window.navigator().max_touch_points() > 0
                     && self.window.match_media("(any-pointer: coarse)").ok().flatten()
                         .is_some_and(|query| query.matches()),
+                false, // hotbar operator not yet enabled
             )?;
             live.renderer = Some(renderer);
             live.started = true;
