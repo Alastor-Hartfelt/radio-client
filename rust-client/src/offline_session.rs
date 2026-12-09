@@ -1643,7 +1643,7 @@ impl OfflineSession {
                 send: Vec::new(),
             });
         };
-        let send = self.handle_packet(packet)?;
+        let send = self.handle_packet(packet, false)?;
         Ok(Step {
             consumed,
             packet_complete: true,
@@ -1671,7 +1671,7 @@ impl OfflineSession {
         ) {
             return Err(SessionError::WrongPhase);
         }
-        let result = self.handle_packet(packet);
+        let result = self.handle_packet(packet, true);
         if result.is_err() {
             self.phase = Phase::Stopped;
             self.pre_pose_scene_updates.clear();
@@ -1687,7 +1687,7 @@ impl OfflineSession {
         result
     }
 
-    fn handle_packet(&mut self, packet: Packet) -> Result<Vec<u8>, SessionError> {
+    fn handle_packet(&mut self, packet: Packet, direct: bool) -> Result<Vec<u8>, SessionError> {
         let send = match self.phase {
             Phase::Login => self.step_login(&packet)?,
             Phase::Configuration => self.step_configuration(&packet)?,
@@ -1696,12 +1696,12 @@ impl OfflineSession {
                 .accept(packet)
                 .map_err(SessionError::PlayBundle)?
             {
-                BundleEvent::Single(packet) => self.step_play(&packet)?,
+                BundleEvent::Single(packet) => self.step_play(&packet, direct)?,
                 BundleEvent::Pending => Vec::new(),
                 BundleEvent::Complete(packets) => {
                     let mut replies = Vec::new();
                     for packet in packets {
-                        replies.extend(self.step_play(&packet)?);
+                        replies.extend(self.step_play(&packet, direct)?);
                     }
                     replies
                 }
@@ -1975,7 +1975,15 @@ impl OfflineSession {
         Ok(Vec::new())
     }
 
-    fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
+    fn step_play(&mut self, packet: &Packet, direct: bool) -> Result<Vec<u8>, SessionError> {
+        if direct && self.phase == Phase::AwaitingPlayLogin && packet.id == play_metadata::CUSTOM_PAYLOAD_ID {
+            play_metadata::discard_early_channel_registration(&packet.payload)
+                .map_err(|error| match error {
+                    PlayMetadataError::UnsupportedPacket(id) => SessionError::Play(PlayError::UnsupportedPacket(id)),
+                    error => SessionError::PlayMetadata(error),
+                })?;
+            return Ok(Vec::new());
+        }
         match packet.id {
             entity_wire::CLIENTBOUND_ROTATE_HEAD
                 if self.phase == Phase::Play && self.fixture_head_yaw.is_some() =>
@@ -3487,6 +3495,69 @@ mod tests {
         body
     }
 
+
+
+    fn direct_registration_awaiting_play() -> OfflineSession {
+        let mut state = OfflineSession::default();
+        state.begin_direct_configuration().unwrap();
+        let registry = b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        direct_close_test_packet(&mut state, 7, registry);
+        direct_close_test_packet(&mut state, 3, &[]);
+        state.enter_play().unwrap();
+        state
+    }
+
+    #[test]
+    fn direct_early_registration_is_inert_and_ordinary_play_login_still_succeeds() {
+        let mut state = direct_registration_awaiting_play();
+        let register = b"\x12minecraft:registerlegacy:eag18-synthetic\0legacy:eag18-other\0test:example/path";
+        assert!(direct_close_test_packet(&mut state, 0x18, register).is_empty());
+        assert_eq!(state.phase, Phase::AwaitingPlayLogin);
+        assert!(state.play_entry().is_none());
+        assert!(state.take_scene_updates().is_empty());
+        let login = b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00";
+        assert!(direct_close_test_packet(&mut state, 0x31, login).is_empty());
+        assert_eq!(state.phase, Phase::Play);
+        assert!(state.play_entry().unwrap().position.is_none());
+        // Post-Login arbitrary custom handling remains the existing receipt-only
+        // behavior; we did not impose the early registration grammar on it.
+        assert!(direct_close_test_packet(&mut state, 0x18, b"\x0fminecraft:brand\x01X").is_empty());
+        assert!(direct_close_test_packet(&mut state, 0x18, b"\x12minecraft:register\0").is_empty());
+    }
+
+    #[test]
+    fn direct_early_registration_does_not_allow_arbitrary_or_malformed_payload_or_wisp() {
+        let register = b"\x12minecraft:registerlegacy:eag18-synthetic";
+        let mut java = direct_registration_awaiting_play();
+        // The framed step entry is the java/raw/Wisp lane, even with same phase.
+        assert_eq!(prepose_test_step(&mut java, 0x18, register),
+            Err(SessionError::Play(PlayError::UnsupportedPacket(0x18))));
+        let mut config = OfflineSession::default();
+        config.begin_direct_configuration().unwrap();
+        assert!(matches!(config.step_direct_packet(Packet { id: 0x18, payload: register.to_vec() }),
+            Err(SessionError::Configuration(_))));
+
+        for malformed in [
+            &b"\x12minecraft:register"[..],
+            &b"\x12minecraft:registerlegacy:eag18-one\0"[..],
+            &b"\x12minecraft:registerlegacy:eag18-one\0\0legacy:eag18-two"[..],
+            &b"\x12minecraft:registerlegacy:\0abc:y"[..],
+            &b"\x12minecraft:registerlegacy:eag18-\xff"[..],
+            &b"\x12minecraft:registerlegacy:eag18-A"[..],
+            &b"\x12minecraft:registerlegacy:eag18:a"[..],
+        ] {
+            let mut state = direct_registration_awaiting_play();
+            assert_eq!(state.step_direct_packet(Packet { id: 0x18, payload: malformed.to_vec() }),
+                Err(SessionError::PlayMetadata(PlayMetadataError::InvalidChannelRegistration)));
+            assert_eq!(state.phase, Phase::Stopped);
+            assert!(state.take_scene_updates().is_empty());
+        }
+        let mut unrelated = direct_registration_awaiting_play();
+        assert_eq!(
+            unrelated.step_direct_packet(Packet { id: 0x18, payload: b"\x0fminecraft:brand\x01X".to_vec() }),
+            Err(SessionError::Play(PlayError::UnsupportedPacket(0x18))),
+        );
+    }
 
     fn prepose_test_session() -> OfflineSession {
         let mut state = begin();
