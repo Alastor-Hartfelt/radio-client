@@ -20,6 +20,50 @@ pub const DIRT: u32 = 10;
 pub const VOID_AIR: u32 = 15_292;
 pub const CAVE_AIR: u32 = 15_293;
 
+/// Selected stock 26.2 oak door states: north-facing, left-hinged, unpowered.
+/// Remaining facings, hinges and powered states are intentionally unsupported.
+pub const OAK_DOOR_LOWER_CLOSED: u32 = 5_666;
+pub const OAK_DOOR_UPPER_CLOSED: u32 = 5_658;
+pub const OAK_DOOR_LOWER_OPEN: u32 = 5_664;
+pub const OAK_DOOR_UPPER_OPEN: u32 = 5_656;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OakDoorHalf {
+    Lower,
+    Upper,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OakDoorState {
+    pub half: OakDoorHalf,
+    pub open: bool,
+}
+
+impl OakDoorState {
+    /// Identify the counterpart without assuming it has arrived. Projection
+    /// never creates, moves, or changes the other half on its own.
+    pub const fn paired_raw_id(self) -> u32 {
+        match (self.half, self.open) {
+            (OakDoorHalf::Lower, false) => OAK_DOOR_UPPER_CLOSED,
+            (OakDoorHalf::Upper, false) => OAK_DOOR_LOWER_CLOSED,
+            (OakDoorHalf::Lower, true) => OAK_DOOR_UPPER_OPEN,
+            (OakDoorHalf::Upper, true) => OAK_DOOR_LOWER_OPEN,
+        }
+    }
+}
+
+pub const fn oak_door_state(raw_id: u32) -> Option<OakDoorState> {
+    use OakDoorHalf::{Lower, Upper};
+    let (half, open) = match raw_id {
+        OAK_DOOR_LOWER_CLOSED => (Lower, false),
+        OAK_DOOR_UPPER_CLOSED => (Upper, false),
+        OAK_DOOR_LOWER_OPEN => (Lower, true),
+        OAK_DOOR_UPPER_OPEN => (Upper, true),
+        _ => return None,
+    };
+    Some(OakDoorState { half, open })
+}
+
 /// Ordinary wool-carpet singleton states, not moss or multipart carpets.
 /// Pin: official-JAR-derived v0.262.2 block_behaviour.json, entries at
 /// lines 1450–1465 and shape 79. No glass, fluid, or fabric texture assets.
@@ -504,6 +548,28 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_oak_door_four_state_identity_and_pairing() {
+        use OakDoorHalf::{Lower, Upper};
+        let expected = [
+            (5656, Upper, true, 5664),
+            (5658, Upper, false, 5666),
+            (5664, Lower, true, 5656),
+            (5666, Lower, false, 5658),
+        ];
+        assert_eq!(
+            (0..BLOCK_STATE_ID_LIMIT).filter(|&raw| oak_door_state(raw).is_some()).collect::<Vec<_>>(),
+            expected.map(|(raw, ..)| raw),
+        );
+        for (raw, half, open, pair) in expected {
+            let state = oak_door_state(raw).unwrap();
+            assert_eq!(state, OakDoorState { half, open });
+            assert_eq!(state.paired_raw_id(), pair);
+            assert_eq!(oak_door_state(pair).unwrap().paired_raw_id(), raw);
+            assert_eq!(oak_door_state(raw | 0x8000), None);
+        }
+    }
 
     #[test]
     fn pure_water_levels_keep_source_and_falling_identity() {

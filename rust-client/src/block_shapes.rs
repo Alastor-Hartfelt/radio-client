@@ -23,7 +23,7 @@
 //! No assets copied; no context-dependent collision or weather simulated.
 
 use crate::block_registry::{
-    glass_kind, leaf_state, plant_kind, preview_block, water_state, wool_carpet_color, CarpetColor, FullTerrainMaterial, GlassKind, LeafKind, PlantKind, PreviewBlock, WaterState,
+    glass_kind, leaf_state, oak_door_state, plant_kind, preview_block, water_state, wool_carpet_color, CarpetColor, FullTerrainMaterial, GlassKind, LeafKind, PlantKind, PreviewBlock, WaterState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,6 +77,7 @@ pub enum ShapeMaterial {
     Leaves(LeafKind),
     Plant(PlantKind),
     SoulSand,
+    OakDoor,
     OakSlab,
     StoneSlab,
 }
@@ -131,6 +132,7 @@ impl BlockShape {
                     | ShapeMaterial::Leaves(_)
                     | ShapeMaterial::Plant(_)
                     | ShapeMaterial::SoulSand
+                    | ShapeMaterial::OakDoor
             )
     }
 
@@ -267,6 +269,24 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
             slab: None,
         });
     }
+    if let Some(door) = oak_door_state(state) {
+        // 26.2 block_behaviour.json verifies independent full-height outline
+        // and collision: west 3/16 (shape 196) when open, south 3/16 (197)
+        // when closed, for both halves. The proxy draws these same boards.
+        let bounds = if door.open {
+            Aabb { min: [0.0, 0.0, 0.0], max: [3.0 / 16.0, 1.0, 1.0] }
+        } else {
+            Aabb { min: [0.0, 0.0, 13.0 / 16.0], max: [1.0, 1.0, 1.0] }
+        };
+        return ShapeLookup::Solid(BlockShape {
+            bounds,
+            collision: Some(bounds),
+            visual: bounds,
+            material: ShapeMaterial::OakDoor,
+            occlusion: SolidOcclusion::PartialBlock,
+            slab: None,
+        });
+    }
     if state == 6_998 {
         return ShapeLookup::Solid(BlockShape {
             bounds: FULL,
@@ -369,6 +389,32 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oak_door_cuboids_match_verified_raw_outline_collision_and_projection() {
+        use crate::terrain_view::{
+            network_preview_voxel, unverified_raw_state, UNVERIFIED_STATE_TAG,
+        };
+        let open = Aabb::new([0., 0., 0.], [0.1875, 1., 1.]).unwrap();
+        let closed = Aabb::new([0., 0., 0.8125], [1., 1., 1.]).unwrap();
+        for (raw, expected) in [(5656, open), (5658, closed), (5664, open), (5666, closed)] {
+            let ShapeLookup::Solid(shape) = lookup_block_shape(raw) else { panic!("known oak door"); };
+            assert_eq!(shape.material, ShapeMaterial::OakDoor);
+            assert_eq!(shape.occlusion, SolidOcclusion::PartialBlock);
+            assert_eq!(shape.bounds, expected);
+            assert_eq!(shape.collision_bounds(), Some(expected));
+            assert_eq!(shape.visual_bounds(), expected);
+            assert!(shape.preserves_raw_state());
+            assert_eq!(network_preview_voxel(raw).unwrap().world_state(), raw);
+            assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | raw), None);
+        }
+        for raw in [5655, 5657, 5659, 5663, 5665, 5667, 5668, 5718] {
+            assert_eq!(lookup_block_shape(raw), ShapeLookup::Unverified);
+            assert_eq!(network_preview_voxel(raw), None);
+            assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | raw), Some(raw));
+        }
+    }
+
 
     #[test]
     fn static_plant_outline_does_not_turn_non_colliding_growth_into_a_solid() {
