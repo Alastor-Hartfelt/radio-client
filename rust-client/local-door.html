@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>Radio Client | Try a Door</title>
+  <style>
+    :root { color-scheme:dark; background:#0b1220; color:#edf5fc; font:1rem/1.5 system-ui,sans-serif; }
+    *, *::before, *::after { box-sizing:border-box; }
+    body { margin:0 auto; max-inline-size:72rem; padding:clamp(.85rem, 4vw, 2.5rem); }
+    header { margin-block-end:1.25rem; }
+    .tag { margin:0 0 .5rem; color:#77ddd7; font-size:.8rem; font-weight:750; letter-spacing:.13em; text-transform:uppercase; }
+    h1 { margin:0; font-size:clamp(1.9rem, 6vw, 3.25rem); line-height:1.12; }
+    p { margin:.55rem 0; }
+    .intro, #local-controls { color:#bdcde1; max-inline-size:65ch; }
+    .session { display:flex; align-items:center; flex-wrap:wrap; gap:.6rem 1rem; margin-block:1rem; }
+    #local-join { min-block-size:2.75rem; padding:.55rem 1rem; border:1px solid transparent; border-radius:.6rem; background:#77ddd7; color:#08212a; font:inherit; font-weight:750; cursor:pointer; }
+    #local-join:disabled { background:#233852; color:#d2ddef; cursor:default; }
+    #local-join:focus-visible, #game:focus-visible { outline:3px solid #fbd788; outline-offset:3px; }
+    #local-session-status { margin:0; color:#d5e4f3; }
+    #game { display:block; inline-size:100%; aspect-ratio:16/9; background:#131f32; border:1px solid #30465f; border-radius:.65rem; touch-action:none; }
+    kbd { padding:.04em .26em; border:1px solid #536987; border-radius:.24rem; font-size:.85em; }
+    @media (max-width:26rem) { #local-join { inline-size:100%; } }
+  </style>
+  <script type="module" src="./local-door.js"></script>
+</head>
+<body>
+  <header>
+    <p class="tag">Radio Client · Rust preview</p>
+    <h1>Try a Door</h1>
+    <p class="intro">Request one oak-door interaction in a local test world. This does not connect to an online server or use a Minecraft account.</p>
+  </header>
+  <main aria-label="Radio local door test">
+    <div class="session">
+      <button id="local-join" type="button" aria-controls="game" aria-describedby="local-session-status" disabled>Join local session</button>
+      <p id="local-session-status" role="status" aria-atomic="true" data-state="idle">Ready when the local test harness is running.</p>
+    </div>
+    <p id="status" data-state="idle" hidden></p>
+    <canvas id="game" tabindex="0" aria-label="Radio Client local door test world" aria-describedby="local-controls">
+      This door test requires a browser with WebGL2.
+    </canvas>
+    <p id="local-controls">Focus the world and drag to aim. Right-click the closed door once. After the server opens it, press <kbd>W</kbd> again to walk through.</p>
+    <noscript>JavaScript is required to start the local session.</noscript>
+  </main>
+</body>
+</html>
