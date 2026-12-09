@@ -5221,6 +5221,109 @@ mod tests {
         assert_eq!(state.swap_fixture_hotbar(9, 0), Err(SessionError::FixtureInventoryReadonly));
     }
 
+    fn local_preview_inventory_session() -> OfflineSession {
+        let mut state = OfflineSession::default();
+        state.arm_local_preview_inventory().unwrap();
+        assert_eq!(state.arm_local_preview_inventory(), Err(SessionError::FixtureInventoryReadonly));
+        state.arm_fixture_system_chat().unwrap();
+        state.begin_direct_configuration().unwrap();
+        let dimension = b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        direct_close_test_packet(&mut state, 7, dimension);
+        direct_close_test_packet(&mut state, 3, &[]);
+        state.enter_play().unwrap();
+        let login = b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00";
+        direct_close_test_packet(&mut state, play::CLIENTBOUND_LOGIN, login);
+        direct_close_test_packet(&mut state, play::CLIENTBOUND_POSITION, &[0; 61]);
+        assert_eq!(state.arm_local_preview_inventory(), Err(SessionError::WrongPhase));
+        state
+    }
+
+    fn local_preview_menu_full(revision: u8) -> Vec<u8> {
+        let mut full = vec![0, revision, 46];
+        full.extend([0; 36]);
+        full.extend([1, 0xb7, 7, 0, 0]);
+        full.extend([0; 10]);
+        full
+    }
+
+    #[test]
+    fn local_preview_inventory_requires_fresh_full_and_selection_after_invalid_receipts() {
+        use inventory_wire::{CLIENTBOUND_CONTAINER_CONTENT as FULL, CLIENTBOUND_CONTAINER_SLOT as SLOT,
+            CLIENTBOUND_CURSOR_ITEM as CURSOR, CLIENTBOUND_HELD_SLOT as HELD};
+        let mut state = local_preview_inventory_session();
+        assert_eq!(state.local_preview_inventory_view(), None);
+        let snapshot = local_preview_menu_full(1);
+        assert!(direct_close_test_packet(&mut state, FULL, &snapshot).is_empty());
+        assert_eq!(state.local_preview_inventory_view(), None);
+        assert!(direct_close_test_packet(&mut state, HELD, &[0]).is_empty());
+        let view = state.local_preview_inventory_view().unwrap();
+        assert_eq!((view.selected_hotbar, view.hotbar[0].count), (Some(0), 1));
+        for (id, invalid) in [
+            (CURSOR, &[1, 1, 1, 0, 1][..]), // unsupported lengthless component addition
+            (FULL, &[0, 1, 46, 0]), // unambiguously truncated menu
+            (HELD, &[9]), // not a stock selected hotbar index
+            (SLOT, &[0, 2, 0, 46, 0]), // full player menu ends at index 45
+        ] {
+            assert!(direct_close_test_packet(&mut state, id, invalid).is_empty());
+            assert_eq!(state.local_preview_inventory_view(), None);
+            assert_eq!(state.readonly_inventory_view(), None);
+            assert_eq!(state.phase, Phase::Play);
+            assert!(direct_close_test_packet(&mut state, SLOT, &[0, 2, 0, 36, 0]).is_empty());
+            assert!(direct_close_test_packet(&mut state, HELD, &[0]).is_empty());
+            assert_eq!(state.local_preview_inventory_view(), None);
+            assert!(direct_close_test_packet(&mut state, FULL, &snapshot).is_empty());
+            assert_eq!(state.local_preview_inventory_view(), Some(view));
+        }
+        let motion = state.encode_and_record_movement(Movement {
+            change: MovementChange::PositionRotation([0.0, 0.0, 0.125],
+                play::Rotation { yaw: 0.0, pitch: 0.0 }),
+            on_ground: true,
+            horizontal_collision: false,
+        }).unwrap();
+        assert!(!motion.is_empty());
+        let token = (-7_i64).to_be_bytes();
+        assert!(!direct_close_test_packet(&mut state, play_updates::CLIENTBOUND_KEEP_ALIVE, &token).is_empty());
+        assert!(state.select_hotbar(1).unwrap().is_empty());
+        assert_eq!(state.swap_fixture_hotbar(9, 0), Err(SessionError::FixtureInventoryReadonly));
+        assert_eq!(state.fill_fixture_recipe(), Err(SessionError::FixtureInventoryReadonly));
+        assert_eq!(state.local_preview_inventory_view(), Some(view));
+    }
+
+    #[test]
+    fn local_preview_inventory_never_reuses_foreign_world_or_unrelated_failure_state() {
+        use inventory_wire::{CLIENTBOUND_CONTAINER_CONTENT as FULL, CLIENTBOUND_HELD_SLOT as HELD};
+        let mut state = local_preview_inventory_session();
+        let snapshot = local_preview_menu_full(9);
+        let observe_full = |state: &mut OfflineSession| {
+            direct_close_test_packet(state, HELD, &[0]);
+            direct_close_test_packet(state, FULL, &snapshot);
+            assert!(state.local_preview_inventory_view().is_some());
+        };
+        observe_full(&mut state);
+        assert!(direct_close_test_packet(&mut state, FULL, &[2, 0, 0, 0]).is_empty());
+        assert!(state.local_preview_inventory_view().is_none());
+        direct_close_test_packet(&mut state, FULL, &snapshot);
+        assert!(state.local_preview_inventory_view().is_none(), "foreign menu reset the old selected slot too");
+        observe_full(&mut state);
+        let mut respawn = respawn_test_spawn(0, "minecraft:overworld");
+        respawn.push(0);
+        direct_close_test_packet(&mut state, play::CLIENTBOUND_RESPAWN, &respawn);
+        assert!(state.local_preview_inventory_view().is_none());
+        observe_full(&mut state);
+        state.finish_play_input().unwrap();
+        assert!(state.local_preview_inventory_view().is_none());
+        assert!(state.select_hotbar(0).unwrap().is_empty());
+
+        let mut state = local_preview_inventory_session();
+        observe_full(&mut state);
+        assert!(state.step_direct_packet(Packet {
+            id: system_chat_wire::ACTION_BAR_ID,
+            payload: vec![8, 0, 2, b'f'], // unrelated packet truncation remains fatal
+        }).is_err());
+        assert_eq!(state.phase, Phase::Stopped);
+        assert!(state.local_preview_inventory_view().is_none());
+    }
+
     #[test]
     fn fixture_chat_is_bounded_committed_inbound_only_and_ephemeral() {
         fn receive(s: &mut OfflineSession, id: i32, payload: &[u8]) -> Result<Vec<u8>, SessionError> {
