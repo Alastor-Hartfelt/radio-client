@@ -117,6 +117,8 @@ struct LiveProbe {
     hurt_observed: bool,
     sidebar_probe: bool,
     pickup_probe: bool,
+    head_yaw_probe: bool,
+    head_yaw_observed: bool,
     sidebar_observed: bool,
     sidebar_panel: Option<ScoreboardPanel>,
     sidebar_revision: Option<u64>,
@@ -147,6 +149,8 @@ impl LiveProbe {
             hurt_observed: false,
             sidebar_probe: false,
             pickup_probe: false,
+            head_yaw_probe: false,
+            head_yaw_observed: false,
             sidebar_observed: false,
             sidebar_panel: None,
             sidebar_revision: None,
@@ -264,6 +268,7 @@ impl Probe {
         self.engine.session_mut().disconnect_fixture_craft();
         self.engine.session_mut().disconnect_fixture_sidebar();
         self.engine.session_mut().disconnect_fixture_pickup();
+        self.engine.session_mut().disconnect_fixture_head_yaw();
         self.engine.session_mut().discard_combat_observations();
         if let Transport::Wisp { stream, .. } = &mut self.transport {
             if stream.state() == WispState::Open {
@@ -540,10 +545,12 @@ impl Probe {
             return Ok(());
         };
         let updates = self.engine.session_mut().take_scene_updates();
-        let reset_pickup = live.pickup_probe && updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
+        let reset_entity_visuals = (live.pickup_probe || live.head_yaw_probe)
+            && updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
         {
             let mut display = live.terrain.borrow_mut();
-            if reset_pickup {
+            if reset_entity_visuals {
+                live.head_yaw_observed = false;
                 if let Some(visual) = display.visual_entities.as_mut() {
                     visual.reset();
                 }
@@ -600,6 +607,25 @@ impl Probe {
                             display.visual_update_ms = now;
                         }
                     }
+                }
+            }
+
+            if live.head_yaw_probe && live.started {
+                let notices = self.engine.session_mut().take_fixture_head_yaw();
+                let mut changed = false;
+                for (lifetime, yaw) in notices {
+                    if !browser::entity_proxy_is_submitted(&display.entities, lifetime.id) {
+                        continue;
+                    }
+                    if let Some(visual) = display.visual_entities.as_mut() {
+                        changed |= visual.observe_head_yaw(lifetime, yaw)
+                            .map_err(|_| JsValue::from_str("invalid head yaw presentation"))?;
+                    }
+                }
+                if changed {
+                    display.scene_stamp.bump(SceneLayer::Entities);
+                    display.revision = display.revision.wrapping_add(1);
+                    live.head_yaw_observed = true;
                 }
             }
 
@@ -1214,6 +1240,21 @@ pub fn probe_eagler_local_pickup(url: &str, username: &str) -> Result<Promise, J
     )
 }
 
+/// Render only the head of an eligible tracked proxy from a synthetic
+/// server's absolute Rotate Head notice; body pose and camera are unaffected.
+#[wasm_bindgen]
+pub fn probe_eagler_local_head_yaw(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            entity_visual_probe: true,
+            head_yaw_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]
@@ -1243,6 +1284,7 @@ struct DirectFixtureOptions {
     hurt_probe: bool,
     sidebar_probe: bool,
     pickup_probe: bool,
+    head_yaw_probe: bool,
     projection_policy: ProjectionPolicy,
 }
 
@@ -1273,6 +1315,10 @@ fn local_direct_live(
         session.session_mut().arm_fixture_pickup()
             .map_err(|_| JsValue::from_str("could not arm fixture pickup"))?;
     }
+    if options.head_yaw_probe {
+        session.session_mut().arm_fixture_head_yaw()
+            .map_err(|_| JsValue::from_str("could not arm the fixture head yaw"))?;
+    }
     let first = session
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
@@ -1286,6 +1332,7 @@ fn local_direct_live(
     live.entity_visual_probe = options.entity_visual_probe;
     live.sidebar_probe = options.sidebar_probe;
     live.pickup_probe = options.pickup_probe;
+    live.head_yaw_probe = options.head_yaw_probe;
     live.terrain.borrow_mut().pickup_probe = options.pickup_probe;
     if live.entity_visual_probe {
         live.terrain.borrow_mut().visual_entities = Some(EntityVisual::default());
@@ -1435,7 +1482,7 @@ fn start_probe(
                 } else if live.pickup_probe {
                     live.terrain.borrow().pickup_rendered
                 } else {
-                    live.last_motion.is_some() || live.hurt_observed
+                    live.last_motion.is_some() || live.hurt_observed || live.head_yaw_observed
                 }
             });
             let result = if let Engine::Direct(direct) = &mut state.engine {
