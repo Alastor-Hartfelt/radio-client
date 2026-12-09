@@ -23,7 +23,7 @@
 //! No assets copied; no context-dependent collision or weather simulated.
 
 use crate::block_registry::{
-    preview_block, wool_carpet_color, CarpetColor, FullTerrainMaterial, PreviewBlock,
+    glass_kind, preview_block, wool_carpet_color, CarpetColor, FullTerrainMaterial, GlassKind, PreviewBlock,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +73,7 @@ pub enum ShapeMaterial {
     DirtPath,
     SnowLayer,
     WoolCarpet(CarpetColor),
+    Glass(GlassKind),
     SoulSand,
     OakSlab,
     StoneSlab,
@@ -84,6 +85,8 @@ pub enum SolidOcclusion {
     FullBlock,
     /// Opaque solid part, but the entire cell must not be treated as occluded.
     PartialBlock,
+    /// Full physical cell, but it must not hide geometry behind the proxy.
+    NonOpaque,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +125,7 @@ impl BlockShape {
                     | ShapeMaterial::DirtPath
                     | ShapeMaterial::SnowLayer
                     | ShapeMaterial::WoolCarpet(_)
+                    | ShapeMaterial::Glass(_)
                     | ShapeMaterial::SoulSand
             )
     }
@@ -202,6 +206,19 @@ fn full_width_height(height: u8) -> Aabb {
 
 /// Resolve a raw Java 26.2 state ID, not the renderer's local material IDs.
 pub fn lookup_block_shape(state: u32) -> ShapeLookup {
+    if let Some(kind) = glass_kind(state) {
+        // Pinned 26.2 behavior rows 1013, 1212–1227, 1938 verify full
+        // outline and collision; client models independently inherit cube_all.
+        // Physical solidity does not imply optical opacity or light behavior.
+        return ShapeLookup::Solid(BlockShape {
+            bounds: FULL,
+            collision: Some(FULL),
+            visual: FULL,
+            material: ShapeMaterial::Glass(kind),
+            occlusion: SolidOcclusion::NonOpaque,
+            slab: None,
+        });
+    }
     if state == 6_998 {
         return ShapeLookup::Solid(BlockShape {
             bounds: FULL,
@@ -304,6 +321,27 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_glass_singletons_are_full_for_collision_and_target_but_non_opaque() {
+        use crate::terrain_view::network_preview_voxel;
+        assert_eq!(glass_kind(562), Some(GlassKind::Clear));
+        assert_eq!(glass_kind(27_161), Some(GlassKind::Tinted));
+        assert_eq!(glass_kind(7_109), Some(GlassKind::Stained(CarpetColor::Blue)));
+        assert_eq!(glass_kind(7_112), Some(GlassKind::Stained(CarpetColor::Red)));
+        for raw in [562, 27_161].into_iter().chain(7_098..=7_113) {
+            let ShapeLookup::Solid(shape) = lookup_block_shape(raw) else { panic!("missing {raw}") };
+            assert_eq!(shape.bounds, FULL);
+            assert_eq!(shape.collision_bounds(), Some(FULL));
+            assert_eq!(shape.visual_bounds(), FULL);
+            assert_eq!(shape.occlusion, SolidOcclusion::NonOpaque);
+            assert_eq!(network_preview_voxel(raw).unwrap().world_state(), raw);
+        }
+        for raw in [86, 101, 8_300, 8_331, 11_460, 11_971, 7_097, 7_114] {
+            assert!(glass_kind(raw).is_none());
+            assert_eq!(network_preview_voxel(raw), None);
+        }
+    }
 
     #[test]
     fn all_wool_carpets_keep_exact_thin_bounds_without_claiming_neighbors() {

@@ -75,6 +75,25 @@ pub const fn wool_carpet_color(id: u32) -> Option<CarpetColor> {
     }
 }
 
+/// Verified singleton cube glasses. Connected panes and waterlogged states
+/// do not share this shape. Color names match the ordinary dye order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlassKind {
+    Clear,
+    Tinted,
+    Stained(CarpetColor),
+}
+
+pub const fn glass_kind(raw: u32) -> Option<GlassKind> {
+    match raw {
+        562 => Some(GlassKind::Clear),
+        27_161 => Some(GlassKind::Tinted),
+        // Official 26.2 behavior rows 1212–1227 (distinct from carpets).
+        7_098..=7_113 => Some(GlassKind::Stained(WOOL_CARPET_COLORS[(raw - 7_098) as usize])),
+        _ => None,
+    }
+}
+
 impl CarpetColor {
     /// Original untextured proxy swatch, not the game's texture.
     pub const fn preview_rgb(self) -> [f32; 3] {
