@@ -654,6 +654,12 @@ pub(crate) struct VerifiedMiningHand {
     pub damage: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VerifiedMiningSlotReceipt {
+    pub hand: VerifiedMiningHand,
+    pub revision: i32,
+}
+
 #[derive(Default)]
 pub(crate) struct ReadonlyInventory {
     snapshot: Option<ReadonlySnapshot>,
@@ -746,6 +752,31 @@ impl ReadonlyInventory {
     /// Parse the entire packet before touching the retained snapshot, then
     /// validate revision, indices and memory budget before any replacement.
     pub(crate) fn observe(&mut self, id: i32, fields: &[u8]) -> Result<(), ReadonlyInventoryError> {
+        self.observe_applied_slot(id, fields).map(|_| ())
+    }
+
+    /// Fences new wear only on a successfully applied Set Container Slot
+    /// for the explicit current hand. Other authoritative packet families
+    /// and same-revision echoes may update the view but never provide this
+    /// routine stock receipt.
+    pub(crate) fn observe_for_mining(
+        &mut self,
+        id: i32,
+        fields: &[u8],
+    ) -> Result<Option<VerifiedMiningSlotReceipt>, ReadonlyInventoryError> {
+        let applied = self.observe_applied_slot(id, fields)?;
+        Ok(applied.and_then(|(index, revision)| {
+            let hand = self.verified_mining_hand()?;
+            (index == PLAYER_MENU_HOTBAR_START + usize::from(hand.selected))
+                .then_some(VerifiedMiningSlotReceipt { hand, revision })
+        }))
+    }
+
+    fn observe_applied_slot(
+        &mut self,
+        id: i32,
+        fields: &[u8],
+    ) -> Result<Option<(usize, i32)>, ReadonlyInventoryError> {
         let outcome = self.observe_validated(id, fields);
         if outcome.is_err() {
             self.hand_snapshot_current = false;
@@ -754,7 +785,11 @@ impl ReadonlyInventory {
         outcome
     }
 
-    fn observe_validated(&mut self, id: i32, fields: &[u8]) -> Result<(), ReadonlyInventoryError> {
+    fn observe_validated(
+        &mut self,
+        id: i32,
+        fields: &[u8],
+    ) -> Result<Option<(usize, i32)>, ReadonlyInventoryError> {
         use ReadonlyInventoryError::*;
         match decode_readonly(id, fields)? {
             ReadonlyUpdate::Full {
@@ -769,7 +804,7 @@ impl ReadonlyInventory {
                 validate_readonly_revision(None, revision)?;
                 if menu != 0 {
                     self.clear();
-                    return Ok(());
+                    return Ok(None);
                 }
                 validate_readonly_revision(self.snapshot.as_ref().map(|s| s.revision), revision)?;
                 let bytes = slots.iter().flatten().map(|s| s.wire.len()).sum::<usize>()
@@ -800,7 +835,7 @@ impl ReadonlyInventory {
                 validate_readonly_revision(None, revision)?;
                 if menu != 0 {
                     self.clear();
-                    return Ok(());
+                    return Ok(None);
                 }
                 let index = usize::try_from(slot)
                     .ok()
@@ -809,7 +844,9 @@ impl ReadonlyInventory {
                 if let Some(snapshot) = self.snapshot.as_mut() {
                     validate_readonly_revision(Some(snapshot.revision), revision)?;
                     replace_readonly_stack(&mut snapshot.slots[index], &mut snapshot.bytes, stack)?;
+                    let advanced = revision != snapshot.revision;
                     snapshot.revision = revision;
+                    return Ok(advanced.then_some((index, revision)));
                 }
             }
             ReadonlyUpdate::Cursor(stack) => {
@@ -835,7 +872,7 @@ impl ReadonlyInventory {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -999,6 +1036,38 @@ mod tests {
         inv.observe(CLIENTBOUND_CONTAINER_SLOT, &slot_packet(6, 36, worn)).unwrap();
         assert_eq!(inv.verified_mining_hand(), None); // partial update can't restore authorization
         inv.clear();
+        assert_eq!(inv.verified_mining_hand(), None);
+    }
+
+    #[test]
+    fn readonly_mining_receipt_fences_only_the_applied_selected_container_slot() {
+        use VerifiedMiningTool::StonePickaxe;
+        let mut inv = ReadonlyInventory::default();
+        let mut full = vec![0, 1, 46];
+        full.extend([0; 36]);
+        full.extend([1, 0xb7, 7, 0, 0]);
+        full.extend([0; 10]);
+        let selected_delta = [0, 3, 0, 36, 1, 0xb7, 7, 1, 0, 3, 1];
+        assert_eq!(inv.observe_for_mining(CLIENTBOUND_HELD_SLOT, &[0]), Ok(None));
+        assert_eq!(inv.observe_for_mining(CLIENTBOUND_CONTAINER_SLOT, &selected_delta), Ok(None));
+        assert_eq!(inv.observe_for_mining(CLIENTBOUND_CONTAINER_CONTENT, &full), Ok(None));
+        let other_slot = [0, 2, 0, 37, 0];
+        assert_eq!(inv.observe_for_mining(CLIENTBOUND_CONTAINER_SLOT, &other_slot), Ok(None));
+        assert_eq!(inv.observe_for_mining(CLIENTBOUND_PLAYER_INVENTORY, &[0, 1, 0xb7, 7, 1, 0, 3, 2]), Ok(None));
+        assert_eq!(inv.verified_mining_hand().unwrap().damage, 2);
+        assert_eq!(
+            inv.observe_for_mining(CLIENTBOUND_CONTAINER_SLOT, &selected_delta),
+            Ok(Some(VerifiedMiningSlotReceipt {
+                hand: VerifiedMiningHand { selected: 0, tool: StonePickaxe, damage: 1 },
+                revision: 3,
+            })),
+        );
+        assert_eq!(inv.observe_for_mining(CLIENTBOUND_CONTAINER_SLOT, &selected_delta), Ok(None));
+        let stale = [0, 1, 0, 36, 0];
+        assert_eq!(
+            inv.observe_for_mining(CLIENTBOUND_CONTAINER_SLOT, &stale),
+            Err(ReadonlyInventoryError::InvalidRevision),
+        );
         assert_eq!(inv.verified_mining_hand(), None);
     }
 
