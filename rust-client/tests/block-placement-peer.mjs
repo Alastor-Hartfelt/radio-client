@@ -127,3 +127,101 @@ export function createBlockPlacementPeer({ send }) {
     },
   });
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { test } = await import('node:test');
+  const hex = value => Buffer.from(value.replaceAll(' ', ''), 'hex');
+  const opening = [
+    '0102000100050001030805526164696f04746573740000', '0405526164696f000000000000', '08',
+    '0005656e5f75730800017f01000000', '0700', '0580000025', '03', '00ac02',
+    '1f40200000000000003ff00000000000004028000000000000433400000000000000',
+  ].map(hex);
+  const first = hex('42 00 0000020000007002 03 00000000 3f1eb852 3f800000 00 00 01');
+  const second = hex('42 00 0000020000008002 03 00000000 3f1eb852 3f800000 00 00 02');
+  const swing = hex('3f 00');
+
+  function start() {
+    const sent = [];
+    const peer = createBlockPlacementPeer({ send: body => sent.push(body) });
+    for (const body of opening) peer.receive(body, true);
+    const chunk = sent.at(-3);
+    peer.receive(hex('0b 40800000'), true);
+    const heartbeat = sent.at(-1);
+    assert.equal(heartbeat[0], 0x2c);
+    peer.receive(Buffer.concat([hex('1c'), heartbeat.subarray(1)]), true);
+    return { peer, sent, chunk };
+  }
+
+  test('the wire terrain contains stone at the aimed cell and resident air in both adjacent cells', () => {
+    const { chunk } = start();
+    assert.equal(chunk[0], 0x2d);
+    const storage = chunk.length - 7 - 2 - 2048;
+    const palette = [...chunk.subarray(storage - 3, storage)];
+    assert.deepEqual(palette, [0, 9, 1]);
+    const get = ([x, y, z]) => {
+      const word = chunk.readBigUInt64BE(storage + (y * 16 + z) * 8);
+      return palette[Number((word >> BigInt(x * 4)) & 15n)];
+    };
+    assert.equal(get(fixture.wall), fixture.placedStateId);
+    assert.equal(get(fixture.placed), 0);
+    assert.equal(get(fixture.rejected), 0);
+    assert.ok(fixture.spawn[2] - 0.3 > fixture.rejected[2] + 1);
+  });
+
+  test('one raw placement and swing stay pending until explicit server update, correction and ACK', () => {
+    const { peer, sent } = start();
+    assert.throws(() => peer.receive(first, true), /authoritative held item/);
+    peer.offerHeldItem();
+    const inventory = sent.at(-1);
+    assert.deepEqual(inventory.subarray(0, 4), hex('12 00 01 2e'));
+    assert.deepEqual(inventory.subarray(4, 40), Buffer.alloc(36));
+    assert.deepEqual(inventory.subarray(40, 44), hex('02 01 00 00'));
+    assert.deepEqual(inventory.subarray(44), Buffer.alloc(10));
+    const before = sent.length;
+    peer.receive(first, true);
+    assert.equal(peer.pendingPlacement, 1);
+    assert.equal(peer.placements.length, 1);
+    assert.deepEqual(peer.placements[0].target, fixture.wall);
+    assert.deepEqual(peer.placements[0].destination, fixture.placed);
+    assert.throws(() => peer.receive(first, true), /duplicate or unexpected/);
+    assert.throws(() => peer.acceptPlacement(), /complete fixture placement/);
+    peer.receive(swing, true);
+    assert.throws(() => peer.receive(swing, true), /one following swing/);
+    assert.equal(sent.length, before, 'receipt must not speculate or ACK');
+    assert.deepEqual(peer.authority, { heldCount: 2, revision: 1, placed: null, acknowledged: 0 });
+
+    peer.acceptPlacement();
+    assert.deepEqual(sent.slice(-3), [
+      hex('08 0000020000008002 01'), hex('14 00 02 00 24 01 01 00 00'), hex('04 01'),
+    ]);
+    assert.equal(peer.pendingPlacement, null);
+    assert.deepEqual(peer.authority, { heldCount: 1, revision: 2, placed: [8, 2, 8], acknowledged: 1 });
+
+    peer.receive(second, true);
+    peer.receive(swing, true);
+    assert.equal(peer.swings, 2);
+    assert.deepEqual(peer.placements[1].destination, fixture.rejected);
+    const beforeReject = sent.length;
+    peer.rejectPlacement();
+    assert.deepEqual(sent.slice(beforeReject), [hex('04 02')]);
+    assert.deepEqual(peer.authority, { heldCount: 1, revision: 2, placed: [8, 2, 8], acknowledged: 2 });
+    peer.observeClose(1000);
+  });
+
+  test('wrong hit fields and coalesced or repeated messages do not establish authority', () => {
+    const { peer } = start();
+    peer.offerHeldItem();
+    assert.throws(() => peer.receive(Buffer.concat([first, swing]), true), /one unframed/);
+    assert.throws(() => peer.receive(second, true), /exact clicked block/);
+    const wrongSequence = Buffer.from(first);
+    wrongSequence[25] = 2;
+    assert.throws(() => peer.receive(wrongSequence, true), /consecutive sequence/);
+    const wrongHit = Buffer.from(first);
+    wrongHit.writeFloatBE(NaN, 19);
+    assert.throws(() => peer.receive(wrongHit, true), /normalized wall hit/);
+    assert.throws(() => peer.receive(swing, true), /one following swing/);
+    assert.equal(peer.pendingPlacement, null);
+    assert.equal(peer.placements.length, 0);
+    assert.equal(peer.authority.placed, null);
+  });
+}
