@@ -14,6 +14,8 @@ import {
 
 const host = '127.0.0.1';
 const soul = process.argv.includes('--soul-sand');
+const sameTick = process.argv.includes('--same-tick');
+assert.ok(!soul || !sameTick, 'the one-tick drop requires the shallower wool floor');
 const routes = soul ? ['/soul-ray', '/soul-floor'] : ['/carpet-ray', '/carpet-floor'];
 const red = soul ? 6998 : 12910, blue = soul ? 6999 : 12907;
 const top = soul ? 14 / 16 : 1 / 16, eye = 1.62;
@@ -205,6 +207,28 @@ try {
       return request.abort();
     });
     await page.goto(origin);
+    if (sameTick && route === routes[1]) await page.evaluate(() => {
+      // Keep real Chromium frames, focus, Wasm and socket delivery. Override
+      // only the monotonic clock supplied to the vertical sampler, so the
+      // regression does not depend on host frame jitter.
+      const native = window.requestAnimationFrame.bind(window);
+      const clock = globalThis.carpetClock = {
+        manual: false, pause: false, amount: 0, time: 0, pending: null,
+      };
+      window.requestAnimationFrame = callback => {
+        const run = actual => {
+          if (clock.pause) { native(run); return; }
+          if (clock.manual) clock.time += clock.amount;
+          else clock.time = actual;
+          clock.amount = 0;
+          const done = clock.pending;
+          clock.pending = null;
+          callback(clock.time);
+          done?.();
+        };
+        return native(run);
+      };
+    });
     await page.evaluate(async ({ endpoint, username, floor }) => {
       const wasm = await import('/pkg/radio_rust_web.js');
       await wasm.default();
@@ -280,15 +304,58 @@ try {
 
   const floor = await open(routes[1]);
   await floor.canvas.focus();
+  if (sameTick) await floor.page.evaluate(() => { carpetClock.manual = true; });
   const index = floor.peer.movement.length;
   await aim(floor, { position: [10.5, soul ? 2.3 : 1.4, 11.5], yaw: 180, pitch: 0 }, false);
   const landed = (start, y) => floor.peer.movement.slice(start).find(pose =>
     pose.onGround && Math.abs(pose.x - 10.5) < 0.001 && Math.abs(pose.z - 11.5) < 0.001 &&
     Math.abs(pose.y - y) < 0.0003);
+  const step = ms => bounded(floor.page.evaluate(ms => new Promise(resolve => {
+    carpetClock.amount = ms;
+    carpetClock.pending = resolve;
+    carpetClock.pause = false;
+  }), ms), 'manual Chromium frame never reached the renderer');
+  if (sameTick) {
+    await until(async () => (await floor.canvas.getAttribute('data-camera'))?.startsWith('10.500,3.020'),
+      'authoritative drop anchor did not reach the camera before sampled ticks');
+    // At 1.4 feet Y, three 50ms ticks land on the carpet. The final frame
+    // leaves a 39ms remainder, so another tick can occur just 11ms later.
+    await step(50);
+    await step(50);
+    await step(89);
+  }
   const onCarpet = await until(() => landed(index, 1 + top), 'feet never rested on the exact fixture floor');
   const removalMarker = floor.peer.movement.length;
-  await remesh(floor, () => floor.peer.removeCarpet());
+  if (sameTick) {
+    const before = await floor.canvas.evaluate(canvas => [
+      Number(canvas.dataset.terrainRemeshSerial), Number(canvas.dataset.terrainColumnBuilds),
+    ]);
+    await floor.page.evaluate(() => { carpetClock.pause = true; });
+    floor.peer.removeCarpet();
+    floor.peer.keepAlive();
+    await until(() => floor.peer.keepAliveReplies === 2, 'floor removal heartbeat fence missing');
+    // The old and new wire poses are both grounded. This succeeds only if
+    // the client sends the 1/16 drop despite the usual 45ms movement throttle.
+    await step(11);
+    const settled = await floor.canvas.evaluate(canvas => ({
+      camera: canvas.dataset.camera, grounded: canvas.dataset.grounded,
+      mesh: [Number(canvas.dataset.terrainRemeshSerial), Number(canvas.dataset.terrainColumnBuilds),
+        canvas.dataset.terrainRemeshedColumns],
+      focused: document.hasFocus() && document.activeElement === canvas,
+    }));
+    assert.equal(settled.focused, true, 'test must not confuse a focus pause for missing wire');
+    assert.equal(settled.grounded, 'true');
+    assert.match(settled.camera, /^10\.500,2\.620,/);
+    assert.deepEqual(settled.mesh, [before[0] + 1, before[1] + 1, '0,0']);
+  } else {
+    await remesh(floor, () => floor.peer.removeCarpet());
+  }
   const onGrass = await until(() => landed(removalMarker, 1), 'authoritative floor removal did not drop the feet to grass');
+  if (sameTick) {
+    floor.peer.keepAlive();
+    await until(() => floor.peer.keepAliveReplies === 3, 'post-landing heartbeat fence missing');
+    assert.deepEqual(floor.peer.movement.slice(removalMarker), [onGrass], 'one final grounded pose only');
+  }
   assert.equal(floor.peer.teleportAcks, 1, 'removal and gravity, not a second teleport, changed feet height');
   assert.ok(Math.abs(onCarpet.y - onGrass.y - top) < 0.0005);
   await close(floor);
