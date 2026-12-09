@@ -99,6 +99,7 @@ struct LiveProbe {
     gpu: Option<LiveGpuHooks>,
     inventory_probe: bool,
     jump_probe: bool,
+    touch_probe: bool,
     projection_policy: ProjectionPolicy,
     inventory_armed: bool,
     swap_control: Option<InventorySwapControl>,
@@ -117,6 +118,7 @@ impl LiveProbe {
             gpu: None,
             inventory_probe: false,
             jump_probe: false,
+            touch_probe: false,
             projection_policy: ProjectionPolicy::VerifiedOnly,
             inventory_armed: false,
             swap_control: None,
@@ -272,13 +274,15 @@ impl Probe {
         camera: Camera,
         collided: bool,
         on_ground: bool,
+        force: bool,
     ) -> Result<(), JsValue> {
         let Some(live) = self.live.as_mut() else {
             return Ok(());
         };
         if self.done
             || !live.started
-            || (live.last_motion_ground == Some(on_ground)
+            || (!force
+                && live.last_motion_ground == Some(on_ground)
                 && live
                     .last_motion
                     .is_some_and(|last| time - last < if live.jump_probe { 45.0 } else { 95.0 }))
@@ -526,12 +530,13 @@ impl Probe {
             browser::start_live_fixture(
                 live.gpu.take(),
                 live.jump_probe,
+                live.touch_probe,
                 Rc::clone(&live.terrain),
                 camera,
-                Box::new(move |time, camera, collided, grounded| {
+                Box::new(move |time, camera, collided, grounded, force| {
                     if let Some(state) = weak.upgrade() {
                         let mut state = state.borrow_mut();
-                        if let Err(e) = state.send_motion(time, camera, collided, grounded) {
+                        if let Err(e) = state.send_motion(time, camera, collided, grounded, force) {
                             state.settle(Err(e));
                         }
                     }
@@ -852,6 +857,21 @@ pub fn probe_eagler_local_jump(url: &str, username: &str) -> Result<Promise, JsV
     )
 }
 
+/// Opt in to trusted touch controls in a synthetic direct Play fixture.
+/// Ordinary previews do not mount the touch surface.
+#[wasm_bindgen]
+pub fn probe_eagler_local_touch(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            jump_probe: true,
+            touch_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]
@@ -874,6 +894,7 @@ struct DirectFixtureOptions {
     gpu: Option<LiveGpuHooks>,
     inventory_probe: bool,
     jump_probe: bool,
+    touch_probe: bool,
     projection_policy: ProjectionPolicy,
 }
 
@@ -897,6 +918,7 @@ fn local_direct_live(
     live.gpu = options.gpu;
     live.inventory_probe = options.inventory_probe;
     live.jump_probe = options.jump_probe;
+    live.touch_probe = options.touch_probe;
     live.projection_policy = options.projection_policy;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
     let socket = WebSocket::new(url)?;

@@ -6,6 +6,7 @@ use web_sys::{
 };
 
 use crate::{
+    browser_touch::TouchControls,
     camera::Camera,
     entity_cache::EntitySnapshot,
     entity_mesh::{
@@ -449,7 +450,7 @@ pub(crate) enum ActionTarget {
     Entity(EntityHit),
 }
 type ActionHook = Box<dyn FnMut(ActionTarget, FixtureAction)>;
-type MotionHook = Box<dyn FnMut(f64, Camera, bool, bool)>;
+type MotionHook = Box<dyn FnMut(f64, Camera, bool, bool, bool)>;
 
 enum TerrainPreview {
     Captured(World),
@@ -457,6 +458,7 @@ enum TerrainPreview {
         state: Rc<RefCell<LiveTerrain>>,
         motion: MotionHook,
         vertical: Option<FixtureVertical>,
+        touch_enabled: bool,
         action: ActionHook,
         select: SelectionHook,
     },
@@ -486,6 +488,16 @@ pub(crate) fn camera_from_spawn(spawn: [f64; 3], yaw: f32, pitch: f32) -> Result
         yaw: std::f32::consts::PI + yaw.to_radians(),
         pitch: -pitch.to_radians(),
     })
+}
+
+fn resident_cell(cache: &TerrainCache, [x, y, z]: [i32; 3]) -> bool {
+    cache
+        .column([x.div_euclid(16), z.div_euclid(16)])
+        .is_some_and(|column| {
+            let section = y.div_euclid(16);
+            section >= column.first_section_y
+                && section < column.first_section_y + column.section_count as i32
+        })
 }
 
 fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
@@ -543,6 +555,7 @@ pub(crate) struct LiveGpuHooks {
 pub(crate) fn start_live_fixture(
     gpu: Option<LiveGpuHooks>,
     jump_enabled: bool,
+    touch_enabled: bool,
     state: Rc<RefCell<LiveTerrain>>,
     camera: Camera,
     motion: MotionHook,
@@ -573,6 +586,7 @@ pub(crate) fn start_live_fixture(
                 state,
                 motion,
                 vertical: jump_enabled.then(FixtureVertical::default),
+                touch_enabled,
                 action,
                 select,
             },
@@ -648,6 +662,23 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     });
     attach_controls(&canvas, &controls, interactive, jump_enabled)?;
 
+    let touch_controls = if preview.as_ref().is_some_and(|p| {
+        matches!(
+            p.source,
+            TerrainPreview::Live {
+                touch_enabled: true,
+                ..
+            }
+        )
+    }) {
+        let body = document
+            .body()
+            .ok_or_else(|| err("Missing document body for touch controls."))?;
+        Some(TouchControls::mount(&body)?)
+    } else {
+        None
+    };
+    let touch_input = touch_controls.as_ref().map(TouchControls::handle);
     let (mut terrain, mut camera) = match preview {
         Some(preview) => (Some(preview.source), preview.camera),
         None => (
@@ -711,6 +742,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     let mut last_hotbar = None;
     let mut blocked = false;
     let mut grounded = None;
+    let mut motion_was_held = false;
     let mut revision = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => state.borrow().revision,
         _ => 0,
@@ -719,6 +751,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     let mut frame_index = 0_u64;
     let browser = window.clone();
     let callback = Frame::new(move |timestamp| {
+        let _keep_controls_mounted = &touch_controls;
         let elapsed_ms = last_time
             .replace(timestamp)
             .map_or(0.0, |last| timestamp - last);
@@ -726,7 +759,16 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         let (dx, dy, side, forward, requested_action, selection, jump_held) = {
             let mut controls = controls.borrow_mut();
             let [dx, dy] = controls.input.take_mouse();
-            let [side, forward] = controls.input.movement();
+            let touch = touch_input.as_ref().map(|input| input.sample());
+            if let Some(sample) = &touch {
+                let active = if sample.active { "true" } else { "false" };
+                if canvas.get_attribute("data-touch-active").as_deref() != Some(active) {
+                    let _ = canvas.set_attribute("data-touch-active", active);
+                }
+            }
+            let [side, forward] = controls
+                .input
+                .movement_with_touch(touch.as_ref().map_or([0.0; 2], |input| input.movement));
             (
                 dx,
                 dy,
@@ -734,7 +776,7 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 forward,
                 controls.action.take(),
                 controls.selection.take(),
-                controls.jump_held,
+                controls.jump_held || touch.is_some_and(|input| input.jump),
             )
         };
         if let (Some(slot), Some(TerrainPreview::Live { select, .. })) = (selection, &mut terrain) {
@@ -746,6 +788,11 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         }) = &mut terrain
         {
             let mut world = state.borrow_mut();
+            if !world.connected {
+                if let Some(input) = touch_input.as_ref().filter(|input| input.enabled()) {
+                    input.disconnect();
+                }
+            }
             let bundle = if world.bundle_open { "true" } else { "false" };
             if canvas.get_attribute("data-bundle-open").as_deref() != Some(bundle) {
                 let _ = canvas.set_attribute("data-bundle-open", bundle);
@@ -840,6 +887,9 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                     vertical.reset();
                     grounded = None;
                 }
+                if let Some(input) = &touch_input {
+                    input.clear();
+                }
                 camera = corrected;
                 refreshed = true;
             }
@@ -853,7 +903,10 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 refreshed = true;
             }
         }
-        let moved = (dt > 0.0 && (side != 0.0 || forward != 0.0)) || dx != 0.0 || dy != 0.0;
+        let motion_held = side != 0.0 || forward != 0.0;
+        let released_touch_motion = touch_input.is_some() && motion_was_held && !motion_held;
+        motion_was_held = motion_held;
+        let moved = (dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0;
         if moved {
             camera.look(dx as f32, dy as f32);
             let mut target = camera;
@@ -867,14 +920,39 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                     (camera.position, blocked) =
                         voxel_collision::move_horizontal(world, camera.position, delta);
                 }
-                Some(TerrainPreview::Live { state, .. }) => {
+                Some(TerrainPreview::Live {
+                    state,
+                    touch_enabled,
+                    ..
+                }) => {
                     let world = state.borrow();
                     if world.cache.columns().len() != 0 {
-                        (camera.position, blocked) = voxel_collision::move_horizontal(
-                            world.cache.world(),
-                            camera.position,
-                            delta,
-                        );
+                        if *touch_enabled {
+                            let next = voxel_collision::move_horizontal_loaded(
+                                world.cache.world(),
+                                camera.position,
+                                delta,
+                                |cell| resident_cell(&world.cache, cell),
+                            );
+                            camera.position = next.eye;
+                            blocked = next.horizontal_collision;
+                            let unknown = if next.blocked_by_unknown {
+                                "true"
+                            } else {
+                                "false"
+                            };
+                            if canvas.get_attribute("data-residency-blocked").as_deref()
+                                != Some(unknown)
+                            {
+                                let _ = canvas.set_attribute("data-residency-blocked", unknown);
+                            }
+                        } else {
+                            (camera.position, blocked) = voxel_collision::move_horizontal(
+                                world.cache.world(),
+                                camera.position,
+                                delta,
+                            );
+                        }
                     }
                 }
                 None => {
@@ -896,30 +974,22 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
             if world.connected && world.cache.columns().len() != 0 {
                 if let Some(vertical) = vertical {
                     let focused = document.has_focus().unwrap_or(false)
-                        && document
-                            .active_element()
-                            .is_some_and(|element| element.is_same_node(Some(canvas.as_ref())));
+                        && (touch_input.as_ref().is_some_and(|input| input.enabled())
+                            || document.active_element().is_some_and(|element| {
+                                element.is_same_node(Some(canvas.as_ref()))
+                            }));
                     let previous_height = camera.position[1];
                     let frame = vertical.advance(
                         world.cache.world(),
                         camera.position,
                         elapsed_ms,
                         VerticalInput { focused, jump_held },
-                        |[x, y, z]| {
-                            world
-                                .cache
-                                .column([x.div_euclid(16), z.div_euclid(16)])
-                                .is_some_and(|column| {
-                                    let section = y.div_euclid(16);
-                                    section >= column.first_section_y
-                                        && section
-                                            < column.first_section_y + column.section_count as i32
-                                })
-                        },
+                        |cell| resident_cell(&world.cache, cell),
                     );
                     camera.position = frame.eye;
                     let changed_y = camera.position[1] != previous_height;
                     let changed_ground = grounded != Some(frame.on_ground);
+                    let report_ground = changed_ground && (frame.on_ground || grounded.is_some());
                     grounded = Some(frame.on_ground);
                     if changed_ground {
                         let _ = canvas.set_attribute(
@@ -928,13 +998,19 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                         );
                     }
                     refreshed |= changed_y;
-                    if focused && (moved || changed_y || changed_ground) {
+                    if focused && (moved || changed_y || report_ground || released_touch_motion) {
                         drop(world);
-                        motion(timestamp, camera, blocked && moved, frame.on_ground);
+                        motion(
+                            timestamp,
+                            camera,
+                            blocked && moved,
+                            frame.on_ground,
+                            released_touch_motion,
+                        );
                     }
                 } else if moved {
                     drop(world);
-                    motion(timestamp, camera, blocked, true);
+                    motion(timestamp, camera, blocked, true, false);
                 }
             }
         }
