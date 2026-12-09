@@ -2,9 +2,9 @@
 use std::collections::VecDeque;
 
 use crate::{
-    block_registry::{preview_block, PreviewBlock},
+    block_registry::is_valid_state_id,
     network_chunk::NetworkChunk,
-    terrain_view::{PreviewMaterial, ProjectedColumn, MAX_PREVIEW_SECTIONS_PER_COLUMN},
+    terrain_view::{network_preview_voxel, ProjectedColumn, MAX_PREVIEW_SECTIONS_PER_COLUMN},
     world::{World, AIR},
 };
 
@@ -120,16 +120,11 @@ impl TerrainCache {
                 return Err(TerrainCacheError::BlockCoordinatesOutOfBounds { position });
             }
             // Match NetworkChunk's projection for all supported raw IDs.
-            let material = match preview_block(state) {
-                Some(PreviewBlock::Air) => PreviewMaterial::Empty,
-                Some(PreviewBlock::Stone) => PreviewMaterial::Stone,
-                Some(PreviewBlock::Grass { .. }) => PreviewMaterial::Grass,
-                Some(PreviewBlock::Dirt) => PreviewMaterial::Soil,
-                Some(PreviewBlock::Other) => {
-                    return Err(TerrainCacheError::UnmappedBlockState { position, state });
-                }
-                None => return Err(TerrainCacheError::InvalidBlockState { position, state }),
-            };
+            if !is_valid_state_id(state) {
+                return Err(TerrainCacheError::InvalidBlockState { position, state });
+            }
+            let material = network_preview_voxel(state)
+                .ok_or(TerrainCacheError::UnmappedBlockState { position, state })?;
             let Some(index) = self.columns.iter().position(|entry| entry.0 == column) else {
                 report.ignored_unloaded += 1;
                 continue;
@@ -139,7 +134,7 @@ impl TerrainCache {
             if !(first..first + projected.section_count as i32).contains(&section) {
                 return Err(TerrainCacheError::BlockOutsideLoadedHeight { position });
             }
-            staged.push((index, position, material as u32));
+            staged.push((index, position, material.world_state()));
         }
 
         // No fallible parsing or coordinate checks below this point. Read
@@ -218,6 +213,7 @@ fn validate(chunk: &NetworkChunk) -> Result<(), TerrainCacheError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terrain_view::PreviewMaterial;
     use crate::{dimension::DimensionLayout, mesh::mesh_section, network_nbt::decode_prefix};
 
     const BLOCKS_PER_SECTION: usize = 4096;
