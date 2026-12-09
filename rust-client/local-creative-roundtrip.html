@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Radio Client | Local Creative Check</title>
+  <link rel="stylesheet" href="./local-creative-roundtrip.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Radio Client · Isolated gameplay check</p>
+      <h1>Break and replace one block</h1>
+      <p class="detail" id="local-creative-scope">This desktop check runs in a disposable local world. Joining lets you attempt one guided block break and one replacement. It won’t connect to a public server or modify another world.</p>
+    </header>
+    <section class="panel" aria-label="Creative round-trip session">
+      <button id="local-join" type="button" aria-controls="game" aria-describedby="local-creative-scope local-session-status" disabled>Join local Creative check</button>
+      <p id="local-session-status" role="status" aria-live="polite" aria-atomic="true" data-state="idle">Waiting for the local controls.</p>
+      <p id="local-creative-stage" aria-live="polite" aria-atomic="true" hidden></p>
+      <p id="status" aria-hidden="true" hidden></p>
+      <canvas id="game" tabindex="0" aria-label="Disposable Creative fixture world" aria-describedby="local-creative-keys local-creative-stage">This check requires a browser with WebGL2.</canvas>
+      <p id="local-creative-keys" class="detail">Focus the world to use <kbd>W</kbd> and <kbd>S</kbd>. Follow the live guidance before clicking. Actions not authorized for the current step do nothing.</p>
+    </section>
+  </main>
+  <script type="module" src="./local-creative-roundtrip.js"></script>
+</body>
+</html>

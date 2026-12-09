@@ -1,0 +1,17 @@
+:root { color-scheme:dark; font:16px/1.52 system-ui,sans-serif; background:#0a1220; color:#eef5ff; }
+* { box-sizing:border-box; }
+body { margin:0; }
+main { margin-inline:auto; padding:clamp(1rem,4vw,2.5rem); max-inline-size:64rem; }
+.eyebrow { color:#81ddd4; font-weight:750; margin:0; }
+h1 { margin:.25rem 0 .55rem; font-size:clamp(1.65rem,5vw,2.6rem); line-height:1.15; }
+.detail { color:#becde1; max-inline-size:65ch; }
+.panel { padding:clamp(.85rem,3vw,1.5rem); border:1px solid #344668; border-radius:.9rem; background:#142338; }
+button { min-block-size:2.75rem; padding:.55rem 1rem; border-radius:.55rem; border:1px solid #98bfc8;
+  font:inherit; font-weight:750; color:#08212a; background:#81ddd4; }
+button:disabled { color:#b3bfd2; background:#233852; border-color:#5f7390; }
+button:focus-visible, canvas:focus-visible { outline:3px solid #fbd788; outline-offset:3px; }
+#local-session-status { min-block-size:1.55em; margin:.8rem 0 .3rem; }
+#local-creative-stage { margin:.45rem 0 .65rem; color:#f7d48c; }
+#local-creative-stage[hidden] { display:none; }
+#game { display:block; width:100%; aspect-ratio:16/9; background:#0e1726; border:1px solid #344668; border-radius:.6rem; }
+kbd { color:#f8e7bf; font:inherit; font-weight:700; }
