@@ -808,3 +808,35 @@ were observed during and after the input, and the backend session
 retired after normal browser-to-adapter Leave. The browser fixture also
 checks loss of focus and reset on a fresh Join. No pointer lock or
 upstream close guarantee is implied.
+
+## WebGPU startup selection and WebGL2 fallback in Local Preview
+
+An exact trusted Join may prepare WebGPU locally before it creates
+a game socket. The renderer is prepared on a detached canvas, with
+no new server choice. If preparation fails, the same Join opens one
+socket using an untouched WebGL2 canvas. A conclusive failure is
+remembered for later trusted joins on this page; a user cancellation
+does not record a renderer failure. Canceling before preparation
+settles does not open any socket. When a live WebGPU renderer fails,
+the current session is retired; it is not marked as a normal Leave
+and does not reconnect automatically. A fresh trusted Join after the
+cooldown can use WebGL2.
+
+The packaged mock test verifies Rust mesh replacement, draw updates,
+authoritative read-only inventory, literal notices, startup cancel,
+fallback, and a simulated device loss. The GL fallback renders real
+pixels; the mock is not evidence that native WebGPU displays a frame.
+The opt-in actual rejection case uses a real device request without
+mocking the renderer, and expects GL only on a host whose WebGPU canvas
+cannot submit. That platform behavior was observed independently with
+a minimal Chromium pipeline containing no Radio code. Offscreen
+software-GPU render and readback succeeded, but the attached canvas
+lost its device on submission. Visible hardware WebGPU in normal play
+and device performance still require verification.
+
+The exact fallback package then joined the owned native Direct stack
+on one socket after its actual WebGPU attempt. It rendered the fourth
+native column with WebGL2, stopped at the far wall, crossed the seam
+back, and matched signed native keepalives. The server's terrain and
+inventory baselines stayed unchanged. Only normal browser-to-adapter
+Leave was verified.
