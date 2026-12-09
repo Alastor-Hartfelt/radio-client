@@ -1,11 +1,31 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Radio Client — Rust prototype</title></head>
-<body style="background:#111827;color:#f9fafb;font-family:system-ui;padding:2rem">
-<h1>Radio Client — Rust prototype</h1>
-<p id="status">Loading Rust/WebAssembly…</p>
-<script type="module">
-import init from "./pkg/radio_rust_web.js";
-init().catch(err => { document.getElementById("status").textContent = "WASM initialization failed: " + err; });
-</script>
-</body></html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Radio Client — Rust prototype</title>
+  <style>
+    body { margin:0 auto; padding:clamp(.75rem, 4vw, 2rem); max-width:72rem; background:#111827; color:#f9fafb; font:1rem system-ui,sans-serif; }
+    canvas { display:block; width:100%; aspect-ratio:16/9; background:#1f2937; touch-action:none; }
+    canvas:focus-visible { outline:3px solid #60a5fa; }
+    #hint { color:#d1d5db; }
+  </style>
+</head>
+<body>
+  <h1>Radio Client — Rust prototype</h1>
+  <p id="status" data-state="loading" role="status">Loading Rust/WebAssembly…</p>
+  <canvas id="game" tabindex="0" aria-label="Radio Client voxel terrain demo" aria-describedby="hint">
+    This preview requires a WebGL2-capable browser.
+  </canvas>
+  <p id="hint">Focus the view and use WASD to move; drag to look around. This is a local terrain demo, not a playable Minecraft client.</p>
+  <script type="module">
+    const status = document.getElementById("status");
+    import("./pkg/radio_rust_web.js")
+      .then(({ default: init }) => init())
+      .catch(err => {
+        status.dataset.state = "error";
+        status.textContent = "Rust preview failed: " + (err instanceof Error ? err.message : String(err));
+      });
+  </script>
+</body>
+</html>

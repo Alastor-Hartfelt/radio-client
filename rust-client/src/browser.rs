@@ -1,0 +1,340 @@
+use std::{cell::RefCell, rc::Rc};
+use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
+use web_sys::{
+    Element, Event, EventTarget, HtmlCanvasElement, KeyboardEvent, PointerEvent,
+    WebGl2RenderingContext as Gl, WebGlBuffer, WebGlProgram, WebGlShader, WebGlUniformLocation,
+};
+
+use crate::{camera::Camera, input::Input, scene};
+
+const VERTEX_SHADER: &str = r#"#version 300 es
+layout(location=0) in vec3 position;
+layout(location=1) in vec3 normal;
+layout(location=2) in vec3 color;
+uniform mat4 view;
+uniform vec2 scale;
+uniform vec2 depth;
+out vec3 lit_color;
+void main() {
+    vec3 p = (view * vec4(position, 1.0)).xyz;
+    gl_Position = vec4(p.xy * scale, p.z * depth.x + depth.y, p.z);
+    float light = 0.62 + 0.38 * max(dot(normal, normalize(vec3(0.5, 1.0, 0.35))), 0.0);
+    lit_color = color * light;
+}
+"#;
+
+const FRAGMENT_SHADER: &str = r#"#version 300 es
+precision mediump float;
+in vec3 lit_color;
+out vec4 pixel;
+void main() {
+    pixel = vec4(lit_color, 1.0);
+}
+"#;
+
+fn err(message: &str) -> JsValue {
+    JsValue::from_str(message)
+}
+
+fn shader(gl: &Gl, kind: u32, source: &str) -> Result<WebGlShader, JsValue> {
+    let result = gl
+        .create_shader(kind)
+        .ok_or_else(|| err("Could not allocate a shader."))?;
+    gl.shader_source(&result, source);
+    gl.compile_shader(&result);
+    if !gl
+        .get_shader_parameter(&result, Gl::COMPILE_STATUS)
+        .as_bool()
+        .unwrap_or(false)
+    {
+        let log = gl.get_shader_info_log(&result).unwrap_or_default();
+        gl.delete_shader(Some(&result));
+        return Err(err(&format!("WebGL2 shader compilation failed: {log}")));
+    }
+    Ok(result)
+}
+
+struct Renderer {
+    gl: Gl,
+    count: i32,
+    view: WebGlUniformLocation,
+    scale: WebGlUniformLocation,
+    depth: WebGlUniformLocation,
+    _program: WebGlProgram,
+    _vertices: WebGlBuffer,
+}
+
+impl Renderer {
+    fn new(canvas: &HtmlCanvasElement) -> Result<Self, JsValue> {
+        let gl = canvas
+            .get_context("webgl2")?
+            .ok_or_else(|| err("WebGL2 is unavailable. WebGPU is not implemented yet."))?
+            .dyn_into::<Gl>()?;
+        let vertex = shader(&gl, Gl::VERTEX_SHADER, VERTEX_SHADER)?;
+        let fragment = shader(&gl, Gl::FRAGMENT_SHADER, FRAGMENT_SHADER)?;
+        let program = gl
+            .create_program()
+            .ok_or_else(|| err("Could not allocate a shader program."))?;
+        gl.attach_shader(&program, &vertex);
+        gl.attach_shader(&program, &fragment);
+        gl.link_program(&program);
+        gl.delete_shader(Some(&vertex));
+        gl.delete_shader(Some(&fragment));
+        if !gl
+            .get_program_parameter(&program, Gl::LINK_STATUS)
+            .as_bool()
+            .unwrap_or(false)
+        {
+            let log = gl.get_program_info_log(&program).unwrap_or_default();
+            return Err(err(&format!("WebGL2 program link failed: {log}")));
+        }
+        gl.use_program(Some(&program));
+        let location = |name: &str| {
+            gl.get_uniform_location(&program, name)
+                .ok_or_else(|| err(&format!("Missing WebGL2 uniform: {name}")))
+        };
+        let (view, scale, depth) = (location("view")?, location("scale")?, location("depth")?);
+
+        let data = scene::demo_vertices();
+        let count = i32::try_from(data.len() / 9).map_err(|_| err("Terrain mesh is too large."))?;
+        let vertices = gl
+            .create_buffer()
+            .ok_or_else(|| err("Could not allocate the terrain buffer."))?;
+        gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&vertices));
+        let typed_data = js_sys::Float32Array::from(data.as_slice());
+        gl.buffer_data_with_array_buffer_view(Gl::ARRAY_BUFFER, &typed_data, Gl::STATIC_DRAW);
+        for index in 0..3 {
+            gl.enable_vertex_attrib_array(index);
+            gl.vertex_attrib_pointer_with_i32(index, 3, Gl::FLOAT, false, 36, (index * 12) as i32);
+        }
+        gl.enable(Gl::DEPTH_TEST);
+        gl.enable(Gl::CULL_FACE);
+        gl.clear_color(0.39, 0.59, 0.765, 1.0);
+        Ok(Self {
+            gl,
+            count,
+            view,
+            scale,
+            depth,
+            _program: program,
+            _vertices: vertices,
+        })
+    }
+
+    fn draw(&self, camera: &Camera, width: u32, height: u32) {
+        let gl = &self.gl;
+        gl.viewport(0, 0, width as i32, height as i32);
+        gl.clear(Gl::COLOR_BUFFER_BIT | Gl::DEPTH_BUFFER_BIT);
+        gl.uniform_matrix4fv_with_f32_array(Some(&self.view), false, &scene::view_matrix(camera));
+        let y = 1.0 / (65.0_f32.to_radians() / 2.0).tan();
+        gl.uniform2f(Some(&self.scale), y * height as f32 / width as f32, y);
+        let (near, far) = (0.1_f32, 120.0_f32);
+        gl.uniform2f(
+            Some(&self.depth),
+            (far + near) / (far - near),
+            -2.0 * far * near / (far - near),
+        );
+        gl.draw_arrays(Gl::TRIANGLES, 0, self.count);
+    }
+}
+
+#[derive(Default)]
+struct Controls {
+    input: Input,
+    pointer: Option<(i32, i32, i32)>,
+}
+
+fn listen<E: JsCast + 'static>(
+    target: &EventTarget,
+    name: &str,
+    mut listener: impl FnMut(E) + 'static,
+) -> Result<(), JsValue> {
+    let closure = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+        listener(value.unchecked_into::<E>())
+    });
+    target.add_event_listener_with_callback(name, closure.as_ref().unchecked_ref())?;
+    closure.forget(); // Each listener is attached once for the page lifetime.
+    Ok(())
+}
+
+fn attach_controls(
+    canvas: &HtmlCanvasElement,
+    controls: &Rc<RefCell<Controls>>,
+) -> Result<(), JsValue> {
+    for (name, pressed) in [("keydown", true), ("keyup", false)] {
+        let control = controls.clone();
+        listen(canvas, name, move |event: KeyboardEvent| {
+            let code = event.code();
+            if matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
+                control.borrow_mut().input.key(&code, pressed);
+                event.prevent_default();
+            }
+        })?;
+    }
+
+    let control = controls.clone();
+    listen(canvas, "blur", move |_: Event| {
+        let mut control = control.borrow_mut();
+        control.input.clear();
+        control.pointer = None;
+    })?;
+
+    let control = controls.clone();
+    let target = canvas.clone();
+    listen(canvas, "pointerdown", move |event: PointerEvent| {
+        if event.button() != 0 || control.borrow().pointer.is_some() {
+            return;
+        }
+        let _ = target.focus();
+        let _ = target.set_pointer_capture(event.pointer_id());
+        control.borrow_mut().pointer =
+            Some((event.pointer_id(), event.client_x(), event.client_y()));
+        event.prevent_default();
+    })?;
+
+    let control = controls.clone();
+    listen(canvas, "pointermove", move |event: PointerEvent| {
+        let mut state = control.borrow_mut();
+        if let Some((id, x, y)) = state.pointer {
+            if id == event.pointer_id() {
+                let (new_x, new_y) = (event.client_x(), event.client_y());
+                state.input.mouse_delta(
+                    f64::from(new_x) - f64::from(x),
+                    f64::from(new_y) - f64::from(y),
+                );
+                state.pointer = Some((id, new_x, new_y));
+            }
+        }
+    })?;
+
+    for name in ["pointerup", "pointercancel", "lostpointercapture"] {
+        let control = controls.clone();
+        listen(canvas, name, move |event: PointerEvent| {
+            let mut state = control.borrow_mut();
+            if state
+                .pointer
+                .is_some_and(|(id, _, _)| id == event.pointer_id())
+            {
+                state.pointer = None;
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn set_failed(status: &Element, message: &str) {
+    let _ = status.set_attribute("data-state", "error");
+    status.set_text_content(Some(message));
+}
+
+type Frame = Closure<dyn FnMut(f64)>;
+thread_local! {
+    static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
+}
+
+#[wasm_bindgen(start)]
+pub fn start() -> Result<(), JsValue> {
+    let window = web_sys::window().ok_or_else(|| err("No browser window."))?;
+    let document = window
+        .document()
+        .ok_or_else(|| err("No browser document."))?;
+    let status = document
+        .get_element_by_id("status")
+        .ok_or_else(|| err("Missing status element."))?;
+    let canvas = document
+        .get_element_by_id("game")
+        .ok_or_else(|| err("Missing terrain canvas."))?
+        .dyn_into::<HtmlCanvasElement>()?;
+    let renderer = Renderer::new(&canvas)?;
+    let controls = Rc::new(RefCell::new(Controls::default()));
+    attach_controls(&canvas, &controls)?;
+
+    let mut camera = Camera {
+        position: [11.0, 9.0, 18.0],
+        yaw: -0.55,
+        pitch: -0.30,
+    };
+    let mut last_time = None::<f64>;
+    let mut frame_index = 0_u64;
+    let browser = window.clone();
+    let callback = Frame::new(move |timestamp| {
+        let dt = last_time
+            .replace(timestamp)
+            .map_or(0.0, |last| ((timestamp - last) * 0.001).clamp(0.0, 0.05))
+            as f32;
+        if renderer.gl.is_context_lost() {
+            set_failed(
+                &status,
+                "WebGL2 context was lost. Reload to retry the preview.",
+            );
+            return;
+        }
+        let (dx, dy, side, forward) = {
+            let mut controls = controls.borrow_mut();
+            let [dx, dy] = controls.input.take_mouse();
+            let [side, forward] = controls.input.movement();
+            (dx, dy, side, forward)
+        };
+        let moved = (dt > 0.0 && (side != 0.0 || forward != 0.0)) || dx != 0.0 || dy != 0.0;
+        if moved {
+            camera.look(dx as f32, dy as f32);
+            camera.move_horizontal(side, forward, 5.0 * dt);
+            for axis in &mut camera.position {
+                *axis = axis.clamp(-48.0, 48.0);
+            }
+        }
+        let ratio = browser.device_pixel_ratio().clamp(1.0, 2.0);
+        let width = (f64::from(canvas.client_width()) * ratio).min(2048.0) as u32;
+        let height = (f64::from(canvas.client_height()) * ratio).min(1536.0) as u32;
+        let resized = width != canvas.width() || height != canvas.height();
+        if width > 0 && height > 0 && (frame_index == 0 || moved || resized) {
+            if resized {
+                canvas.set_width(width);
+                canvas.set_height(height);
+            }
+            renderer.draw(&camera, width, height);
+            if frame_index == 0 {
+                let error = renderer.gl.get_error();
+                if error != Gl::NO_ERROR {
+                    set_failed(
+                        &status,
+                        &format!("WebGL2 could not draw the terrain (error 0x{error:04x})."),
+                    );
+                    return;
+                }
+                let _ = canvas.set_attribute("data-vertices", &renderer.count.to_string());
+                let _ = status.set_attribute("data-renderer", "webgl2");
+                let _ = status.set_attribute("data-state", "ready");
+                status.set_text_content(Some("Rust/WebAssembly terrain running on WebGL2. WebGPU and multiplayer are pending."));
+            }
+            frame_index += 1;
+            let _ = canvas.set_attribute("data-frame", &frame_index.to_string());
+            let _ = canvas.set_attribute(
+                "data-camera",
+                &format!(
+                    "{:.3},{:.3},{:.3};{:.3},{:.3}",
+                    camera.position[0],
+                    camera.position[1],
+                    camera.position[2],
+                    camera.yaw,
+                    camera.pitch
+                ),
+            );
+        }
+        FRAME.with(|frame| {
+            if let Some(next) = frame.borrow().as_ref() {
+                if browser
+                    .request_animation_frame(next.as_ref().unchecked_ref())
+                    .is_err()
+                {
+                    set_failed(&status, "The browser stopped scheduling terrain frames.");
+                }
+            }
+        });
+    });
+    FRAME.with(|frame| {
+        window.request_animation_frame(callback.as_ref().unchecked_ref())?;
+        *frame.borrow_mut() = Some(callback);
+        Ok(())
+    })
+}
