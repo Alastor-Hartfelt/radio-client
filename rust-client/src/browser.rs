@@ -2013,8 +2013,22 @@ fn start(
                 world.bundle_open, bool_attr);
             if let Some((button, sink)) = &audio {
                 let mut sink = sink.borrow_mut();
-                if !world.connected && sink.state() != AudioState::Disabled {
+                if (!world.connected || world.preview_audio_retired) && sink.state() != AudioState::Disabled {
                     let _ = sink.disable();
+                }
+                if scoped_preview_audio {
+                    let ready = world.connected && world.motion_anchor_ready && !world.bundle_open
+                        && !world.preview_audio_retired
+                        && world.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == world.motion_epoch);
+                    if ready && button.has_attribute("disabled") {
+                        let _ = button.remove_attribute("disabled");
+                    } else if !ready && !button.has_attribute("disabled") {
+                        let _ = button.set_attribute("disabled", "");
+                    }
+                    let pressed = if sink.state() == AudioState::Ready { "true" } else { "false" };
+                    if button.get_attribute("aria-pressed").as_deref() != Some(pressed) {
+                        let _ = button.set_attribute("aria-pressed", pressed);
+                    }
                 }
                 let state = sink.state();
                 let state_name = match state {
