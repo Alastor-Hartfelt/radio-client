@@ -20,7 +20,7 @@ const wrongContents = wrongArg?.slice('--wrong-contents='.length);
 assert.ok([undefined, 'before', 'after'].includes(wrongContents));
 const duplicateScreen = process.argv.includes('--duplicate-screen');
 const closeMode = process.argv.find(value => value.startsWith('--close='))?.slice('--close='.length);
-assert.ok([undefined, 'ready', 'confirmed', 'no-fresh-motion', 'foreign', 'external-focus'].includes(closeMode));
+assert.ok([undefined, 'ready', 'confirmed', 'no-fresh-motion', 'foreign', 'external-focus', 'bundled-proof'].includes(closeMode));
 assert.ok([unsolicited, Boolean(wrongContents), duplicateScreen, Boolean(closeMode)].filter(Boolean).length <= 1,
   'choose one independent scenario');
 const failsProof = unsolicited || Boolean(wrongContents) || duplicateScreen ||
@@ -423,6 +423,32 @@ try {
           session.peer.sendPlay(snapshot(4, 'taken'));
           await fence();
           await assertNoCraft();
+        } else if (closeMode === 'bundled-proof') {
+          await panel.evaluate(element => {
+            globalThis.transientPickupProof = false;
+            const observer = new MutationObserver(records => {
+              if (element.dataset.state === 'pickup-confirmed' || records.some(record =>
+                record.oldValue === 'pickup-confirmed' || [...record.addedNodes].some(node =>
+                  node.textContent.includes('oak planks × 4')))) globalThis.transientPickupProof = true;
+            });
+            observer.observe(element, { subtree: true, childList: true, attributes: true, attributeOldValue: true });
+          });
+          const delimiter = Buffer.from([0]);
+          session.peer.sendPlay(delimiter);
+          session.peer.sendPlay(snapshot(3, 'taken'));
+          session.peer.sendPlay(Buffer.from([0x11, menuId]));
+          await inputFrames();
+          await state('pickup-pending');
+          assert.equal(await cursor.isHidden(), true);
+          session.peer.sendPlay(delimiter);
+          await until(async () => await panel.count() === 0, 'completed take+close bundle did not retire controls');
+          assert.equal(await page.evaluate(() => transientPickupProof), false, 'bundle cannot publish transient pickup before its Close');
+          await canvas.focus();
+          await page.keyboard.down('w');
+          try {
+            await until(() => session.peer.movement.some(pose => pose.z < 11.94),
+              'trusted fresh W did not reach same socket after a bundled Close');
+          } finally { await page.keyboard.up('w'); }
         } else {
           session.peer.sendPlay(snapshot(3, 'taken'));
           await state('pickup-confirmed');
