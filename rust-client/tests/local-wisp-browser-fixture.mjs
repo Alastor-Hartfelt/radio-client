@@ -103,6 +103,9 @@ async function until(check, label) {
 }
 
 const metadataOnly = process.argv.includes('--metadata');
+const overworldOnly = process.argv.includes('--overworld');
+assert.ok(!(metadataOnly && overworldOnly));
+let shortTerrainVertices;
 let browser;
 try {
   await new Promise((resolve, reject) => {
@@ -116,7 +119,9 @@ try {
     '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist',
   ] });
 
-  for (const mode of metadataOnly ? ['metadata', 'malformed-metadata'] : ['configuration', 'terrain']) {
+  const modes = metadataOnly ? ['metadata', 'malformed-metadata']
+    : overworldOnly ? ['terrain', 'overworld-terrain'] : ['configuration', 'terrain', 'overworld-terrain'];
+  for (const mode of modes) {
     const terrain = mode !== 'configuration';
     const malformed = mode === 'malformed-metadata';
     let backend;
@@ -206,6 +211,16 @@ try {
           null, { timeout: 4000 });
         assert.equal(await page.locator('#status').getAttribute('data-renderer'), 'webgl2');
         proofOfRendering(await page.locator('#game').screenshot());
+        const vertices = Number(await page.locator('#game').getAttribute('data-vertices'));
+        assert.ok(vertices > 0, 'actual Chromium geometry count missing');
+        if (mode === 'terrain') shortTerrainVertices = vertices;
+        if (mode === 'overworld-terrain') {
+          // Two isolated full sections, each with 6×16×16 exterior quads,
+          // should be meshed in addition to the unchanged spawn geometry.
+          assert.equal(vertices, shortTerrainVertices + 2 * 6 * 16 * 16 * 6);
+          console.log('Chromium Wisp rendered the 26.2 Overworld height (-64 to 319) with both extreme sections:', vertices);
+        }
+
         assert.deepEqual(errors, []);
       }
       if (metadataOnly) {
