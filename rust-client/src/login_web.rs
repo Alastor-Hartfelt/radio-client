@@ -55,6 +55,7 @@ const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
 const OBSERVATION_EXCHANGE_LIMIT: usize = 64 * 1024 * 1024;
 const OBSERVATION_JOIN_GRACE_MS: i32 = 15_000;
 const OBSERVATION_COMPLETE: &str = "Synthetic read-only Wisp observation completed";
+const DIRECT_COMBINED: &str = "Synthetic direct EaglerX combined local play completed";
 const DIRECT_SUSTAINED: &str = "Synthetic direct EaglerX interactive session completed";
 const SUSTAINED: &str = "Synthetic interactive session completed";
 const TERRAIN: &str = "Synthetic network terrain loaded";
@@ -126,6 +127,7 @@ struct LiveProbe {
     hurt_observed: bool,
     sidebar_probe: bool,
     system_chat_probe: bool,
+    combined_play: bool,
     pickup_probe: bool,
     head_yaw_probe: bool,
     head_yaw_observed: bool,
@@ -138,6 +140,9 @@ struct LiveProbe {
     sidebar_panel: Option<ScoreboardPanel>,
     system_chat_panel: Option<Weak<RefCell<SystemChatPanel>>>,
     system_chat_observed: bool,
+    combined_anchor: Option<[f32; 2]>,
+    combined_motion_observed: bool,
+    combined_inventory: Option<(Weak<ReadonlyInventoryPanel>, ReadonlyInventoryView)>,
     sidebar_revision: Option<u64>,
     projection_policy: ProjectionPolicy,
     inventory_armed: bool,
@@ -170,6 +175,10 @@ impl LiveProbe {
             hurt_observed: false,
             sidebar_probe: false,
             system_chat_probe: false,
+            combined_play: false,
+            combined_anchor: None,
+            combined_motion_observed: false,
+            combined_inventory: None,
             system_chat_panel: None,
             system_chat_observed: false,
             pickup_probe: false,
@@ -298,6 +307,7 @@ impl Probe {
             // removes listeners (where present) and detaches the actual nodes.
             live.sidebar_panel.take();
             live.system_chat_panel.take();
+            live.combined_inventory.take();
             live.craft_pickup_control.take();
             live.readonly_inventory_panel.take();
             live.swap_control.take();
@@ -333,6 +343,8 @@ impl Probe {
                     &JsValue::UNDEFINED,
                     &JsValue::from_str(if self.observation_minimum_ms.is_some() {
                         OBSERVATION_COMPLETE
+                    } else if self.live.as_ref().is_some_and(|live| live.combined_play) {
+                        DIRECT_COMBINED
                     } else if matches!(self.transport, Transport::Direct) {
                         DIRECT_SUSTAINED
                     } else if self.live.is_some() {
@@ -447,7 +459,18 @@ impl Probe {
             .session_mut()
             .encode_and_record_movement(movement)
             .map_err(|e| JsValue::from_str(&format!("fixture movement error: {e:?}")))?;
-        self.send_session_frames(&bytes)
+        let displaced = live.combined_anchor.is_some_and(|[x, z]| {
+            let dx = camera.position[0] - x;
+            let dz = camera.position[2] - z;
+            dx * dx + dz * dz >= 0.05_f32.powi(2)
+        });
+        self.send_session_frames(&bytes)?;
+        if displaced && !bytes.is_empty() {
+            if let Some(live) = &mut self.live {
+                live.combined_motion_observed = true;
+            }
+        }
+        Ok(())
     }
 
     fn send_player_input(&mut self, mask: u8) -> Result<(), JsValue> {
@@ -749,7 +772,13 @@ impl Probe {
             snapshot.lines.iter().map(String::as_str),
             snapshot.overlay,
         ).map_err(|_| JsValue::from_str("could not render fixture system chat"))?;
-        live.system_chat_observed |= !snapshot.lines.is_empty() || snapshot.overlay.is_some();
+        let visible = snapshot.lines.iter().any(|line| !line.trim().is_empty())
+            || snapshot.overlay.is_some_and(|line| !line.trim().is_empty());
+        if live.combined_play {
+            live.system_chat_observed = visible;
+        } else {
+            live.system_chat_observed |= !snapshot.lines.is_empty() || snapshot.overlay.is_some();
+        }
         Ok(())
     }
 
@@ -758,7 +787,7 @@ impl Probe {
         session: &OfflineSession,
         live: &mut LiveProbe,
     ) -> Result<(), JsValue> {
-        if !live.readonly_inventory_probe {
+        if !live.readonly_inventory_probe || live.combined_play {
             return Ok(());
         }
         let Some(next) = session.readonly_inventory_view() else {
@@ -780,6 +809,41 @@ impl Probe {
         Ok(())
     }
 
+    fn sync_combined_inventory(
+        window: &Window,
+        session: &OfflineSession,
+        live: &mut LiveProbe,
+    ) -> Result<(), JsValue> {
+        if !live.combined_play || session.bundle_open() {
+            return Ok(());
+        }
+        let Some(renderer) = &live.renderer else {
+            return Ok(());
+        };
+        let Some(next) = session.readonly_inventory_view() else {
+            renderer.clear_combined_inventory();
+            live.combined_inventory = None;
+            return Ok(());
+        };
+        if let Some((panel, last)) = &mut live.combined_inventory {
+            if let Some(panel) = panel.upgrade() {
+                if *last != next {
+                    panel.set(next);
+                    *last = next;
+                }
+            }
+            return Ok(());
+        }
+        let document = window.document().ok_or_else(|| JsValue::from_str("combined inventory requires a document"))?;
+        let body = document.body().ok_or_else(|| JsValue::from_str("combined inventory requires a body"))?;
+        let panel = ReadonlyInventoryPanel::mount(&document, &body)?;
+        panel.set(next);
+        if let Some(owner) = renderer.own_combined_inventory(panel) {
+            live.combined_inventory = Some((owner, next));
+        }
+        Ok(())
+    }
+
     fn update_live(&mut self, probe: &Weak<RefCell<Self>>) -> Result<(), JsValue> {
         let Some(live) = self.live.as_mut() else {
             return Ok(());
@@ -788,6 +852,11 @@ impl Probe {
         let updates = self.engine.session_mut().take_scene_updates();
         let reset_scene = updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
         if reset_scene {
+            live.combined_anchor = None;
+            live.combined_motion_observed = false;
+            if live.combined_play {
+                live.system_chat_observed = false;
+            }
             // Respawn supersedes only readiness still waiting for Wisp credit.
             // Keep ordinary pending player/control writes and credit intact.
             if let Transport::Wisp { outbox, .. } = &mut self.transport {
@@ -1013,6 +1082,7 @@ impl Probe {
         }
         Self::sync_sidebar(&self.window, self.engine.session(), live)?;
         Self::sync_system_chat(self.engine.session(), live)?;
+        Self::sync_combined_inventory(&self.window, self.engine.session(), live)?;
         let Some(entry) = self.engine.session().play_entry() else {
             return Ok(());
         };
@@ -1033,6 +1103,9 @@ impl Probe {
             browser::camera_from_spawn(spawn.position, spawn.rotation.yaw, spawn.rotation.pitch)?;
         live.terrain.borrow_mut().motion_anchor_ready = true;
         if live.started && live.correction_revision != revision {
+            if live.combined_play {
+                live.combined_anchor = Some([camera.position[0], camera.position[2]]);
+            }
             live.terrain.borrow_mut().correction = Some(camera);
             live.correction_revision = revision;
         } else if !live.started && live.terrain.borrow().cache.columns().len() > 0 {
@@ -1119,6 +1192,10 @@ impl Probe {
             )?;
             live.renderer = Some(renderer);
             live.started = true;
+            if live.combined_play {
+                live.combined_anchor = Some([camera.position[0], camera.position[2]]);
+                Self::sync_combined_inventory(&self.window, self.engine.session(), live)?;
+            }
             if live.system_chat_probe {
                 let document = self.window.document().ok_or_else(|| JsValue::from_str("fixture system chat requires a document"))?;
                 let panel = SystemChatPanel::mount(&document)
@@ -1642,6 +1719,34 @@ pub fn probe_eagler_local_craft_pickup(url: &str, username: &str) -> Result<Prom
     )
 }
 
+/// Start the strict combined fixture from its exact same-origin loopback page.
+#[wasm_bindgen]
+pub fn probe_eagler_local_combined_play() -> Result<Promise, JsValue> {
+    let invalid = || JsValue::from_str("combined play requires the exact loopback fixture page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location"))
+        .map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let port = href.strip_prefix("http://127.0.0.1:")
+        .and_then(|tail| tail.strip_suffix("/local-play.html"))
+        .ok_or_else(invalid)?;
+    let parsed = port.parse::<u16>().ok()
+        .filter(|value| *value != 0 && value.to_string() == port)
+        .ok_or_else(invalid)?;
+    let url = format!("ws://127.0.0.1:{parsed}/local-direct-play");
+    local_direct_live(
+        &url,
+        "Radio",
+        DirectFixtureOptions {
+            combined_play: true,
+            system_chat_probe: true,
+            readonly_inventory_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Exercise presentation-only entity interpolation on an isolated loopback
 /// connection. Targeting and gameplay still use the authoritative snapshots.
 #[wasm_bindgen]
@@ -1785,6 +1890,7 @@ struct DirectFixtureOptions {
     hurt_probe: bool,
     sidebar_probe: bool,
     system_chat_probe: bool,
+    combined_play: bool,
     pickup_probe: bool,
     head_yaw_probe: bool,
     player_input_probe: bool,
@@ -1853,6 +1959,7 @@ fn local_direct_live(
     live.entity_visual_probe = options.entity_visual_probe;
     live.sidebar_probe = options.sidebar_probe;
     live.system_chat_probe = options.system_chat_probe;
+    live.combined_play = options.combined_play;
     live.pickup_probe = options.pickup_probe;
     live.head_yaw_probe = options.head_yaw_probe;
     live.player_input_probe = options.player_input_probe;
@@ -2036,7 +2143,16 @@ fn start_probe(
                 return;
             }
             let has_fixture_evidence = state.live.as_ref().is_some_and(|live| {
-                live.started && if live.craft_pickup_probe {
+                live.started && if live.combined_play {
+                    live.combined_motion_observed
+                        && live.system_chat_observed
+                        && live.system_chat_panel.as_ref().and_then(Weak::upgrade).is_some()
+                        && live.combined_inventory.as_ref().is_some_and(|(panel, view)| {
+                            panel.upgrade().is_some()
+                                && view.selected_hotbar.is_some()
+                                && view.hotbar.iter().any(|slot| slot.count > 0)
+                        })
+                } else if live.craft_pickup_probe {
                     live.craft_pickup_observed
                 } else if live.system_chat_probe {
                     live.system_chat_observed
@@ -2059,7 +2175,11 @@ fn start_probe(
                     })
                 } else {
                     Err(JsValue::from_str(
-                        "direct fixture closed before clean interactive completion",
+                        if state.live.as_ref().is_some_and(|live| live.combined_play) {
+                            "direct combined local fixture closed before complete evidence"
+                        } else {
+                            "direct fixture closed before clean interactive completion"
+                        },
                     ))
                 }
             } else {

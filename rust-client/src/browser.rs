@@ -7,6 +7,7 @@ use web_sys::{
 
 use crate::{
     browser_craft::CraftPanel,
+    browser_readonly_inventory::ReadonlyInventoryPanel,
     browser_system_chat::SystemChatPanel,
     browser_touch::TouchControls,
     camera::Camera,
@@ -649,6 +650,7 @@ struct FixtureResources {
     audio: Option<(Element, Rc<RefCell<PreviewAudio>>)>,
     system_chat: Option<Rc<RefCell<SystemChatPanel>>>,
     craft_pickup: Option<Rc<CraftPanel>>,
+    combined_inventory: Option<Rc<ReadonlyInventoryPanel>>,
 }
 
 struct RunningFrame {
@@ -701,6 +703,33 @@ impl LiveFixtureHandle {
             resources.craft_pickup = Some(panel);
             Some(weak)
         })
+    }
+
+    pub(crate) fn own_combined_inventory(
+        &self,
+        panel: ReadonlyInventoryPanel,
+    ) -> Option<Weak<ReadonlyInventoryPanel>> {
+        FRAME.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let frame = slot.as_mut().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            let resources = frame.fixture.as_mut()?;
+            if resources.combined_inventory.is_some() {
+                return None;
+            }
+            let panel = Rc::new(panel);
+            let weak = Rc::downgrade(&panel);
+            resources.combined_inventory = Some(panel);
+            Some(weak)
+        })
+    }
+
+    pub(crate) fn clear_combined_inventory(&self) {
+        let retired = FRAME.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let frame = slot.as_mut().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            frame.fixture.as_mut()?.combined_inventory.take()
+        });
+        drop(retired);
     }
 
     pub(crate) fn stop(&self) {
@@ -1374,6 +1403,7 @@ fn start(
     let fixture = live_owner.as_ref().map(|_| FixtureResources {
         system_chat: None,
         craft_pickup: None,
+        combined_inventory: None,
         canvas: canvas.clone(),
         controls: Rc::clone(&controls),
         audio: audio.clone(),
