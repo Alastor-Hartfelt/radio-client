@@ -28,7 +28,7 @@ use crate::{
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
-    loopback_fixture::{combined_target_from_href, craft_target_from_href, door_target_from_href, half_step_target_matches, port as fixture_port, HOST},
+    loopback_fixture::{combined_target_from_href, craft_target_from_href, door_target_from_href, durability_mining_target_matches, half_step_target_matches, port as fixture_port, HOST},
     offline_session::{CombatVictim, OfflineSession, Phase, PlayerLoadRequest, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     player_input_wire::PlayerInput,
@@ -1954,6 +1954,30 @@ pub fn probe_eagler_local_mining_fixture(url: &str, username: &str) -> Result<Pr
     )
 }
 
+/// Exercise repeated survival mining with read-only durability authority
+/// on its exact synthetic Direct fixture. No data or endpoints are saved.
+#[wasm_bindgen]
+pub fn probe_eagler_local_durability_mining(url: &str, username: &str) -> Result<Promise, JsValue> {
+    let invalid = || JsValue::from_str("durability mining requires its exact loopback page, peer and Radio profile");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location"))
+        .map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    if username != "Radio" || !durability_mining_target_matches(&href, url) {
+        return Err(invalid());
+    }
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            mining_probe: true,
+            durability_mining_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to a single recipe-fill request for an explicitly controlled
 /// crafting fixture. The read-only result requires an authoritative snapshot.
 #[wasm_bindgen]
@@ -2235,6 +2259,7 @@ struct DirectFixtureOptions {
     touch_probe: bool,
     placement_probe: bool,
     mining_probe: bool,
+    durability_mining_probe: bool,
     craft_probe: bool,
     craft_pickup_probe: bool,
     craft_table_probe: bool,
@@ -2296,7 +2321,10 @@ fn local_direct_live(
         session.session_mut().arm_fixture_head_yaw()
             .map_err(|_| JsValue::from_str("could not arm the fixture head yaw"))?;
     }
-    if options.mining_probe {
+    if options.durability_mining_probe {
+        session.session_mut().enable_fixture_mining_readonly()
+            .map_err(|e| JsValue::from_str(&format!("could not arm durability mining fixture: {e:?}")))?;
+    } else if options.mining_probe {
         session.session_mut().enable_fixture_mining()
             .map_err(|e| JsValue::from_str(&format!("could not arm mining fixture: {e:?}")))?;
     }
