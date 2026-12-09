@@ -41,6 +41,11 @@ pub(crate) fn durability_mining_target_matches(href: &str, endpoint: &str) -> bo
         .is_some_and(|target| target == endpoint)
 }
 
+pub(crate) fn stair_ascent_target_matches(href: &str, endpoint: &str) -> bool {
+    fixed_page_target(href, "/local-stair-ascent.html", "/local-direct-stair-ascent")
+        .is_some_and(|target| target == endpoint)
+}
+
 fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
     let raw_port = href.strip_prefix("http://127.0.0.1:")?.strip_suffix(page)?;
     let port = raw_port.parse::<u16>().ok()?;
@@ -66,6 +71,18 @@ mod tests {
             assert!(!durability_mining_target_matches(&page, &endpoint.replace("/local-direct-durability-mining", "/local-direct-half-step")));
             assert!(!durability_mining_target_matches(&page.replace("127.0.0.1:", "127.0.0.1:0"), &endpoint));
         }
+    }
+
+    #[test]
+    fn stair_ascent_is_not_the_slab_step_route_or_a_substitutable_socket() {
+        let page = "http://127.0.0.1:41767/local-stair-ascent.html";
+        let endpoint = "ws://127.0.0.1:41767/local-direct-stair-ascent";
+        assert!(stair_ascent_target_matches(page, endpoint));
+        assert!(!half_step_target_matches(page, endpoint));
+        assert!(!stair_ascent_target_matches(page, "ws://127.0.0.1:41768/local-direct-stair-ascent"));
+        assert!(!stair_ascent_target_matches(page, "ws://127.0.0.1:41767/local-direct-half-step"));
+        assert!(!stair_ascent_target_matches("http://localhost:41767/local-stair-ascent.html", endpoint));
+        assert!(!stair_ascent_target_matches(&format!("{page}#other"), endpoint));
     }
 
     #[test]
