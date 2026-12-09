@@ -2141,4 +2141,29 @@ mod tests {
             assert!(state.take_scene_updates().is_empty());
         }
     }
+
+    #[test]
+    fn equipment_and_entity_data_do_not_change_the_tracked_entity() {
+        let mut state = swap_fixture_session();
+        let generation = spawn_combat_peer(&mut state, 42);
+        let entity = *state.entities().get(42).unwrap();
+        let status = state.status_snapshot();
+        let revision = state.entity_revision();
+        state.take_scene_updates();
+        let equipment: &[u8] = &[0x66, 42, 0x80, 1, 0xbf, 7, 0, 0, 5, 1, 0xe2, 7, 0, 0];
+        let metadata: &[u8] = &[0x63, 42, 9, 3, 0x41, 0xa0, 0, 0, 16, 8, 1, 0xff];
+        for body in [equipment, metadata] {
+            let input = state.encode_body(body).unwrap();
+            let result = state.step(&input).unwrap();
+            assert_eq!(result.consumed, input.len());
+            assert!(result.send.is_empty());
+            assert_eq!(state.phase, Phase::Play);
+            assert_eq!(state.status_snapshot(), status);
+            assert_eq!(state.entities().generation(42), Some(generation));
+            assert_eq!(*state.entities().get(42).unwrap(), entity);
+            assert_eq!(state.entity_revision(), revision);
+            assert!(state.take_scene_updates().is_empty());
+            assert!(state.take_combat_observations().is_empty());
+        }
+    }
 }
