@@ -14,11 +14,14 @@ const commands = Buffer.from('10 02 00 01 01 05 00 04 68 65 6c 70 00'.replaceAll
 const playerInfo = Buffer.from([0x46, 0x1d, 1, ...uuid, 5, ...Buffer.from('Radio'), 0, 1, 1, 0x96, 1]);
 const playerRemove = Buffer.from([0x45, 1, ...uuid]);
 const recipes = Buffer.from([0x85, 1, 0, 1, 2, 1, 5, 0xb7, 2, 2, 0, 0]);
+// Active speed effect on the synthetic local entity (23), then removal.
+const updateEffect = Buffer.from([0x84, 1, 23, 0, 1, 0xd8, 4, 6]);
+const removeEffect = Buffer.from([0x4e, 23, 0]);
 const truncatedCommands = Buffer.from([0x10, 1]); // Declares a node; then abruptly ends.
 
 export function expectedMetadata(path) {
   assert.ok(path === playMetadataPath || path === malformedMetadataPath);
-  return (path === playMetadataPath ? [commands, playerInfo, playerRemove, recipes] : [truncatedCommands])
+  return (path === playMetadataPath ? [commands, playerInfo, playerRemove, recipes, updateEffect, removeEffect] : [truncatedCommands])
     .map(frame => Buffer.from(frame));
 }
 
@@ -88,7 +91,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     peer.sendMetadata();
     assert.deepEqual(sent.slice(before), expectedMetadata(playMetadataPath));
     peer.releaseTerrain();
-    assert.deepEqual(peer.metadataEvents, [0x10, 0x46, 0x45, 0x85, 0x2d]);
+    assert.deepEqual(peer.metadataEvents, [0x10, 0x46, 0x45, 0x85, 0x84, 0x4e, 0x2d]);
     assert.equal(sent.at(-1)[0], 0x2d);
     assert.throws(() => peer.receive(Buffer.from([0x06]), true), /unexpected extra/);
   });
