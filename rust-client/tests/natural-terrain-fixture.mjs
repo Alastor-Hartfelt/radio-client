@@ -7,17 +7,18 @@ import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 import { WebSocketServer } from 'ws';
 import {
-  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath, netherTerrainPath, masonryTerrainPath, woodTerrainPath, glassTerrainPath,
+  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath, netherTerrainPath, masonryTerrainPath, woodTerrainPath, glassTerrainPath, leavesTerrainPath,
 } from './natural-terrain-peer.mjs';
 
 const host = '127.0.0.1';
 const routes = { natural: naturalTerrainPath, ore: oreTerrainPath, nether: netherTerrainPath,
-  masonry: masonryTerrainPath, wood: woodTerrainPath, glass: glassTerrainPath };
+  masonry: masonryTerrainPath, wood: woodTerrainPath, glass: glassTerrainPath, leaves: leavesTerrainPath };
 const selected = Object.keys(routes).filter(key => process.argv.includes('--' + key));
 assert.ok(selected.length <= 1);
 const kind = selected[0] ?? 'natural';
 const ore = kind === 'ore';
 const nether = kind === 'nether';
+const withWitness = kind === 'glass' || kind === 'leaves';
 const routePath = routes[kind];
 const js = '/pkg/radio_rust_web.js';
 const wasm = '/pkg/radio_rust_web_bg.wasm';
@@ -77,7 +78,9 @@ function assertMaterialPixels(png) {
           ? { jungle: [120, 84, 56], cherry: [68, 41, 56], mangrove: [66, 53, 41], pale: [152, 148, 141] }
           : kind === 'glass'
             ? { clear: [124, 163, 178], blue: [34, 62, 142], red: [135, 23, 28], tinted: [81, 68, 105] }
-            : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
+            : kind === 'leaves'
+              ? { spruce: [32, 81, 68], cherry: [165, 90, 126], oak: [60, 107, 36], pale: [116, 126, 105] }
+              : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
   const hits = Object.fromEntries(Object.keys(expected).map(name => [name, 0]));
   let placeholder = 0;
   for (let i = 0; i < png.data.length; i += 4) {
@@ -151,7 +154,7 @@ try {
 
   async function center() {
     const expectedAck = peer.teleportAcks + 1;
-    const position = kind === 'glass' ? [8.5, 1, 11.5] : naturalCamera.position;
+    const position = withWitness ? [8.5, 1, 11.5] : naturalCamera.position;
     peer.sendTeleport({ ...naturalCamera, position });
     await until(() => peer.teleportAcks === expectedAck, 'camera teleport missing exact position echo');
     const z = position[2].toFixed(3);
@@ -178,13 +181,13 @@ try {
   await center();
   const before = await screenshot();
   assertMaterialPixels(before);
-  if (kind === 'glass') {
+  if (withWitness) {
     const center = (Math.floor(before.height / 2) * before.width + Math.floor(before.width / 2)) * 4;
     const rgb = [...before.data.subarray(center, center + 3)];
     assert.ok([133, 69, 36].every((channel, i) => Math.abs(channel - rgb[i]) < 7),
-      'center sees opaque red-sandstone behind the clear frame: ' + rgb);
+      'center sees opaque red-sandstone through the cutout: ' + rgb);
     await canvas.click({ button: 'right' });
-    await until(() => peer.hits.length === 1, 'exact full glass cell target not observed');
+    await until(() => peer.hits.length === 1, 'exact full cutout cell target not observed');
   }
   const obstructed = pose => pose.collided && pose.onGround && pose.z >= 8.29 && pose.z < 8.65;
   if (ore) await page.evaluate(() => resetDomCalls());
@@ -200,7 +203,7 @@ try {
   await remesh(peer.clearCenter);
   const hole = await screenshot();
   assert.ok(changed(before, hole) > (kind === 'glass' ? 22 : 100), 'authoritative single air block did not render a visible hole');
-  if (kind === 'glass') {
+  if (withWitness) {
     await canvas.click({ button: 'right' });
     await until(() => peer.hits.length === 2, 'opaque witness did not become the next target');
     assert.deepEqual(peer.hits, [7, 6]);
@@ -222,7 +225,9 @@ try {
       ? 'Chromium/WASM verified strict netherrack, soul soil, basalt and smooth basalt pixels, collision and authoritative passage.'
       : kind === 'glass'
         ? 'Chromium WebGL2 sees the opaque witness through the framed glass; the wire still selects and collides with glass until authoritative removal.'
-        : kind === 'masonry' || kind === 'wood'
+        : kind === 'leaves'
+          ? 'Chromium WebGL2 sees the opaque witness through four dry foliage proxies; aim and movement still hit the full-block bounds.'
+          : kind === 'masonry' || kind === 'wood'
           ? `Chromium/WASM WebGL2 verified strict ${kind} proxy pixels, full wall collision, and passage after authoritative air updates.`
           : 'Chromium/WASM WebGL2 verified strict sand, gravel, clay and diorite pixels, clay collision, and one-column remeshing plus passage after authoritative air updates.');
 } finally {

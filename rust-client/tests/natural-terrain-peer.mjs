@@ -10,6 +10,7 @@ export const netherTerrainPath = '/nether-terrain';
 export const masonryTerrainPath = '/masonry-terrain';
 export const woodTerrainPath = '/wood-terrain';
 export const glassTerrainPath = '/glass-terrain';
+export const leavesTerrainPath = '/leaves-terrain';
 export const naturalTerrainUsername = directInteractiveUsername;
 export const naturalCamera = Object.freeze({ position: Object.freeze([8.5, 1, 12.5]), yaw: 180, pitch: 0 });
 // Air, grass, sand, gravel, clay, diorite. Original registry IDs, not renderer colors.
@@ -20,6 +21,8 @@ const masonryPalette = [0, 9, 14, 3368, 7754, 13480];
 const woodPalette = [0, 9, 18, 151, 222, 25];
 // Four verified frame colors plus a solid red-orange red-sandstone witness.
 const glassPalette = [0, 9, 7_112, 7_109, 562, 27_161, 13_249];
+// Native-style distance 1 dry spruce/cherry/oak; dry default pale oak.
+const leavesPalette = [0, 9, 283, 395, 255, 475, 13_249];
 
 function varint(value) {
   const bytes = [];
@@ -31,8 +34,9 @@ function varint(value) {
 }
 
 export function fixtureNaturalColumn(kind = "natural") {
-  const palette = { natural: naturalPalette, ore: orePalette, nether: netherPalette, masonry: masonryPalette, wood: woodPalette, glass: glassPalette }[kind];
+  const palette = { natural: naturalPalette, ore: orePalette, nether: netherPalette, masonry: masonryPalette, wood: woodPalette, glass: glassPalette, leaves: leavesPalette }[kind];
   assert.ok(palette, "unknown terrain fixture palette");
+  const withWitness = kind === 'glass' || kind === 'leaves';
   const longs = Buffer.alloc(2048);
   let occupied = 0;
   for (let y = 0; y < 16; y++) {
@@ -40,7 +44,7 @@ export function fixtureNaturalColumn(kind = "natural") {
       let word = 0n;
       for (let x = 0; x < 16; x++) {
         const index = y === 0 ? 1
-          : kind === 'glass' && x === 8 && y === 2 && z === 6 ? 6
+          : withWitness && x === 8 && y === 2 && z === 6 ? 6
           : y <= 3 && z === 7 && x >= 4 && x < 12 ? 2 + ((x - 4) >> 1) : 0;
         if (index) ++occupied;
         word |= BigInt(index) << BigInt(x * 4);
@@ -72,9 +76,10 @@ function removeRemaining(withWitness = false) {
 export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
   let stage = 'wall';
   const hits = [];
+  const withWitness = kind === 'glass' || kind === 'leaves';
   const peer = createDirectInteractivePeer({
     send, column: () => fixtureNaturalColumn(kind),
-    onPlayMessage: kind === 'glass' ? message => {
+    onPlayMessage: withWitness ? message => {
       if (message[0] === 0x3f) {
         assert.deepEqual(message, Buffer.from([0x3f, 0]), 'one right-click main-hand swing');
         return true;
@@ -109,7 +114,7 @@ export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
     },
     clearPassage() {
       assert.equal(stage, 'hole');
-      peer.sendPlay(removeRemaining(kind === 'glass'));
+      peer.sendPlay(removeRemaining(withWitness));
       stage = 'passage';
     },
   });
@@ -166,6 +171,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const witness = packet.readBigUInt64BE(at + (2 * 16 + 6) * 8);
     assert.equal((witness >> 32n) & 15n, 6n);
     assert.deepEqual(removeRemaining(true), Buffer.from('54000000000000000003f110f310e210', 'hex'));
+  });
+
+  test('leaf fixture keeps exact natural dry state bytes instead of local materials', () => {
+    const packet = fixtureNaturalColumn('leaves');
+    const at = packet.length - 7 - 2 - 2048;
+    const expected = Buffer.from('00099b028b03ff01db03c167', 'hex');
+    assert.deepEqual(packet.subarray(at - expected.length, at), expected);
+    assert.equal(packet.readUInt16BE(at - expected.length - 6), 281);
   });
 
 }
