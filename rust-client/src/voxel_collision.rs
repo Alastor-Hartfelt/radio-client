@@ -210,7 +210,7 @@ fn loaded_bounds(
         match lookup_block_shape(world.block(x, y, z)) {
             ShapeLookup::Empty => return None,
             ShapeLookup::Solid(shape) => {
-                return Some((shape.bounds.translated(pos.map(f64::from))?, HorizontalBlocker::Solid));
+                return Some((shape.collision_bounds().translated(pos.map(f64::from))?, HorizontalBlocker::Solid));
             }
             ShapeLookup::Unverified | ShapeLookup::InvalidState => {}
         }
@@ -220,11 +220,11 @@ fn loaded_bounds(
 }
 
 
-/// Shared solid bounds for horizontal collision and block targeting. Unknown
+/// Physical bounds for movement. Unknown
 /// and invalid non-air states keep the preview's conservative cube fallback.
 pub(crate) fn solid_bounds(state: BlockState, block: [i32; 3]) -> Option<Aabb> {
     let local = match lookup_block_shape(state) {
-        ShapeLookup::Solid(shape) => shape.bounds,
+        ShapeLookup::Solid(shape) => shape.collision_bounds(),
         ShapeLookup::Empty => return None,
         ShapeLookup::Unverified | ShapeLookup::InvalidState => Aabb::new([0.0; 3], [1.0; 3])?,
     };
@@ -604,4 +604,17 @@ mod tests {
         assert!(move_horizontal_loaded(&world, [0.5, EYE_HEIGHT, 0.5], [5.0, 0.0], |_| panic!("invalid"))
             .invalid);
     }
+    #[test]
+    fn vertical_sweep_lands_on_verified_farmland_and_path_tops() {
+        for state in [5_319, 5_326, 14_815] {
+            let mut world = World::default();
+            world.set_block(-2, -1, -2, state);
+            let moved = move_vertical(&world, [-1.5, 2.0, -1.5], -1.5, |_| true);
+            assert_eq!(moved.contact, VerticalContact::Floor);
+            assert!((moved.eye[1] - (EYE_HEIGHT - 0.0625)).abs() < 0.001);
+            let bounds = solid_bounds(state, [-2, -1, -2]).unwrap();
+            assert_eq!(bounds.max()[1], -0.0625);
+        }
+    }
+
 }

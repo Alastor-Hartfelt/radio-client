@@ -1,6 +1,15 @@
-//! Bounded voxel traversal with exact intersection of preview solid bounds.
-//! Waterlogged fluid and non-solid block outlines are not targeted.
-use crate::{block_shapes::Aabb, voxel_collision::solid_bounds, world::World};
+//! Bounded voxel traversal with exact intersection of verified preview outlines.
+//! Waterlogged fluid and unverified outlines are not modeled.
+use crate::{block_shapes::{lookup_block_shape, Aabb, ShapeLookup}, world::{BlockState, World}};
+
+fn outline_bounds(state: BlockState, position: [i32; 3]) -> Option<Aabb> {
+    let local = match lookup_block_shape(state) {
+        ShapeLookup::Solid(shape) => shape.bounds,
+        ShapeLookup::Empty => return None,
+        ShapeLookup::Unverified | ShapeLookup::InvalidState => Aabb::new([0.0; 3], [1.0; 3])?,
+    };
+    local.translated(position.map(f64::from))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Face {
@@ -66,7 +75,7 @@ pub fn target(world: &World, origin: [f32; 3], direction: [f32; 3], reach: f32) 
         }
     });
     for cell in 0..MAX_STEPS {
-        if let Some(bounds) = solid_bounds(world.block(block[0], block[1], block[2]), block) {
+        if let Some(bounds) = outline_bounds(world.block(block[0], block[1], block[2]), block) {
             if let Some((distance, face)) = enter_solid(bounds, block, origin, dir) {
                 // Keep the old no-hit behavior when the ray starts within a
                 // solid. An origin in the empty part of a slab may hit later.
@@ -216,4 +225,17 @@ mod tests {
         world.set_block(1, 0, 0, 13_333);
         assert!(target(&world, [0.5, 0.75, 0.5], [1.0, 0.0, 0.0], 1.0).is_none());
     }
+    #[test]
+    fn low_terrain_targets_use_exact_outline_and_leave_top_gap() {
+        let mut world = World::default();
+        for state in [5_319, 5_326, 14_815] {
+            world.set_block(-2, -1, -2, state);
+            let top = target(&world, [-1.5, 1.0, -1.5], [0.0, -1.0, 0.0], 4.0).unwrap();
+            assert_eq!(top.block, [-2, -1, -2]);
+            assert_eq!(top.face, Face::Up);
+            assert_eq!(top.cursor[1], 15.0 / 16.0);
+            assert!(target(&world, [-2.5, -0.03125, -1.5], [1.0, 0.0, 0.0], 3.0).is_none());
+        }
+    }
+
 }
