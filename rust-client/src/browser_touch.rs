@@ -4,10 +4,11 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
-use web_sys::{Element, Event, EventTarget, KeyboardEvent, PointerEvent};
+use web_sys::{Document, Element, Event, EventTarget, KeyboardEvent, PointerEvent};
 
 const PANEL_ID: &str = "fixture-touch-controls";
 const MAX_POINTERS: usize = 10;
+const MAX_DOOR_TAP_DRAG_PX: i32 = 10;
 const CSS: &str = r#"
 #fixture-touch-controls {
     position:fixed; z-index:10; box-sizing:border-box;
@@ -45,14 +46,16 @@ enum Action {
     Left,
     Right,
     Jump,
+    DoorUse,
 }
 
-const BUTTONS: [(Action, &str, &str, &str); 5] = [
+const BUTTONS: [(Action, &str, &str, &str); 6] = [
     (Action::Forward, "forward", "Hold to move forward", "▲"),
     (Action::Back, "back", "Hold to move backward", "▼"),
     (Action::Left, "left", "Hold to move left", "◀"),
     (Action::Right, "right", "Hold to move right", "▶"),
     (Action::Jump, "jump", "Jump", "Jump"),
+    (Action::DoorUse, "use-door", "Use door", "Use door"),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -63,14 +66,38 @@ pub(crate) struct TouchSample {
     pub(crate) active: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DoorPress {
+    pointer: i32,
+    origin: [i32; 2],
+}
+
+impl DoorPress {
+    fn matches(self, event: &PointerEvent) -> bool {
+        self.pointer == event.pointer_id()
+    }
+
+    fn within_drag_limit(self, event: &PointerEvent) -> bool {
+        let dx = event.client_x().abs_diff(self.origin[0]);
+        let dy = event.client_y().abs_diff(self.origin[1]);
+        let limit = MAX_DOOR_TAP_DRAG_PX as u32;
+        dx <= limit && dy <= limit && dx * dx + dy * dy <= limit * limit
+    }
+}
+
 struct State {
     enabled: bool,
     pointers: BTreeMap<i32, Action>,
     keys: [u8; BUTTONS.len()],
+    door_press: Option<DoorPress>,
+    door_use_pending: bool,
 }
 
 impl State {
     fn held(&self, action: Action) -> bool {
+        if action == Action::DoorUse {
+            return self.enabled && self.door_press.is_some();
+        }
         self.enabled
             && (self.keys[action as usize] != 0 || self.pointers.values().any(|a| *a == action))
     }
@@ -79,14 +106,16 @@ impl State {
 struct Contents {
     state: RefCell<State>,
     panel: Element,
-    buttons: Vec<Element>,
+    buttons: [Option<Element>; BUTTONS.len()],
 }
 
 impl Contents {
     fn refresh(&self) {
         let state = self.state.borrow();
         for (action, ..) in BUTTONS {
-            let button = &self.buttons[action as usize];
+            let Some(button) = &self.buttons[action as usize] else {
+                continue;
+            };
             let pressed = if state.held(action) { "true" } else { "false" };
             let _ = button.set_attribute("aria-pressed", pressed);
             let _ = button.set_attribute("data-held", pressed);
@@ -94,15 +123,21 @@ impl Contents {
     }
 
     fn clear(&self) {
-        let pointers = {
+        let (pointers, door_press) = {
             let mut state = self.state.borrow_mut();
             state.keys.fill(0);
-            std::mem::take(&mut state.pointers)
+            state.door_use_pending = false;
+            (std::mem::take(&mut state.pointers), state.door_press.take())
         };
-        for (pointer, action) in pointers {
-            let button = &self.buttons[action as usize];
-            if button.has_pointer_capture(pointer) {
-                let _ = button.release_pointer_capture(pointer);
+        for (pointer, action) in pointers.into_iter().chain(
+            door_press
+                .into_iter()
+                .map(|press| (press.pointer, Action::DoorUse)),
+        ) {
+            if let Some(button) = &self.buttons[action as usize] {
+                if button.has_pointer_capture(pointer) {
+                    let _ = button.release_pointer_capture(pointer);
+                }
             }
         }
         self.refresh();
@@ -132,6 +167,12 @@ impl TouchInput {
         }
     }
 
+    /// Consume one completed trusted door tap; DOM never retains transport.
+    pub(crate) fn take_door_use(&self) -> bool {
+        let mut state = self.0.state.borrow_mut();
+        state.enabled && std::mem::take(&mut state.door_use_pending)
+    }
+
     pub(crate) fn clear(&self) {
         self.0.clear();
     }
@@ -140,7 +181,7 @@ impl TouchInput {
         self.0.state.borrow_mut().enabled = false;
         self.clear();
         let _ = self.0.panel.set_attribute("data-state", "disconnected");
-        for button in &self.0.buttons {
+        for button in self.0.buttons.iter().flatten() {
             let _ = button.set_attribute("disabled", "");
         }
     }
@@ -187,6 +228,14 @@ pub(crate) struct TouchControls {
 
 impl TouchControls {
     pub(crate) fn mount(parent: &Element) -> Result<Self, JsValue> {
+        Self::mount_mode(parent, false)
+    }
+
+    pub(crate) fn mount_door(parent: &Element) -> Result<Self, JsValue> {
+        Self::mount_mode(parent, true)
+    }
+
+    fn mount_mode(parent: &Element, door: bool) -> Result<Self, JsValue> {
         let document = parent
             .owner_document()
             .ok_or_else(|| JsValue::from_str("touch controls require a document"))?;
@@ -212,21 +261,24 @@ impl TouchControls {
         dpad.set_attribute("aria-label", "Movement directions")?;
         panel.append_child(&dpad)?;
 
-        let mut buttons = Vec::with_capacity(BUTTONS.len());
+        let mut buttons = std::array::from_fn(|_| None);
         for (action, name, label, text) in BUTTONS {
+            if (door && action == Action::Jump) || (!door && action == Action::DoorUse) {
+                continue;
+            }
             let button = document.create_element("button")?;
             button.set_id(&format!("fixture-touch-{name}"));
             button.set_attribute("type", "button")?;
             button.set_attribute("data-action", name)?;
             button.set_attribute("aria-label", label)?;
             button.set_text_content(Some(text));
-            let container = if action == Action::Jump {
+            let container = if matches!(action, Action::Jump | Action::DoorUse) {
                 &panel
             } else {
                 &dpad
             };
             container.append_child(&button)?;
-            buttons.push(button);
+            buttons[action as usize] = Some(button);
         }
 
         let contents = Rc::new(Contents {
@@ -234,6 +286,8 @@ impl TouchControls {
                 enabled: true,
                 pointers: BTreeMap::new(),
                 keys: [0; BUTTONS.len()],
+                door_press: None,
+                door_use_pending: false,
             }),
             panel,
             buttons,
@@ -244,7 +298,13 @@ impl TouchControls {
             listeners: Vec::new(),
         };
         for (action, ..) in BUTTONS {
-            control.attach_button(action)?;
+            if let Some(button) = control.input.0.buttons[action as usize].clone() {
+                if action == Action::DoorUse {
+                    control.attach_door_button(&document, &button)?;
+                } else {
+                    control.attach_button(action, &button)?;
+                }
+            }
         }
         for event in ["blur", "pagehide"] {
             let input = control.handle();
@@ -273,8 +333,137 @@ impl TouchControls {
         self.input.clone()
     }
 
-    fn attach_button(&mut self, action: Action) -> Result<(), JsValue> {
-        let button = self.input.0.buttons[action as usize].clone();
+    fn attach_door_button(&mut self, document: &Document, button: &Element) -> Result<(), JsValue> {
+        let target = button.clone();
+        let input = self.handle();
+        self.listeners.push(Listener::install(
+            button.as_ref(),
+            "pointerdown",
+            move |event: PointerEvent| {
+                if !event.is_trusted() || event.pointer_type() != "touch" || event.button() != 0 {
+                    return;
+                }
+                let pointer = event.pointer_id();
+                {
+                    let state = input.0.state.borrow();
+                    if !state.enabled
+                        || state.door_press.is_some()
+                        || state.door_use_pending
+                        || state.pointers.len() >= MAX_POINTERS
+                        || state.pointers.contains_key(&pointer)
+                    {
+                        return;
+                    }
+                }
+                if target.set_pointer_capture(pointer).is_err() {
+                    return;
+                }
+                input.0.state.borrow_mut().door_press = Some(DoorPress {
+                    pointer,
+                    origin: [event.client_x(), event.client_y()],
+                });
+                input.0.refresh();
+                event.prevent_default();
+                event.stop_propagation();
+            },
+        )?);
+
+        let target = button.clone();
+        let input = self.handle();
+        self.listeners.push(Listener::install(
+            button.as_ref(),
+            "pointermove",
+            move |event: PointerEvent| {
+                if !event.is_trusted() {
+                    return;
+                }
+                let cancelled = {
+                    let mut state = input.0.state.borrow_mut();
+                    if state.door_press.is_some_and(|press| {
+                        press.matches(&event) && !press.within_drag_limit(&event)
+                    }) {
+                        state.door_press.take();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if cancelled {
+                    let pointer = event.pointer_id();
+                    if target.has_pointer_capture(pointer) {
+                        let _ = target.release_pointer_capture(pointer);
+                    }
+                    input.0.refresh();
+                }
+            },
+        )?);
+
+        let target = button.clone();
+        let doc = document.clone();
+        let input = self.handle();
+        self.listeners.push(Listener::install(
+            button.as_ref(),
+            "pointerup",
+            move |event: PointerEvent| {
+                if !event.is_trusted() || event.pointer_type() != "touch" {
+                    return;
+                }
+                let press = {
+                    let mut state = input.0.state.borrow_mut();
+                    if !state.enabled
+                        || !state.door_press.is_some_and(|press| press.matches(&event))
+                    {
+                        return;
+                    }
+                    state.door_press.take()
+                };
+                if press.is_some_and(|press| press.within_drag_limit(&event))
+                    && target.has_pointer_capture(event.pointer_id())
+                    && doc
+                        .element_from_point(event.client_x() as f32, event.client_y() as f32)
+                        .is_some_and(|element| element.is_same_node(Some(target.as_ref())))
+                {
+                    input.0.state.borrow_mut().door_use_pending = true;
+                }
+                input.0.refresh();
+                event.prevent_default();
+                event.stop_propagation();
+            },
+        )?);
+
+        for name in ["pointercancel", "lostpointercapture"] {
+            let input = self.handle();
+            self.listeners.push(Listener::install(
+                button.as_ref(),
+                name,
+                move |event: PointerEvent| {
+                    if !event.is_trusted() {
+                        return;
+                    }
+                    let cancelled = {
+                        let mut state = input.0.state.borrow_mut();
+                        if state.door_press.is_some_and(|press| press.matches(&event)) {
+                            state.door_press.take();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if cancelled {
+                        input.0.refresh();
+                    }
+                },
+            )?);
+        }
+        self.listeners.push(Listener::install(
+            button.as_ref(),
+            "contextmenu",
+            move |event: Event| event.prevent_default(),
+        )?);
+        Ok(())
+    }
+
+    fn attach_button(&mut self, action: Action, button: &Element) -> Result<(), JsValue> {
         let target = button.clone();
         let input = self.handle();
         self.listeners.push(Listener::install(
@@ -288,8 +477,12 @@ impl TouchControls {
                 {
                     let state = input.0.state.borrow();
                     if !state.enabled
-                        || state.pointers.len() >= MAX_POINTERS
+                        || state.pointers.len() + usize::from(state.door_press.is_some())
+                            >= MAX_POINTERS
                         || state.pointers.contains_key(&pointer)
+                        || state
+                            .door_press
+                            .is_some_and(|press| press.pointer == pointer)
                     {
                         return;
                     }
