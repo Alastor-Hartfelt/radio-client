@@ -123,6 +123,18 @@ On a capable machine, use `node tests/combined-local-play-fixture.mjs --require-
 to require an actual rendered WebGPU frame, reject fallback as a pass, and
 exercise device loss and manual WebGL2 recovery.
 
+### Optional local crafting test
+The standalone `local-craft.html` page is separate from read-only Local Play
+and requires its numeric loopback Direct harness. In desktop Chromium, aim
+at the table and right-click; the authoritative crafting menu allows one
+recipe fill and one server-confirmed pickup of four oak planks. It has no
+server address field, no account sign-in, and no real-server claim.
+
+Run `node tests/local-craft-table-fixture.mjs --menu-id=1` or
+`node tests/local-craft-table-fixture.mjs --menu-id=100` after packaging to
+exercise separate stock menu-ID endpoints. Omitting the argument runs the
+fixture with ID 2.
+
 ### Reading build-size and startup measurements
 
 Run `node scripts/report-preview-size.mjs` after packaging, or open the Rust CI job summary. The report counts startup files the browser actually needs, not TypeScript declarations or the artifact ZIP. It lists forced WebGL2 and the additional WebGPU-attempt cost separately. Gzip sizes are estimates, not measured network transfer.
