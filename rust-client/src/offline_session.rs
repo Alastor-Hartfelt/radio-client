@@ -2072,4 +2072,42 @@ mod tests {
         assert_eq!(state.step(&[4, 0x89, 0x01, 0, 0]),
             Err(SessionError::Play(PlayError::ServerLinks(crate::server_links::ServerLinksError::TrailingBytes))));
     }
+
+    #[test]
+    fn play_startup_metadata_leaves_session_and_outgoing_stream_unchanged() {
+        let mut state = swap_fixture_session();
+        let prior_position = state.play_entry().unwrap().position;
+        let prior_entity_revision = state.entity_revision;
+        state.take_scene_updates();
+
+        let commands: &[u8] = &[0x10, 2, 0, 1, 1, 5, 0, 4, b'h', b'e', b'l', b'p', 0];
+        let mut profile = vec![0x46, 1, 1];
+        profile.extend([0x24; 16]);
+        profile.extend([5, b'R', b'a', b'd', b'i', b'o', 0]);
+        let mut remove = vec![0x45, 1];
+        remove.extend([0x24; 16]);
+        let recipes: &[u8] = &[0x85, 1, 0, 1, 2, 1, 5, 0xb7, 2, 2, 0, 0];
+
+        for body in [commands, &profile, &remove, recipes] {
+            let frame = state.encode_body(body).unwrap();
+            let step = state.step(&frame).unwrap();
+            assert_eq!(step.consumed, frame.len());
+            assert!(step.send.is_empty());
+            assert_eq!(state.phase, Phase::Play);
+            assert_eq!(state.play_entry().unwrap().position, prior_position);
+            assert_eq!(state.entity_revision, prior_entity_revision);
+            assert!(state.take_scene_updates().is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_startup_metadata_still_stops_the_strict_session() {
+        let mut state = swap_fixture_session();
+        let invalid = state.encode_body(&[0x10, 0, 0]).unwrap();
+        assert!(matches!(
+            state.step(&invalid),
+            Err(SessionError::Play(PlayError::CommandTree(_)))
+        ));
+        assert_eq!(state.phase, Phase::Stopped);
+    }
 }
