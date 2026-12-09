@@ -465,6 +465,7 @@ fn attach_controls(
     desktop_preview_jump: bool,
     scoped_survival_hotbar: bool,
     scoped_survival_stone: bool,
+    scoped_survival_dirt: bool,
     input_intent: Option<SharedInputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
@@ -478,6 +479,20 @@ fn attach_controls(
         let input_intent = input_intent.clone();
         let observer_document = break_document.clone();
         listen(listeners, canvas, name, move |event: KeyboardEvent| {
+            if scoped_survival_dirt {
+                if event.is_trusted() && event.code() == "KeyW" {
+                    let plain = !(event.alt_key() || event.ctrl_key() || event.meta_key() || event.shift_key());
+                    if !pressed || (!event.repeat() && plain && observer_document.as_ref()
+                        .is_some_and(|doc| fixture_canvas_active(doc, &target)))
+                    {
+                        control.borrow_mut().input.key("KeyW", pressed);
+                    }
+                    event.prevent_default();
+                } else if event.is_trusted() && pressed {
+                    control.borrow_mut().input.key("KeyW", false);
+                }
+                return;
+            }
             if readonly_direct_observer {
                 if !event.is_trusted() {
                     return;
@@ -1002,6 +1017,16 @@ impl LiveFixtureHandle {
         }
     }
 
+    pub(crate) fn retire_survival_dirt_marker(&self) {
+        FRAME.with(|slot| {
+            let slot = slot.borrow();
+            if let Some(fixture) = slot.as_ref().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))
+                .and_then(|frame| frame.fixture.as_ref()) {
+                let _ = fixture.canvas.set_attribute("data-survival-dirt-stage", crate::scoped_survival_dirt::Stage::Retired.label());
+            }
+        });
+    }
+
     pub(crate) fn stop(&self) {
         retire_fixture(&self.0);
     }
@@ -1120,6 +1145,9 @@ pub(crate) struct LiveTerrain {
     pub(crate) preview_names: Option<Vec<(i32, String)>>,
     pub(crate) preview_dimension_loaded: Option<(u64, PreviewDimension)>,
     pub(crate) preview_loaded_epoch: Option<u64>,
+    pub(crate) survival_dirt_stage: Option<crate::scoped_survival_dirt::Stage>,
+    pub(crate) survival_dirt_promotable: bool,
+    pub(crate) survival_dirt_loaded_epoch: Option<u64>,
     pub(crate) preview_vitals: Vitals,
     pub sounds: Vec<SoundCue>,
     pub connected: bool,
@@ -1196,6 +1224,7 @@ enum TerrainPreview {
         preview_look_kind: Option<PreviewLookKind>,
         scoped_survival_hotbar: bool,
         scoped_survival_stone: bool,
+        scoped_survival_dirt: bool,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -1543,6 +1572,7 @@ pub(crate) fn start_live_fixture(
     preview_look_kind: Option<PreviewLookKind>,
     scoped_survival_hotbar: bool,
     scoped_survival_stone: bool,
+    scoped_survival_dirt: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1599,6 +1629,7 @@ pub(crate) fn start_live_fixture(
                 preview_look_kind,
                 scoped_survival_hotbar,
                 scoped_survival_stone,
+                scoped_survival_dirt,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1734,6 +1765,8 @@ fn start(
     };
     let scoped_survival_hotbar = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { scoped_survival_hotbar: true, .. }));
+    let scoped_survival_dirt = preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { scoped_survival_dirt: true, .. }));
     let scoped_survival_stone = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { scoped_survival_stone: true, .. }));
     if (scoped_survival_stone && (!mining_enabled || readonly_direct_observer || creative_break_fixture))
@@ -1754,7 +1787,7 @@ fn start(
         attach_controls(
             &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
             door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer,
-            desktop_preview_jump, scoped_survival_hotbar, scoped_survival_stone, input_intent.clone(), &mut listeners,
+            desktop_preview_jump, scoped_survival_hotbar, scoped_survival_stone, scoped_survival_dirt, input_intent.clone(), &mut listeners,
         )?;
     }
 
@@ -1912,6 +1945,7 @@ fn start(
     };
     let mut submitted_presence = Vec::new();
     let mut drawn_presence: Option<(u64, SceneRevisions, Vec<i32>)> = None;
+    let mut last_survival_dirt_stage = None;
     let mut rendered_lead_x = None;
     let mut last_hurt_requested: Option<EntityLifetime> = None;
     let mut rendered_hurt_id = None;
@@ -2333,6 +2367,11 @@ fn start(
             let speed = if stance == PlayerStance::Crouching { 1.5 } else { 5.0 };
             target.move_horizontal(side, forward, speed * dt);
             if roundtrip.is_some() && forward < 0.0 { target.position[2] = target.position[2].min(12.5); }
+            if scoped_survival_dirt && forward > 0.0 {
+                // Keep the camera inside the final grounded proof window even
+                // if the next movement packet is delayed by the throttle.
+                target.position[2] = target.position[2].max(7.55);
+            }
             let delta = [
                 target.position[0] - camera.position[0],
                 target.position[2] - camera.position[2],
@@ -2906,6 +2945,9 @@ fn start(
                     && applied_motion_epoch == epoch && applied_scene == Some(stamp)
                 {
                     live.creative_break_open_drawn = true;
+                    if live.survival_dirt_stage == Some(crate::scoped_survival_dirt::Stage::AwaitingAuthority) {
+                        live.survival_dirt_stage = Some(crate::scoped_survival_dirt::Stage::Passage);
+                    }
                 }
             }
             if let (Some((epoch, stamp)), Some(TerrainPreview::Live { state, .. })) =
@@ -3047,6 +3089,25 @@ fn start(
         }
         if !frame_is_current(&frame_owner) {
             return;
+        }
+        if scoped_survival_dirt {
+            use crate::scoped_survival_dirt::{Stage, BLOCK};
+            if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+                let mut world = state.borrow_mut();
+                if matches!(world.survival_dirt_stage, Some(Stage::Waiting | Stage::Ready)) {
+                    let current = world.survival_dirt_promotable && world.connected && world.motion_anchor_ready
+                        && !world.bundle_open && world.correction.is_none() && world.survival_dirt_loaded_epoch == Some(world.motion_epoch)
+                        && applied_motion_epoch == world.motion_epoch && applied_scene == Some(world.scene_stamp)
+                        && world.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == world.motion_epoch)
+                        && renderer.count() > 0 && width > 0 && height > 0 && !document.hidden()
+                        && grounded == Some(true) && mining_target(&world, camera, view, stance).is_some_and(|(hit, mat)|
+                            hit.block == BLOCK && hit.face == voxel_target::Face::South
+                                && mat == PreviewMaterial::Soil as u32);
+                    world.survival_dirt_stage = Some(if current { Stage::Ready } else { Stage::Waiting });
+                }
+                publish_changed(&canvas, "data-survival-dirt-stage", &mut last_survival_dirt_stage,
+                    world.survival_dirt_stage, |stage| stage.map_or("", Stage::label).to_owned());
+            }
         }
         if dimension_panel.is_some() || vitals_panel.is_some() {
             if let Some(TerrainPreview::Live { state, .. }) = &terrain {
