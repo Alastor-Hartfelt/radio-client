@@ -193,6 +193,7 @@ pub struct OfflineSession {
     entities: EntityCache,
     velocity: std::collections::BTreeMap<i32, [f64; 3]>,
     entity_revision: u64,
+    entity_snaps: std::collections::BTreeSet<i32>,
 }
 
 impl OfflineSession {
@@ -282,6 +283,12 @@ impl OfflineSession {
 
     pub fn entities(&self) -> &EntityCache {
         &self.entities
+    }
+
+    /// Presentation hint for explicit teleports in this dispatch. Gameplay
+    /// continues to read authoritative entity coordinates regardless.
+    pub fn take_entity_snaps(&mut self) -> std::collections::BTreeSet<i32> {
+        std::mem::take(&mut self.entity_snaps)
     }
 
     pub fn entity_revision(&self) -> u64 {
@@ -934,10 +941,12 @@ impl OfflineSession {
                     )
                     .map_err(SessionError::EntityCache)?;
                 self.velocity.insert(teleport.id, transform.velocity);
+                self.entity_snaps.insert(teleport.id);
             }
             EntityPacket::Remove(ids) => {
                 for id in ids {
                     self.entities.remove(id);
+                    self.entity_snaps.remove(&id);
                     self.velocity.remove(&id);
                 }
             }
@@ -1197,6 +1206,7 @@ impl OfflineSession {
                 self.fixture_craft.invalidate();
                 self.queue_scene(SceneUpdate::Reset)?;
                 self.entities.clear();
+                self.entity_snaps.clear();
                 self.velocity.clear();
                 self.entity_revision = self.entity_revision.wrapping_add(1);
                 Ok(Vec::new())
