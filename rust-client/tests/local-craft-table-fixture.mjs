@@ -208,6 +208,11 @@ try {
   await aim(8.5);
   await until(async () => await tablePixels() > 500, 'raw stock table not visible in Chromium');
   await assertNoCraft();
+  await canvas.click({ button: 'right' });
+  await fence();
+  assert.deepEqual(session.requests, [], 'no right-click without a server-confirmed empty hand');
+  session.peer.sendPlay(Buffer.concat([Buffer.from([0x12, 0, 1, 46]), Buffer.alloc(47)]));
+  await fence();
 
   if (unsolicited) {
     session.openScreen();
