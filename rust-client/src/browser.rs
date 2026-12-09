@@ -6,7 +6,10 @@ use web_sys::{
 };
 
 use crate::{
-    block_registry::{FullTerrainMaterial, CRAFTING_TABLE_STATE},
+    block_registry::{
+        closed_oak_door_pair, ClosedOakDoorPair, FullTerrainMaterial, CRAFTING_TABLE_STATE,
+        OAK_DOOR_LOWER_OPEN, OAK_DOOR_UPPER_OPEN,
+    },
     browser_craft::CraftPanel,
     browser_readonly_inventory::ReadonlyInventoryPanel,
     browser_system_chat::SystemChatPanel,
@@ -424,17 +427,17 @@ fn attach_controls(
     interactive: bool,
     jump_enabled: bool,
     mining_enabled: bool,
-    craft_table_use: bool,
+    aimed_use_only: bool,
     input_intent: Option<SharedInputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
-    let trusted_pointer_only = mining_enabled || craft_table_use;
+    let trusted_pointer_only = mining_enabled || aimed_use_only;
     for (name, pressed) in [("keydown", true), ("keyup", false)] {
         let control = controls.clone();
         let target = canvas.clone();
         let input_intent = input_intent.clone();
         listen(listeners, canvas, name, move |event: KeyboardEvent| {
-            if craft_table_use && !event.is_trusted() {
+            if aimed_use_only && !event.is_trusted() {
                 return;
             }
             let code = event.code();
@@ -469,7 +472,7 @@ fn attach_controls(
             } else if jump_enabled && code == "Space" {
                 control.borrow_mut().jump_held = pressed;
                 event.prevent_default();
-            } else if interactive && !craft_table_use && pressed && !event.repeat() {
+            } else if interactive && !aimed_use_only && pressed && !event.repeat() {
                 if let [b'D', b'i', b'g', b'i', b't', digit @ b'1'..=b'9'] = code.as_bytes() {
                     control.borrow_mut().selection = Some(*digit - b'1');
                     event.prevent_default();
@@ -521,7 +524,7 @@ fn attach_controls(
             {
                 return;
             }
-            if craft_table_use && (!event.is_trusted()
+            if aimed_use_only && (!event.is_trusted()
                 || event.pointer_type() != "mouse" || !event.is_primary()
                 || !matches!((event.button(), event.buttons()), (0, 1) | (2, 2)))
             {
@@ -543,7 +546,7 @@ fn attach_controls(
             if mining_enabled {
                 state.mining_serial = state.mining_serial.wrapping_add(1);
                 state.mining_contact = Some(state.mining_serial);
-            } else if interactive && (!craft_table_use || event.button() == 2) {
+            } else if interactive && (!aimed_use_only || event.button() == 2) {
                 let action = if event.button() == 0 {
                     FixtureAction::Break
                 } else {
@@ -578,13 +581,13 @@ fn attach_controls(
                         return;
                     }
                     let (new_x, new_y) = (event.client_x(), event.client_y());
-                    if craft_table_use {
+                    if aimed_use_only {
                         if !matches!(event.buttons(), 1 | 2) {
                             state.pointer = None;
                             state.click_origin = None;
                             return;
                         }
-                        // An actual drag consumes table use even if the cursor
+                        // An actual drag consumes aimed use even if the cursor
                         // returns to its original coordinates before release.
                         if state.click_origin.is_some_and(|(_, start_x, start_y, _)| {
                             event.buttons() != 2 || start_x.abs_diff(new_x) >= 5
@@ -624,7 +627,7 @@ fn attach_controls(
                 state.mining_contact = None;
                 if let Some((_, x, y, action)) = state.click_origin.take() {
                     if name == "pointerup"
-                        && (!craft_table_use || (event.button() == 2 && event.buttons() == 0))
+                        && (!aimed_use_only || (event.button() == 2 && event.buttons() == 0))
                         && x.abs_diff(event.client_x()) < 5
                         && y.abs_diff(event.client_y()) < 5
                     {
@@ -785,6 +788,10 @@ impl LiveFixtureHandle {
     pub(crate) fn stop(&self) {
         retire_fixture(&self.0);
     }
+
+    pub(crate) fn is_active(&self) -> bool {
+        frame_is_current(&self.0)
+    }
 }
 
 impl Drop for LiveFixtureHandle {
@@ -878,6 +885,8 @@ pub(crate) struct LiveTerrain {
     pub mining_hand: Option<FixtureMiningHand>,
     pub mining_continuation: bool,
     pub mining_attempt_interrupted: bool,
+    pub door_open_proof: Option<BlockPosition>,
+    pub door_rendered_open: Option<BlockPosition>,
 }
 
 #[derive(Clone, Copy)]
@@ -910,6 +919,7 @@ enum TerrainPreview {
         player_load: PlayerLoadHook,
         mining: Option<MiningHook>,
         craft_table_use: bool,
+        oak_door_use: bool,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -1044,6 +1054,65 @@ pub(crate) fn verified_crafting_table_state(live: &LiveTerrain, hit: Hit) -> Opt
         && resident_cell(&live.cache, hit.block)
         && live.cache.world().block(x, y, z) == FullTerrainMaterial::CraftingTable.world_state())
         .then_some(CRAFTING_TABLE_STATE)
+}
+
+pub(crate) fn verified_oak_door_pair(live: &LiveTerrain, hit: Hit) -> Option<ClosedOakDoorPair> {
+    if !live.connected || !live.motion_anchor_ready || live.bundle_open
+        || !(hit.distance > 0.0 && hit.distance <= 4.5)
+    {
+        return None;
+    }
+    closed_oak_door_pair(hit.block, |cell| known_door_cell(live, cell))
+}
+
+fn known_door_cell(live: &LiveTerrain, [x, y, z]: [i32; 3]) -> Option<u32> {
+    resident_cell(&live.cache, [x, y, z]).then(|| live.cache.world().block(x, y, z))
+}
+
+fn oak_door_target(live: &LiveTerrain, view: Camera) -> Option<Hit> {
+    let ActionTarget::Block(hit) = aim_target(live, view)? else { return None; };
+    verified_oak_door_pair(live, hit)?;
+    // Unknown columns are not proof of a clear line of sight. Conservatively
+    // cover every column the bounded ray's envelope could enter.
+    let [x0, y0, z0] = view.position.map(|axis| axis.floor() as i32);
+    let [x1, y1, z1] = hit.block;
+    for cx in x0.min(x1).div_euclid(16)..=x0.max(x1).div_euclid(16) {
+        for cz in z0.min(z1).div_euclid(16)..=z0.max(z1).div_euclid(16) {
+            if !resident_cell(&live.cache, [cx * 16, y0, cz * 16])
+                || !resident_cell(&live.cache, [cx * 16, y1, cz * 16])
+            {
+                return None;
+            }
+        }
+    }
+    Some(hit)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DoorRenderKey {
+    epoch: u64,
+    terrain: u64,
+    light: u64,
+    lower: BlockPosition,
+}
+
+fn door_render_key(live: &LiveTerrain) -> Option<DoorRenderKey> {
+    if !live.connected || !live.motion_anchor_ready || live.bundle_open {
+        return None;
+    }
+    let lower = live.door_open_proof?;
+    let upper_y = lower.y.checked_add(1)?;
+    if known_door_cell(live, [lower.x, lower.y, lower.z]) != Some(OAK_DOOR_LOWER_OPEN)
+        || known_door_cell(live, [lower.x, upper_y, lower.z]) != Some(OAK_DOOR_UPPER_OPEN)
+    {
+        return None;
+    }
+    Some(DoorRenderKey {
+        epoch: live.motion_epoch,
+        terrain: live.scene_stamp.terrain,
+        light: live.scene_stamp.light,
+        lower,
+    })
 }
 
 fn craft_table_target(live: &LiveTerrain, view: Camera) -> Option<Hit> {
@@ -1189,6 +1258,7 @@ pub(crate) fn start_live_fixture(
     player_load: PlayerLoadHook,
     mining: Option<MiningHook>,
     craft_table_use: bool,
+    oak_door_use: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1236,6 +1306,7 @@ pub(crate) fn start_live_fixture(
                 player_load,
                 mining,
                 craft_table_use,
+                oak_door_use,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1338,10 +1409,12 @@ fn start(
     let crouch_enabled = intent_enabled && jump_enabled;
     let mining_enabled = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { mining: Some(_), .. }));
-    let craft_table_use = preview.as_ref().is_some_and(|p|
+    let door_use_enabled = preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { oak_door_use: true, .. }));
+    let aimed_use_only = door_use_enabled || preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { craft_table_use: true, .. }));
     attach_controls(
-        &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, craft_table_use,
+        &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
         input_intent.clone(), &mut listeners,
     )?;
 
@@ -1449,6 +1522,8 @@ fn start(
         _ => (0, None),
     };
     let mut reported_player_load = None;
+    let mut drawn_door = None;
+    let mut door_controls_released = None;
     let mut rendered_lead_x = None;
     let mut last_hurt_requested: Option<EntityLifetime> = None;
     let mut rendered_hurt_id = None;
@@ -1501,6 +1576,23 @@ fn start(
             .map_or(0.0, |last| timestamp - last);
         let mut refreshed = false;
         let mut motion_ready = true;
+        let mut needed_door_draw = None;
+        let mut release_door_controls = false;
+        if let Some(TerrainPreview::Live { state, oak_door_use: true, .. }) = &terrain {
+            let mut live = state.borrow_mut();
+            let key = door_render_key(&live);
+            if key != drawn_door || live.door_rendered_open != key.map(|proof| proof.lower) {
+                live.door_rendered_open = None;
+                needed_door_draw = key;
+            }
+            if let Some(proof) = key {
+                // A key held at the closed door must not carry through to
+                // the open doorway before the first confirmed open draw.
+                release_door_controls = door_controls_released != Some((proof.epoch, proof.lower));
+            } else if !live.bundle_open {
+                door_controls_released = None;
+            }
+        }
         if let Some(TerrainPreview::Live { state, vertical, .. }) = &mut terrain {
             let (epoch, ready, correction) = {
                 let mut world = state.borrow_mut();
@@ -1522,7 +1614,7 @@ fn start(
                 }
                 let _ = canvas.remove_attribute("data-grounded");
             }
-            if reset || !motion_ready {
+            if reset || !motion_ready || release_door_controls {
                 let pointer = controls.borrow().pointer.map(|(id, _, _)| id);
                 let neutral = clear_fixture_controls(&controls);
                 if let Some(pointer) = pointer {
@@ -1877,17 +1969,22 @@ fn start(
             action,
             placement_enabled,
             craft_table_use,
+            oak_door_use,
             ..
         }) = &mut terrain
         {
-            if *craft_table_use {
+            if *craft_table_use || *oak_door_use {
                 if matches!(requested_action, Some(FixtureAction::Use))
                     && !document.hidden()
                     && document.has_focus().unwrap_or(false)
                     && document.active_element().is_some_and(|element|
                         element.is_same_node(Some(canvas.as_ref())))
                 {
-                    let hit = craft_table_target(&state.borrow(), view);
+                    let hit = if *oak_door_use {
+                        oak_door_target(&state.borrow(), view)
+                    } else {
+                        craft_table_target(&state.borrow(), view)
+                    };
                     if let Some(hit) = hit {
                         action(ActionTarget::Block(hit), FixtureAction::Use);
                     }
@@ -2052,16 +2149,25 @@ fn start(
         let width = (f64::from(canvas.client_width()) * ratio).min(2048.0) as u32;
         let height = (f64::from(canvas.client_height()) * ratio).min(1536.0) as u32;
         let resized = width != canvas.width() || height != canvas.height();
-        if width > 0 && height > 0 && (frame_index == 0 || moved || resized || refreshed) {
+        if width > 0 && height > 0
+            && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some())
+        {
             if resized {
                 canvas.set_width(width);
                 canvas.set_height(height);
             }
-            let drawn = renderer.draw(&view, width, height, frame_index == 0);
+            let drawn = renderer.draw(
+                &view, width, height, frame_index == 0 || needed_door_draw.is_some(),
+            );
             if !frame_is_current(&frame_owner) {
                 return;
             }
             if let Err(error) = drawn {
+                if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+                    if door_use_enabled {
+                        state.borrow_mut().door_rendered_open = None;
+                    }
+                }
                 set_failed(
                     &status,
                     &format!(
@@ -2071,6 +2177,19 @@ fn start(
                 );
                 retire_fixture(&frame_owner);
                 return;
+            }
+            if let (Some(proof), Some(TerrainPreview::Live { state, .. })) =
+                (needed_door_draw, &terrain)
+            {
+                let mut live = state.borrow_mut();
+                if door_render_key(&live) == Some(proof)
+                    && applied_motion_epoch == proof.epoch
+                    && applied_scene.is_some_and(|stamp| stamp.terrain == proof.terrain && stamp.light == proof.light)
+                {
+                    live.door_rendered_open = Some(proof.lower);
+                    drawn_door = Some(proof);
+                    door_controls_released = Some((proof.epoch, proof.lower));
+                }
             }
             if frame_index == 0 {
                 let (backend, label) = renderer.label();
