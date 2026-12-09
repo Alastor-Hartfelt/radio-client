@@ -16,9 +16,10 @@ const update = raw => Buffer.concat([Buffer.from([8]), target, Buffer.from([raw]
 const emptyMenu = Buffer.from([0x12, 0, 1, 46, ...Array(47).fill(0)]);
 const occupiedMenu = Buffer.from([0x12, 0, 0, 46, 1, 1, 0, 0, ...Array(46).fill(0)]);
 const mode = process.argv[2];
-assert.ok(process.argv.length === 2 || ['--abort', '--abnormal'].includes(mode));
+assert.ok(process.argv.length === 2 || ['--abort', '--abnormal', '--setup-expiry', '--lease-expiry', '--unexpected-write', '--unsolicited-clean'].includes(mode));
 const aborted = mode === '--abort';
 const abnormal = mode === '--abnormal';
+const setupExpiry = mode === '--setup-expiry';
 const watchdog = setTimeout(() => {
   console.error('Scoped Survival dirt exceeded its bounded Chromium deadline.');
   process.exit(1);
@@ -219,6 +220,14 @@ try {
     await stage('ready');
     assert.equal(await leave.isDisabled(), true, 'operator Leave must not arm before gameplay proof');
     assert.deepEqual(await page.evaluate(()=>leaseTimers.captured()), [15_000]);
+    if (setupExpiry) {
+      await page.evaluate(()=>{ leaseTimers.advance(15_001); leaseTimers.invoke(15_000); });
+      await stage('retired');
+      await status.locator('xpath=self::*[@data-state="error"]').waitFor({timeout:4000});
+      assert.deepEqual(writes, []);
+      assert.equal(connections, 1);
+      console.log('Uncompleted Dirt operator retains exact 15s setup/action deadline.');
+    } else {
     await canvas.focus();
     await canvas.dispatchEvent('pointerdown', { pointerType:'mouse', isPrimary:true, pointerId:1, button:0, buttons:1 });
     await canvas.dispatchEvent('pointerup', { pointerType:'mouse', isPrimary:true, pointerId:1, button:0, buttons:0 });
@@ -294,7 +303,14 @@ try {
       assert.deepEqual(writes,['start1','swing','finish2']);
       assert.equal(connections,1);
       let expected = 'error';
-      if (abnormal) socket.terminate();
+      if (mode === '--lease-expiry') {
+        await page.evaluate(()=>{ leaseTimers.advance(15_001); leaseTimers.invoke(315_000); });
+      } else if (mode === '--unexpected-write') {
+        // A normally expected fresh teleport ACK would be a new game write;
+        // the post-play scope must retire before emitting even that ACK.
+        peer.sendTeleport({position:[8.5,1,11.5]});
+      } else if (abnormal) socket.terminate();
+      else if (mode === '--unsolicited-clean') socket.close(1000);
       else {
         await leave.click();
         expected = 'closed';
@@ -308,6 +324,7 @@ try {
         assert.match(await status.textContent(), /Upstream closure was not verified/);
       }
       console.log('Scoped Dirt browser lease: real controls and signed keepalives, virtual deadline fence, only trusted Leave can confirm local closure. '+(mode??'trusted Leave'));
+    }
     }
   } catch(error) {
     console.error('dirt snapshot',await canvas.evaluate(n=>({...n.dataset})),{writes, motion:peer?.movement.slice(-3),failures});
