@@ -1,8 +1,9 @@
 //! Bounded projection of decoded chunk palettes into the opaque voxel preview.
 //! Preview volume may retain verified raw geometry states alongside local opaque colors.
+//! An explicit fixture policy can preserve otherwise unverified states as tags.
 
 use crate::{
-    block_registry::{preview_block, PreviewBlock},
+    block_registry::{is_valid_state_id, preview_block, PreviewBlock, BLOCK_STATE_ID_LIMIT},
     block_shapes::{lookup_block_shape, ShapeLookup},
     chunk_sections::ChunkSections,
     dimension::DimensionLayout,
@@ -16,6 +17,17 @@ pub const MAX_PREVIEW_SECTIONS_PER_COLUMN: usize = 32;
 // Geometry casts integer coordinates to f32 and may add an upper face edge.
 // Reject coordinates where adjacent integer vertices would collapse.
 const EXACT_VERTEX_LIMIT: i32 = 1 << 24;
+pub const UNVERIFIED_STATE_TAG: BlockState = 0x8000;
+const _: () = assert!(BLOCK_STATE_ID_LIMIT <= UNVERIFIED_STATE_TAG);
+
+/// Inclusion is only for controlled fixtures. It preserves identity without
+/// asserting appearance, collision, transparency, or any other block behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProjectionPolicy {
+    #[default]
+    VerifiedOnly,
+    IncludeUnverified,
+}
 
 /// Local IDs match the existing synthetic renderer color fixture. These are
 /// opaque placeholders, not registry state IDs, textures, or block models.
@@ -69,6 +81,34 @@ pub fn network_preview_voxel(state: u32) -> Option<PreviewVoxel> {
         }
     };
     Some(material.into())
+}
+
+/// Resolve raw Java 26.2 IDs; other namespaces, including tagged World
+/// states, are never valid input here.
+pub fn network_preview_voxel_with_policy(
+    state: u32,
+    policy: ProjectionPolicy,
+) -> Option<PreviewVoxel> {
+    network_preview_voxel(state).or_else(|| {
+        (policy == ProjectionPolicy::IncludeUnverified && is_valid_state_id(state))
+            .then(|| PreviewVoxel((UNVERIFIED_STATE_TAG | state) as u16))
+    })
+}
+
+/// Recover the original ID from a canonical unverified World marker only.
+/// Forged tags on mapped states and larger values do not decode.
+pub fn unverified_raw_state(world_state: BlockState) -> Option<u32> {
+    if !(UNVERIFIED_STATE_TAG..=u32::from(u16::MAX)).contains(&world_state) {
+        return None;
+    }
+    let raw = world_state ^ UNVERIFIED_STATE_TAG;
+    (is_valid_state_id(raw) && network_preview_voxel(raw).is_none()).then_some(raw)
+}
+
+pub(crate) fn is_verified_projected_state(world_state: BlockState) -> bool {
+    world_state <= PreviewMaterial::Stone as u32
+        || network_preview_voxel(world_state)
+            .is_some_and(|voxel| voxel.world_state() == world_state)
 }
 
 /// Resolve only the test-fixture namespace. Do not use for a live registry.
@@ -204,6 +244,36 @@ mod tests {
         assert_eq!(network_preview_voxel(15_293).unwrap().world_state(), AIR);
         assert_eq!(network_preview_voxel(13_336), None);
         assert_eq!(network_preview_voxel(32_366), None);
+    }
+
+    #[test]
+    fn unverified_tags_are_canonical_and_do_not_alias_known_world_states() {
+        let policy = ProjectionPolicy::IncludeUnverified;
+        for raw in [2, 13_336, BLOCK_STATE_ID_LIMIT - 1] {
+            assert_eq!(network_preview_voxel(raw), None);
+            let projected = network_preview_voxel_with_policy(raw, policy)
+                .unwrap()
+                .world_state();
+            assert_eq!(projected, 0x8000 | raw);
+            assert_eq!(unverified_raw_state(projected), Some(raw));
+            assert_eq!(network_preview_voxel_with_policy(projected, policy), None);
+        }
+        for raw in [0, 1, 8, 9, 10, 13_398, 15_292, 15_293] {
+            let projected = network_preview_voxel_with_policy(raw, policy).unwrap();
+            assert_eq!(Some(projected), network_preview_voxel(raw));
+            assert_eq!(unverified_raw_state(projected.world_state()), None);
+            assert_eq!(unverified_raw_state(0x8000 | raw), None);
+        }
+        for state in [
+            BLOCK_STATE_ID_LIMIT,
+            0x8000 | BLOCK_STATE_ID_LIMIT,
+            0x1_8002,
+            u32::MAX,
+        ] {
+            assert_eq!(network_preview_voxel_with_policy(state, policy), None);
+            assert_eq!(unverified_raw_state(state), None);
+        }
+        assert_eq!(ProjectionPolicy::default(), ProjectionPolicy::VerifiedOnly);
     }
 
     const REGISTRIES: RegistryLimits = RegistryLimits {
