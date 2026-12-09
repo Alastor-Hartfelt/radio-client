@@ -394,6 +394,7 @@ impl Probe {
         };
         if self.done
             || !live.started
+            || !live.terrain.borrow().motion_anchor_ready
             || (!force
                 && live.last_motion_ground == Some(on_ground)
                 && live
@@ -432,6 +433,11 @@ impl Probe {
         if self.done || !live.started || !live.player_input_probe || self.socket.ready_state() != WebSocket::OPEN {
             return Ok(());
         }
+        // Neutral input may clear an old held state while changing worlds.
+        // A new press must wait for this world's authoritative anchor.
+        if mask != 0 && !live.terrain.borrow().motion_anchor_ready {
+            return Ok(());
+        }
         let Engine::Direct(direct) = &self.engine else { return Ok(()) };
         let input = PlayerInput::from_mask(mask)
             .map_err(|_| JsValue::from_str("invalid fixture keyboard mask"))?;
@@ -447,7 +453,9 @@ impl Probe {
             || !self
                 .live
                 .as_ref()
-                .is_some_and(|live| live.started && !live.craft_probe)
+                .is_some_and(|live| {
+                    live.started && !live.craft_probe && live.terrain.borrow().motion_anchor_ready
+                })
             || self.observation_minimum_ms.is_some()
         {
             return Ok(());
@@ -511,7 +519,11 @@ impl Probe {
     }
 
     fn send_selection(&mut self, slot: u8) -> Result<(), JsValue> {
-        if self.done || self.observation_minimum_ms.is_some() || !self.live.as_ref().is_some_and(|live| live.started) {
+        if self.done || self.observation_minimum_ms.is_some()
+            || !self.live.as_ref().is_some_and(|live| {
+                live.started && live.terrain.borrow().motion_anchor_ready
+            })
+        {
             return Ok(());
         }
         let bytes = self
@@ -634,8 +646,8 @@ impl Probe {
         };
         Self::sync_readonly_inventory(&self.window, self.engine.session(), live)?;
         let updates = self.engine.session_mut().take_scene_updates();
-        let reset_entity_visuals = (live.pickup_probe || live.head_yaw_probe)
-            && updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
+        let reset_scene = updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
+        let reset_entity_visuals = reset_scene && (live.pickup_probe || live.head_yaw_probe);
         {
             let mut display = live.terrain.borrow_mut();
             if reset_entity_visuals {
@@ -648,6 +660,9 @@ impl Probe {
             display.player_status = self.engine.session().status_snapshot();
             display.bundle_open = self.engine.session().bundle_open();
             display.layout = self.engine.session().play_entry().map(|entry| entry.layout);
+            if reset_scene {
+                display.sounds.clear();
+            }
             let mut sounds = self.engine.session_mut().take_sounds();
             sounds.truncate(32usize.saturating_sub(display.sounds.len()));
             display.sounds.extend(sounds);
@@ -763,6 +778,9 @@ impl Probe {
             for update in updates {
                 let delta = match update {
                     SceneUpdate::Reset => {
+                        live.last_motion = None;
+                        live.last_motion_ground = None;
+                        live.last_entity_action = None;
                         state.motion_epoch = state.motion_epoch.wrapping_add(1);
                         state.motion_anchor_ready = false;
                         state.correction = None;
