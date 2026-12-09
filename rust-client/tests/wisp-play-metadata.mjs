@@ -8,6 +8,8 @@ export function wispMetadataBodies(malformed = false) {
     // Vanilla initializes unlocked recipes on join: this scoped Wisp vector
     // includes one unlocked oak-log-to-four-planks shapeless display.
     Buffer.from('4a0107000104a101053f04000004e8020000010102a1010201', 'hex'),
+    // A valid ordinary block-break effect event, with no particle/sound handling.
+    Buffer.from('2e000007d1ffffffffffffefc00000000100', 'hex'),
     // Stock-shaped chest viewer count update, inert in the preview.
     Buffer.from('07ffffffffffffefc00102c901', 'hex'),
     // Start and clear a stock item cooldown; parsing does not run a timer.
