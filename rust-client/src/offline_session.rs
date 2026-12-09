@@ -3,7 +3,7 @@
 use crate::{
     block_updates::{self, BlockMutation, BlockUpdateError},
     chunk_flow::{self, ChunkFlowError, ChunkPacer},
-    chunk_wire::CLIENTBOUND_CHUNK_WITH_LIGHT,
+    chunk_wire::{CLIENTBOUND_CHUNK_WITH_LIGHT, CLIENTBOUND_LIGHT_UPDATE},
     config_extras::{self, ClientboundConfigExtra, ConfigExtraError},
     configuration::{self, ConfigurationError, ConfigurationPacket},
     dimension::{DimensionError, DimensionLayout},
@@ -11,7 +11,7 @@ use crate::{
     interaction_ack::{AckError, InteractionAck, BLOCK_CHANGED_ACK_ID},
     interactions::{self, BlockHit, DigAction, Hand, InteractionError},
     login::{self, ClientboundLogin, LoginError, WireUuid},
-    network_chunk::{NetworkChunk, NetworkChunkError},
+    network_chunk::{NetworkChunk, NetworkChunkError, NetworkLight},
     play::{self, Movement, MovementChange, PlayError, PlayPacket, PlayerPosition},
     play_metadata::{self, PlayMetadataError},
     play_updates::{self, Transform, UpdateError},
@@ -84,6 +84,7 @@ pub struct OfflineSession {
     dimensions: Vec<Option<DimensionLayout>>,
     play_entry: Option<PlayEntry>,
     terrain: Option<NetworkChunk>,
+    lighting: Option<NetworkLight>,
     unloaded_column: Option<[i32; 2]>,
     dimension_reset: bool,
     position_revision: u64,
@@ -123,6 +124,10 @@ impl OfflineSession {
     /// The latest bounded preview column received by this fixture session.
     pub fn take_terrain(&mut self) -> Option<NetworkChunk> {
         self.terrain.take()
+    }
+
+    pub fn take_lighting(&mut self) -> Option<NetworkLight> {
+        self.lighting.take()
     }
 
     pub fn take_unloaded_column(&mut self) -> Option<[i32; 2]> {
@@ -453,6 +458,14 @@ impl OfflineSession {
             }
             _ => {}
         }
+        if packet.id == CLIENTBOUND_LIGHT_UPDATE && self.phase == Phase::Play {
+            let entry = self.play_entry().ok_or(SessionError::WrongPhase)?;
+            self.lighting = Some(
+                NetworkLight::decode_standalone(&packet.payload, entry.layout)
+                    .map_err(SessionError::NetworkChunk)?,
+            );
+            return Ok(Vec::new());
+        }
         if packet.id == CLIENTBOUND_CHUNK_WITH_LIGHT {
             let entry = self
                 .play_entry()
@@ -463,9 +476,12 @@ impl OfflineSession {
                 .registry("minecraft:worldgen/biome")
                 .filter(|registry| !registry.entries.is_empty())
                 .ok_or(SessionError::MissingBiomeRegistry)?;
-            let terrain =
-                NetworkChunk::decode(&packet.payload, entry.layout, biomes.entries.len() as u32)
-                    .map_err(SessionError::NetworkChunk)?;
+            let (terrain, lighting) = NetworkChunk::decode_and_take_light(
+                &packet.payload,
+                entry.layout,
+                biomes.entries.len() as u32,
+            )
+            .map_err(SessionError::NetworkChunk)?;
             if let Some(pacer) = self
                 .chunk_pacer
                 .as_mut()
@@ -474,6 +490,7 @@ impl OfflineSession {
                 pacer.accepted_chunk().map_err(SessionError::ChunkFlow)?;
             }
             self.terrain = Some(terrain);
+            self.lighting = Some(lighting);
             return Ok(Vec::new());
         }
         let event = play::decode_clientbound_packet(packet.id, &packet.payload)
@@ -501,6 +518,7 @@ impl OfflineSession {
                 entry.layout = layout;
                 entry.position = None;
                 self.terrain = None;
+                self.lighting = None;
                 self.dimension_reset = true;
                 Ok(Vec::new())
             }
