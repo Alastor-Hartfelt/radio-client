@@ -102,3 +102,93 @@ export function createTouchTerrainPeer({ send, scenario = 'forward' }) {
     wireReports: { enumerable: true, get: () => wireReports },
   });
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { test } = await import('node:test');
+  const open = [
+    '0102000100050001030805526164696f04746573740000',
+    '0405526164696f000000000000', '08', '0005656e5f75730800017f01000000',
+    '0700', '0580000025', '03', '00ac02',
+    '1f40200000000000003ff00000000000004028000000000000433400000000000000',
+  ].map(hex => Buffer.from(hex, 'hex'));
+
+  function start(scenario) {
+    const sent = [];
+    const peer = createTouchTerrainPeer({ send: message => sent.push(message), scenario });
+    for (const body of open) peer.receive(body, true);
+    peer.receive(Buffer.from([0x0b, 0x40, 0x80, 0, 0]), true);
+    const heartbeat = sent.at(-1);
+    assert.equal(heartbeat[0], 0x2c);
+    assert.ok(heartbeat.readBigInt64BE(1) < 0);
+    peer.receive(Buffer.concat([Buffer.from([0x1c]), heartbeat.subarray(1)]), true);
+    return peer;
+  }
+
+  function movement(z, flags = 1, y = 1, x = 8) {
+    const packet = Buffer.alloc(34);
+    packet[0] = 0x1f;
+    packet.writeDoubleBE(x, 1);
+    packet.writeDoubleBE(y, 9);
+    packet.writeDoubleBE(z, 17);
+    packet.writeFloatBE(180, 25);
+    packet[33] = flags;
+    return packet;
+  }
+
+  test('touch-forward advances on ground, then releases in open terrain without residual motion', () => {
+    const peer = start();
+    peer.receive(movement(12), true);
+    assert.throws(() => peer.receive(movement(12), true), /duplicate report before touch press/);
+    peer.beginForward();
+    for (const z of [11.65, 11.22, 10.81]) peer.receive(movement(z), true);
+    assert.equal(peer.touchState, 'holding');
+    assert.ok(peer.distance > 1);
+    assert.deepEqual(peer.forwardSamples.map(report => [report.z, report.onGround]),
+      [[11.65, true], [11.22, true], [10.81, true]]);
+    assert.throws(() => peer.receive(movement(10.81), true), /duplicate movement/);
+    peer.releaseForward();
+    assert.equal(peer.touchState, 'released');
+    peer.receive(movement(10.72), true); // Single bounded in-flight report.
+    assert.throws(() => peer.receive(movement(10.63), true), /after touch release/);
+    const reports = peer.wireReports;
+    peer.confirmStopped();
+    assert.equal(peer.touchState, 'stopped');
+    assert.equal(peer.z, 10.72);
+    assert.deepEqual(peer.postReleaseSamples.map(report => report.z), [10.72]);
+    assert.throws(() => peer.receive(movement(10.72), true), /duplicate after confirmed/);
+    assert.equal(peer.wireReports, reports);
+    peer.observeClose(1000);
+  });
+
+  test('touch-forward wall contact stays in bounds and does not hide the separate release requirement', () => {
+    const peer = start();
+    peer.beginForward();
+    assert.throws(() => peer.receive(movement(11, 0), true), /on-ground flag/);
+    assert.throws(() => peer.receive(movement(11, 3), true), /before arriving at the wall/);
+    assert.throws(() => peer.receive(movement(10, 1, 1, -8), true), /signed pose/);
+    peer.receive(movement(10), true);
+    assert.throws(() => peer.receive(movement(11), true), /retrograde Z/);
+    peer.receive(movement(8.47, 3), true);
+    assert.equal(peer.collided, true);
+    peer.receive(movement(8.47, 3), true); // Blocked repeat is not a second displacement.
+    assert.equal(peer.forwardSamples.length, 2);
+    assert.throws(() => peer.receive(movement(7.9, 3), true), /crossed the wall/);
+    assert.throws(() => peer.releaseForward(), /before the wall/);
+    peer.releaseForward({ requireOpenPath: false });
+    peer.confirmStopped();
+    assert.equal(peer.z, 8.47);
+  });
+
+  test('touch-jump uses the separate stationary network rise and grounded landing peer', () => {
+    const peer = start('jump');
+    peer.beginJump();
+    for (const [y, flags] of [[1.2, 0], [2, 0], [1.4, 0], [1, 1]]) {
+      peer.receive(movement(12, flags, y), true);
+    }
+    assert.equal(peer.jumpState, 'landed');
+    assert.equal(peer.peakY, 2);
+    assert.deepEqual(peer.jumpOrder, { riseAt: 0, descentAt: 2, landingAt: 3 });
+    assert.throws(() => peer.receive(movement(12, 0, 1.2), true), /without a newly armed/);
+    peer.observeClose(1000);
+  });
+}
