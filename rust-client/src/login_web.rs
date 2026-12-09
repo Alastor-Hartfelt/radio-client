@@ -1273,13 +1273,17 @@ impl Probe {
                     let values = delta
                         .sections()
                         .map_err(|e| JsValue::from_str(&format!("invalid light delta: {e:?}")))?;
-                    state
+                    let changed = state
                         .lighting
                         .as_mut()
                         .ok_or_else(|| JsValue::from_str("light cache missing"))?
                         .apply(delta.column, &values)
                         .map_err(|e| JsValue::from_str(&format!("light update failed: {e:?}")))?;
-                    state.scene_stamp.bump(SceneLayer::Light);
+                    // A validated duplicate still counts as a scene receipt,
+                    // but its existing baked light needs no new mesh upload.
+                    if changed != 0 {
+                        state.scene_stamp.bump(SceneLayer::Light);
+                    }
                 }
                 state.revision = state.revision.wrapping_add(1);
             }
