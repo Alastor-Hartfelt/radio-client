@@ -157,6 +157,7 @@ try {
     assert.deepEqual(await bounded(page.evaluate(() => globalThis.inputDone), 'Player Input probe failed to settle'),
       { ok: 'Synthetic direct EaglerX interactive session completed' });
     assert.equal(await mask(), null, 'closed scene relinquishes input telemetry');
+    assert.equal(await canvas.getAttribute('data-fixture-render-active'), 'false');
   }
 
   async function ordinaryMovement(session) {
@@ -183,6 +184,9 @@ try {
   await state(first, [sneak, 0, sneak]);
   await page.locator('#other-control').click(); // Real canvas focus loss while key remains down.
   await state(first, [sneak, 0, sneak, 0]);
+  await canvas.focus();
+  await page.keyboard.down('ShiftLeft'); // Native repeat after refocus is still the same old physical press.
+  await idleBarrier(first, [sneak, 0, sneak, 0]);
   await page.keyboard.up('ShiftLeft');
   await idleBarrier(first, [sneak, 0, sneak, 0]);
 
