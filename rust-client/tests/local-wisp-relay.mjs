@@ -48,6 +48,14 @@ function serveStream(ws, backendPort, idleMs, maxSessionMs) {
   let canWrite = false;
   let forwarding = false;
   let upstreamEnded = false;
+  let peerFin = false;
+  let wsGone = false;
+  let tcpGone = true;
+  let orderlyTcp = false;
+  let drainFailed = false;
+  let resolveDone;
+  const done = new Promise(resolve => { resolveDone = resolve; });
+  let drainTimer;
   let dialTimer;
   let closeTimer;
   let idleTimer;
@@ -58,12 +66,40 @@ function serveStream(ws, backendPort, idleMs, maxSessionMs) {
     idleTimer = setTimeout(() => finish(0x47, 1008), idleMs);
   }
 
-  function stopTcp() {
+  function clearTrafficTimers() {
     clearTimeout(dialTimer);
     clearTimeout(idleTimer);
     clearTimeout(totalTimer);
     canWrite = false;
+  }
+
+  function completeIfClosed() {
+    if (wsGone && tcpGone) resolveDone({ orderlyTcp });
+  }
+
+  function stopTcp() {
+    clearTrafficTimers();
     tcp?.destroy();
+  }
+
+  function drainVoluntaryTcp() {
+    phase = 'draining';
+    clearTrafficTimers();
+    // After a valid client Wisp CLOSE, queue TCP FIN behind data already
+    // accepted for writing. Read/discard any late upstream data until the
+    // peer's FIN instead of destroying a paused/readable TCP socket.
+    drainTimer = setTimeout(() => {
+      drainFailed = true;
+      tcp.destroy();
+    }, CLOSE_TIMEOUT_MS);
+    tcp.resume();
+    tcp.end();
+  }
+
+  function finishDrain() {
+    clearTimeout(drainTimer);
+    if (ws.readyState === WebSocket.OPEN) ws.close(orderlyTcp ? 1000 : 1011);
+    if (!wsGone) closeTimer = setTimeout(() => ws.terminate(), CLOSE_TIMEOUT_MS);
   }
 
   function send(packet, complete = () => {}) {
@@ -82,7 +118,7 @@ function serveStream(ws, backendPort, idleMs, maxSessionMs) {
   }
 
   function finish(reason, code = 1000) {
-    if (phase === 'closing') return;
+    if (phase === 'closing' || phase === 'draining') return;
     const hadStream = phase !== 'awaiting-connect';
     phase = 'closing';
     stopTcp();
@@ -139,6 +175,7 @@ function serveStream(ws, backendPort, idleMs, maxSessionMs) {
     phase = 'dialing';
     // The address is always numeric IPv4. Neither hostname nor port from a
     // client packet is passed to this call or any host resolver.
+    tcpGone = false;
     tcp = createConnection({
       host: HOST, port: backendPort, family: 4, autoSelectFamily: false,
       lookup: () => { throw new Error('local relay must never resolve DNS'); },
@@ -146,6 +183,7 @@ function serveStream(ws, backendPort, idleMs, maxSessionMs) {
     dialTimer = setTimeout(() => finish(0x43, 1011), CONNECT_TIMEOUT_MS);
     tcp.setNoDelay(true);
     tcp.on('error', error => {
+      if (phase === 'draining') { drainFailed = true; return; }
       finish(error.code === 'ECONNREFUSED' ? 0x44 : 0x03, 1011);
     });
     tcp.on('connect', () => {
@@ -158,22 +196,32 @@ function serveStream(ws, backendPort, idleMs, maxSessionMs) {
     tcp.on('data', forwardOut);
     tcp.on('end', () => {
       upstreamEnded = true;
-      if (!forwarding) finish(0x02);
+      peerFin = true;
+      if (phase !== 'draining' && !forwarding) finish(0x02);
     });
-    tcp.on('close', () => {
+    tcp.on('close', hadError => {
+      tcpGone = true;
       upstreamEnded = true;
-      if (!forwarding) finish(0x02);
+      if (phase === 'draining') {
+        orderlyTcp = !drainFailed && !hadError && peerFin && tcp.writableFinished;
+        finishDrain();
+      } else if (!forwarding) finish(0x02);
+      completeIfClosed();
     });
   }
 
   ws.on('error', () => finish(undefined, 1002));
   ws.on('close', () => {
-    phase = 'closing';
-    stopTcp();
+    wsGone = true;
+    if (phase !== 'draining') {
+      phase = 'closing';
+      stopTcp();
+    }
     clearTimeout(closeTimer);
+    completeIfClosed();
   });
   ws.on('message', (data, binary) => {
-    if (phase === 'closing') return;
+    if (phase === 'closing' || phase === 'draining') return;
     if (!binary || !Buffer.isBuffer(data) || data.length < HEADER_BYTES
         || data.readUInt32LE(1) !== STREAM) {
       finish(undefined, 1002);
@@ -199,7 +247,8 @@ function serveStream(ws, backendPort, idleMs, maxSessionMs) {
     }
 
     if (kind === CLOSE && body.length === 1 && [1, 2, 3, 0x81].includes(body[0])) {
-      finish(undefined);
+      if (body[0] === 2 && phase === 'open' && !upstreamEnded && tcp.writable) drainVoluntaryTcp();
+      else finish(undefined);
       return;
     }
     if (phase !== 'open' || kind !== DATA || !canWrite || body.length === 0
@@ -221,6 +270,7 @@ function serveStream(ws, backendPort, idleMs, maxSessionMs) {
   // Existing Radio fixtures use zero initial send credit and wait for a grant
   // on stream 1 after CONNECT. This is not a general UDP/multiplexed Wisp relay.
   send(credit(0, 0));
+  return done;
 }
 
 export async function startLocalWispRelay({
@@ -249,6 +299,7 @@ export async function startLocalWispRelay({
   });
   let stopping = false;
   let active;
+  let latestClose = Promise.resolve({ orderlyTcp: false });
   server.on('upgrade', (req, socket, head) => {
     const address = server.address();
     if (stopping || active || socket.remoteAddress !== HOST || req.url !== LOCAL_WISP_PATH
@@ -260,8 +311,10 @@ export async function startLocalWispRelay({
     }
     relay.handleUpgrade(req, socket, head, ws => {
       active = ws;
-      ws.once('close', () => { if (active === ws) active = undefined; });
-      serveStream(ws, backendPort, idleMs, maxSessionMs);
+      latestClose = serveStream(ws, backendPort, idleMs, maxSessionMs).then(result => {
+        if (active === ws) active = undefined;
+        return result;
+      });
     });
   });
 
@@ -281,6 +334,7 @@ export async function startLocalWispRelay({
     closing = Promise.all([
       new Promise(resolve => relay.close(resolve)),
       new Promise(resolve => server.close(resolve)),
+      latestClose,
     ]).then(() => {});
     server.closeAllConnections();
     return closing;
@@ -289,7 +343,7 @@ export async function startLocalWispRelay({
     await close();
     throw new Error('the relay and backend must use different ports');
   }
-  return Object.freeze({ url: `ws://${HOST}:${port}${LOCAL_WISP_PATH}`, close });
+  return Object.freeze({ url: `ws://${HOST}:${port}${LOCAL_WISP_PATH}`, close, waitForIdle: () => latestClose });
 }
 
 function parseCli(argv) {

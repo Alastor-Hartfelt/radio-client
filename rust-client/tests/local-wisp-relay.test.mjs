@@ -36,10 +36,10 @@ async function deadline(promise, label) {
   }
 }
 
-async function backend(t, onData) {
+async function backend(t, onData, allowHalfOpen = false) {
   const sockets = new Set();
   const arrivals = [];
-  const server = createServer(socket => {
+  const server = createServer({ allowHalfOpen }, socket => {
     arrivals.push(socket);
     sockets.add(socket);
     socket.on('error', () => {});
@@ -127,6 +127,53 @@ test('loopback-only relay preserves bidirectional TCP byte order and orderly EOF
   peer.arrivals[0].end();
   assert.deepEqual(await client.next(), Buffer.from([4, 1, 0, 0, 0, 2]));
   assert.equal((await deadline(client.close, 'EOF close'))[0], 1000);
+});
+
+test('voluntary Wisp close keeps TCP alive for an acknowledged last write and delayed inbound tail', async t => {
+  const last = Buffer.from('last accepted synthetic write');
+  const seen = [];
+  const peer = await backend(t, (_socket, chunk) => seen.push(Buffer.from(chunk)), true);
+  const local = await relay(t, peer);
+  const client = await openStream(t, local);
+  client.ws.send(dataFrame(last));
+  assert.deepEqual(await client.next(), GRANT);
+  const socket = peer.arrivals[0];
+  let sawFin = false;
+  const socketErrors = [];
+  socket.on('error', error => socketErrors.push(error.code));
+  socket.once('end', () => {
+    sawFin = true;
+    // Legal TCP half-close: the peer has finished reading but has a final
+    // payload to send. The Wisp client already closed, so only drain it.
+    setTimeout(() => { if (!socket.destroyed) socket.end(Buffer.alloc(64 * 1024, 0x5a)); }, 20);
+  });
+  const tcpClosed = new Promise(resolve => socket.once('close', resolve));
+  const lateWisp = [];
+  client.ws.on('message', bytes => lateWisp.push(bytes));
+  client.ws.send(Buffer.from([4, 1, 0, 0, 0, 2]), () => client.ws.close(1000));
+  assert.equal((await deadline(client.close, 'client WS close'))[0], 1000);
+  assert.deepEqual(await deadline(local.waitForIdle(), 'bounded TCP drain'), { orderlyTcp: true });
+  assert.equal(await deadline(tcpClosed, 'peer TCP close'), false);
+  assert.ok(sawFin);
+  assert.deepEqual(Buffer.concat(seen), last);
+  assert.deepEqual(lateWisp, []);
+  assert.deepEqual(socketErrors, []);
+});
+
+test('a remote TCP reset during voluntary drain is not reported as orderly', async t => {
+  const peer = await backend(t, undefined, true);
+  const local = await relay(t, peer);
+  const client = await openStream(t, local);
+  const socket = peer.arrivals[0];
+  let reset = false;
+  socket.once('end', () => {
+    reset = true;
+    socket.resetAndDestroy();
+  });
+  client.ws.send(Buffer.from([4, 1, 0, 0, 0, 2]), () => client.ws.close(1000));
+  await deadline(client.close, 'WS close despite remote reset');
+  assert.deepEqual(await deadline(local.waitForIdle(), 'bounded TCP reset'), { orderlyTcp: false });
+  assert.equal(reset, true);
 });
 
 test('origin, path, and a second active client are rejected before any extra TCP dial', async t => {

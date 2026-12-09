@@ -417,13 +417,18 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
         return { ...state, rendererActive: document.querySelector('#game')?.dataset.fixtureRenderActive };
       }), 4000);
       await within(closed, 4000);
+      const relayIdle = await within(relay.waitForIdle(), 2000);
+      if (!relayIdle.orderlyTcp) {
+        reason = 'local TCP relay did not observe an orderly FIN in both directions';
+        throw new Error(reason);
+      }
       if (finalState.value !== OBSERVE_OK || finalState.rendererActive !== 'false' ||
           wire.counts.voluntaryClose !== 1 || wire.counts.anomaly || socketCount !== 1 ||
           wrongSocket || unexpected() || !transportEvidence.greeting || !transportEvidence.backendConnected) throw new Error(reason);
       observations.push({
         stage: index ? 'fresh-reconnect' : 'sustained-play',
         observedMs: elapsed, movementReports: wire.counts.movement, heartbeatReplies: wire.counts.keepAlive,
-        voluntaryClose: true, javaCompression: wire.javaCompression,
+        voluntaryClose: true, orderlyTcp: true, javaCompression: wire.javaCompression,
         ...(wallCollision ? { wallCollision } : {}),
       });
     } catch {

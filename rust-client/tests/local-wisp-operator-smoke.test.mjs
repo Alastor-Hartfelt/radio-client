@@ -169,7 +169,9 @@ async function liveSyntheticTcp(t, {
       assert.ok(part < 3);
       loginTimers.push(setTimeout(() => write(bytes), part * 35));
     }, 'radio-fixture.invalid', true, true, true, undefined, dimension);
-    const closed = once(socket, 'close');
+    let sawFin = false;
+    socket.once('end', () => { sawFin = true; });
+    const closed = new Promise(resolve => socket.once('close', hadError => resolve({ hadError, sawFin })));
     const soakConnection = soak && connections.length === 0;
     connections.push({ socket, peer, closed, get heartbeats() { return heartbeats; }, get loginParts() { return loginParts; } });
     const interval = setInterval(() => {
@@ -233,14 +235,14 @@ test('read-only observation proves trusted W and independent Play heartbeats on 
     assert.equal(report.observations.length, 2);
     assert.equal(connections.length, 2);
     for (const [i, { peer, closed, heartbeats }] of connections.entries()) {
-      await closed;
+      assert.deepEqual(await closed, { hadError: false, sawFin: true });
       const evidence = report.observations[i];
       assert.equal(evidence.stage, i ? 'fresh-reconnect' : 'sustained-play');
       assert.ok(evidence.observedMs >= (i ? 1500 : 1600));
       assert.ok(evidence.movementReports >= 2 && peer.movement.length >= 2, 'wire movement is required on each TCP peer');
       assert.ok(peer.movement.at(-1).z < peer.movement[0].z, 'trusted W must advance actual positions');
       assert.ok(evidence.heartbeatReplies > 0 && heartbeats >= 2 && peer.playPongs >= 2);
-      assert.ok(evidence.voluntaryClose);
+      assert.ok(evidence.voluntaryClose && evidence.orderlyTcp);
       assert.deepEqual(peer.trace, expectedTrace('/compression-mixed', true));
       assert.deepEqual(peer.actions, []);
       assert.deepEqual(peer.selections, []);
@@ -264,14 +266,14 @@ test('actual Wisp reconnect renegotiates independent threshold-zero and raw Java
       [{ mode: 'threshold', threshold: 0 }, { mode: 'uncompressed' }]);
     assert.equal(connections.length, 2);
     for (const [index, { peer, closed, loginParts }] of connections.entries()) {
-      await closed;
+      assert.deepEqual(await closed, { hadError: false, sawFin: true });
       const proof = report.observations[index];
       assert.equal(loginParts, index ? 3 : 2);
       assert.deepEqual(peer.trace, expectedTrace(modes[index], true));
       assert.ok(proof.heartbeatReplies >= 1 && peer.playPongs >= 2, 'both formats must carry actual TCP heartbeat replies');
       assert.ok(proof.movementReports >= 2 && peer.movement.length >= 2 &&
         peer.movement.at(-1).z < peer.movement[0].z, 'actual W movement required in both modes');
-      assert.ok(proof.voluntaryClose);
+      assert.ok(proof.voluntaryClose && proof.orderlyTcp);
       assert.deepEqual(peer.actions, []);
       assert.deepEqual(peer.selections, []);
       assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0);
@@ -311,10 +313,10 @@ test('explicit read-only wall probe confirms y=1 footing and blocking on both st
     assert.match(report.result, /synthetic.*no real server tested/);
     assert.equal(connections.length, 2);
     for (const [i, { peer, closed }] of connections.entries()) {
-      await closed;
+      assert.deepEqual(await closed, { hadError: false, sawFin: true });
       assertStockWall(peer);
       const result = report.observations[i];
-      assert.ok(result.wallCollision.horizontalCollisionReports >= 1 && result.voluntaryClose);
+      assert.ok(result.wallCollision.horizontalCollisionReports >= 1 && result.voluntaryClose && result.orderlyTcp);
       assert.deepEqual(peer.actions, []);
       assert.deepEqual(peer.selections, []);
       assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0, 'no mutation packets');
@@ -388,7 +390,7 @@ test('five-minute synthetic soak keeps real Chromium Wisp Play and a fresh recon
     assert.equal(report.observations.length, 2);
     assert.equal(connections.length, 2);
     for (const [i, { peer, closed, heartbeats }] of connections.entries()) {
-      await closed;
+      assert.deepEqual(await closed, { hadError: false, sawFin: true });
       const evidence = report.observations[i];
       assert.equal(evidence.stage, i ? 'fresh-reconnect' : 'sustained-play');
       assert.ok(evidence.observedMs >= (i ? 1500 : 300_000));
@@ -397,7 +399,7 @@ test('five-minute synthetic soak keeps real Chromium Wisp Play and a fresh recon
       assert.ok(peer.movement.at(-1).z < peer.movement[0].z);
       assert.ok(evidence.heartbeatReplies >= (i ? 1 : 50) && heartbeats >= (i ? 2 : 50) &&
         peer.playPongs >= (i ? 2 : 50), 'independently timed Java heartbeat replies are required');
-      assert.ok(evidence.voluntaryClose && evidence.wallCollision.horizontalCollisionReports >= 1);
+      assert.ok(evidence.voluntaryClose && evidence.orderlyTcp && evidence.wallCollision.horizontalCollisionReports >= 1);
       assertStockWall(peer);
       assert.deepEqual(peer.trace, expectedTrace('/compression-mixed', true));
       assert.deepEqual(peer.actions, []);
