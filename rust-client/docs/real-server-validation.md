@@ -66,7 +66,10 @@ and [client model mapping](https://github.com/misode/mcmeta/blob/a4151022c4c3870
 agree on the visible bounds. This does not implement placement, stacking,
 melting or special collision contexts. Separate, verified full-block
 proxies cover compact snow and the plain, chiseled, cut and smooth sandstone
-and red sandstone variants. Ice, glass and fluids remain outside scope.
+and red sandstone variants. Verified oak, spruce and birch planks, logs
+and wood also use full-cube flat proxies; log and wood axes share one bark
+color per species, not vanilla texture or rotation behavior. Ice, glass,
+stripped logs, leaves and fluids remain outside this slice.
 
 ## Entity feedback scope
 
@@ -93,6 +96,14 @@ and structurally valid system chat. None of these moves the player, grants a
 permission, changes a stat, opens a link or renders chat. Other entity-event
 reasons still reject. These compatibility slices do not establish a real
 26.2 server join or implement the associated gameplay and UI.
+
+## Initial entity tracking
+
+The strict preview validates and discards bounded Equipment packets with
+supported empty or component-free stacks, and Entity Data fields using
+verified simple serializers. Unsupported item components and serializers
+still fail explicitly. No incoming value changes appearance, invisibility,
+equipment, health, or entity identity in this receipt-only path.
 
 ## Evidence to collect
 
