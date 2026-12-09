@@ -480,7 +480,7 @@ type BrowserMesh = LiveMeshCache<(u64, u64)>;
 struct NetworkPreview {
     source: TerrainPreview,
     vertices: Vec<f32>,
-    mesh_cache: Option<BrowserMesh>,
+    mesh_cache: Option<(BrowserMesh, scene::ColumnMeshCache)>,
     camera: Camera,
 }
 
@@ -512,25 +512,6 @@ fn resident_cell(cache: &TerrainCache, [x, y, z]: [i32; 3]) -> bool {
             section >= column.first_section_y
                 && section < column.first_section_y + column.section_count as i32
         })
-}
-
-fn live_terrain_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
-    let mut all = Vec::new();
-    for (coords, column) in state.cache.columns() {
-        let next = scene::network_vertices(
-            state.cache.world(),
-            state.lighting.as_ref(),
-            coords,
-            column.first_section_y * 16,
-            column.section_count,
-        )
-        .ok_or_else(|| err("Live terrain column exceeds preview limits."))?;
-        if next.len() > 65_536 * 54 - all.len() {
-            return Err(err("Live terrain mesh exceeds the display budget."));
-        }
-        all.extend(next);
-    }
-    Ok(all)
 }
 
 fn live_entity_vertices(entities: &[EntitySnapshot]) -> Result<Vec<f32>, JsValue> {
@@ -626,6 +607,7 @@ fn placement_target(scene: &LiveTerrain, camera: Camera) -> Option<(Hit, [i32; 3
 
 fn compose_live_mesh<'a>(
     cache: &'a mut BrowserMesh,
+    columns: &mut scene::ColumnMeshCache,
     state: &LiveTerrain,
     entities: &[EntitySnapshot],
     desired_outline: Option<[i32; 3]>,
@@ -639,7 +621,16 @@ fn compose_live_mesh<'a>(
     let new_terrain = if cache.terrain_revision() == Some(key) {
         None
     } else {
-        Some(live_terrain_vertices(state)?)
+        Some(
+            columns
+                .refresh(
+                    stamp.terrain,
+                    &state.cache,
+                    state.lighting.as_ref(),
+                    MAX_LIVE_MESH_FLOATS - figures.len(),
+                )
+                .ok_or_else(|| err("Live terrain mesh exceeds the display budget."))?,
+        )
     };
     let terrain_len = new_terrain
         .as_ref()
@@ -680,9 +671,16 @@ pub(crate) fn start_live_fixture(
         return Err(err("Terrain preview is already running."));
     }
     let mut mesh_cache = BrowserMesh::default();
+    let mut column_cache = scene::ColumnMeshCache::default();
     {
         let current = state.borrow();
-        compose_live_mesh(&mut mesh_cache, &current, &current.entities, None)?;
+        compose_live_mesh(
+            &mut mesh_cache,
+            &mut column_cache,
+            &current,
+            &current.entities,
+            None,
+        )?;
     }
     let renderer = if let Some(LiveGpuHooks { draw, upload }) = gpu {
         let mut renderer = Renderer::WebGpu {
@@ -708,7 +706,7 @@ pub(crate) fn start_live_fixture(
                 select,
             },
             vertices: Vec::new(),
-            mesh_cache: Some(mesh_cache),
+            mesh_cache: Some((mesh_cache, column_cache)),
             camera,
         }),
     )
@@ -760,7 +758,7 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
             let vertices = if let Some(data) = preview.as_ref() {
                 data.mesh_cache
                     .as_ref()
-                    .map_or(data.vertices.as_slice(), |cache| cache.vertices())
+                    .map_or(data.vertices.as_slice(), |(cache, _)| cache.vertices())
             } else {
                 owned = scene::demo_vertices();
                 &owned
@@ -802,6 +800,7 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
     let touch_input = touch_controls.as_ref().map(TouchControls::handle);
     let mut live_mesh_cache = preview.as_mut().and_then(|p| p.mesh_cache.take());
     let mut terrain_mesh_builds = u64::from(live_mesh_cache.is_some());
+    let mut last_reported_remesh = None;
     let (mut terrain, mut camera) = match preview {
         Some(preview) => (Some(preview.source), preview.camera),
         None => (
@@ -1169,7 +1168,7 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                 }
             }
         }
-        if let (Some(cache), Some(TerrainPreview::Live { state, .. })) =
+        if let (Some((cache, columns)), Some(TerrainPreview::Live { state, .. })) =
             (&mut live_mesh_cache, &terrain)
         {
             let mut world = state.borrow_mut();
@@ -1189,7 +1188,7 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                 };
                 let updated = visual.and_then(|entities| {
                     rendered_lead_x = entities.first().map(|entity| entity.position[0]);
-                    compose_live_mesh(cache, &world, &entities, past_destination)
+                    compose_live_mesh(cache, columns, &world, &entities, past_destination)
                         .and_then(|vertices| renderer.replace_mesh(vertices))
                 });
                 if let Err(error) = updated {
@@ -1242,6 +1241,34 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
             frame_index += 1;
             let _ = canvas.set_attribute("data-frame", &frame_index.to_string());
             let _ = canvas.set_attribute("data-terrain-revision", &revision.to_string());
+            if let Some((_, columns)) = &live_mesh_cache {
+                // Only update potentially allocating diagnostics when a base
+                // refresh actually ran (not during camera or entity animation).
+                let serial = columns.remesh_serial();
+                if last_reported_remesh != Some(serial) {
+                    last_reported_remesh = Some(serial);
+                    let rebuilt = columns
+                        .last_built()
+                        .iter()
+                        .map(|[x, z]| format!("{x},{z}"))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    let _ = canvas.set_attribute("data-terrain-remesh-serial", &serial.to_string());
+                    let _ = canvas.set_attribute(
+                        "data-terrain-column-builds",
+                        &columns.build_count().to_string(),
+                    );
+                    let _ = canvas.set_attribute("data-terrain-remeshed-columns", &rebuilt);
+                    let _ = canvas.set_attribute(
+                        "data-terrain-mesh-cache",
+                        if columns.full_fallback() {
+                            "full"
+                        } else {
+                            "cached"
+                        },
+                    );
+                }
+            }
             if let Some(TerrainPreview::Live { state, .. }) = &terrain {
                 let scene = state.borrow();
                 let _ = canvas
