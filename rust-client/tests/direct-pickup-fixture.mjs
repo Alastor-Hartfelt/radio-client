@@ -203,6 +203,8 @@ try {
 
   // Replace the collector's UUID during another pulse. The new lifetime must
   // not inherit a prior visual target, but the independent item still exists.
+  // The visual reducer has a 600 ms notice cooldown independent of expiry.
+  await delay(Math.max(0, first + 650 - performance.now()));
   const repeatStart = performance.now();
   peer.sendPlay(take(item, collector));
   await until(async () => (await activity()) === '42', 'second pulse was never submitted', 500);
