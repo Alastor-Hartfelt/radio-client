@@ -751,6 +751,7 @@ impl LiveFixtureHandle {
                 let _ = canvas.release_pointer_capture(id);
             }
             panel.retire_if_focused(&canvas);
+            let _ = canvas.set_attribute("data-fixture-craft-closed", "true");
         }
     }
 
@@ -825,6 +826,7 @@ fn retire_fixture(owner: &Rc<()>) {
     let _ = fixture
         .canvas
         .set_attribute("data-fixture-render-active", "false");
+    let _ = fixture.canvas.remove_attribute("data-fixture-craft-closed");
     let _ = fixture.canvas.remove_attribute("data-entity-pickup-id");
     let _ = fixture.canvas.remove_attribute("data-entity-head-yaw");
     let _ = fixture.canvas.remove_attribute(FIXTURE_INPUT_MASK);

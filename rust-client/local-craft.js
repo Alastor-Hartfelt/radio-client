@@ -28,6 +28,10 @@ if (!isLocalCraftPage(location.href)) {
     show("connecting", "Connecting to the local crafting test…");
     renderer.dataset.state = "awaiting-local-frame";
     const observer = new MutationObserver(() => {
+      if (status.dataset.state === "active" && canvas.dataset.fixtureCraftClosed === "true") {
+        status.textContent = "The server closed the crafting menu. You can move again.";
+        return;
+      }
       if (renderer.dataset.state !== "ready" ||
           canvas.dataset.fixtureRenderActive !== "true" ||
           status.dataset.state !== "connecting") return;
@@ -37,7 +41,10 @@ if (!isLocalCraftPage(location.href)) {
       }
     });
     observer.observe(renderer, { attributes: true, attributeFilter: ["data-state"] });
-    observer.observe(canvas, { attributes: true, attributeFilter: ["data-fixture-render-active"] });
+    observer.observe(canvas, {
+      attributes: true,
+      attributeFilter: ["data-fixture-render-active", "data-fixture-craft-closed"],
+    });
 
     try {
       if (!wasm) {
