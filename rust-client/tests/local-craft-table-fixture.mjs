@@ -20,7 +20,7 @@ const wrongContents = wrongArg?.slice('--wrong-contents='.length);
 assert.ok([undefined, 'before', 'after'].includes(wrongContents));
 const duplicateScreen = process.argv.includes('--duplicate-screen');
 const closeMode = process.argv.find(value => value.startsWith('--close='))?.slice('--close='.length);
-assert.ok([undefined, 'ready', 'confirmed', 'no-fresh-motion', 'foreign'].includes(closeMode));
+assert.ok([undefined, 'ready', 'confirmed', 'no-fresh-motion', 'foreign', 'external-focus'].includes(closeMode));
 assert.ok([unsolicited, Boolean(wrongContents), duplicateScreen, Boolean(closeMode)].filter(Boolean).length <= 1,
   'choose one independent scenario');
 const failsProof = unsolicited || Boolean(wrongContents) || duplicateScreen ||
@@ -227,7 +227,7 @@ try {
     }));
     assert.ok(done, 'real browser input frames did not run');
   }
-  async function testClose({ wasConfirmed, fresh }) {
+  async function testClose({ wasConfirmed, fresh, externalFocus = false }) {
     // Only an actual server Close may retire the authoritative controls.
     // Keep a reference to an old DOM owner to probe stale callbacks.
     const oldButton = await fillButton.elementHandle();
@@ -243,6 +243,20 @@ try {
       assert.equal(await focused(fillButton), true, 'forged DOM close and Escape cannot retire the server menu');
     }
 
+    let expectedFocus = canvas;
+    if (externalFocus) {
+      // The packaged page has no other enabled controls mid-session. Mount
+      // an ordinary test button outside Rust's owner and use a native click.
+      await page.evaluate(() => {
+        const button = document.createElement('button');
+        button.id = 'fixture-outside-craft';
+        button.textContent = 'Unrelated local focus control';
+        document.body.append(button);
+      });
+      expectedFocus = page.locator('#fixture-outside-craft');
+      await expectedFocus.click();
+      assert.equal(await focused(expectedFocus), true, 'trusted click did not focus the outside control');
+    }
     const initialMotion = session.peer.movement.length;
     await page.keyboard.down('w');
     try {
@@ -255,12 +269,12 @@ try {
         assert.equal(session.peer.movement.length, initialMotion, 'panel-focused W must not drive the canvas');
       }
       session.peer.sendPlay(Buffer.from([0x11, menuId]));
-      await until(async () => await panel.count() === 0 && await focused(canvas), 'exact server Close did not retire its panel and restore canvas focus');
+      await until(async () => await panel.count() === 0 && await focused(expectedFocus), 'exact Close must retire its panel without stealing outside focus');
       await inputFrames();
       await fence({ earlierMotion: wasConfirmed });
       const settledPose = await floorZ();
       const marker = session.peer.movement.length;
-      await canvas.evaluate(element => element.addEventListener('keydown', event => {
+      await expectedFocus.evaluate(element => element.addEventListener('keydown', event => {
         globalThis.afterMenuHeldRepeat = [event.code, event.isTrusted, event.repeat];
       }, { once: true, capture: true }));
       await page.keyboard.down('w'); // Native repeat, not release and new press.
@@ -281,7 +295,9 @@ try {
     await fence();
     assert.equal(await panel.count(), 0, 'late Contents may not remount retired controls');
     assert.equal(await cursor.count(), 0, 'late Contents may not disclose stale carried proof');
+    assert.equal(await focused(expectedFocus), true, 'retired panel cannot steal focus during late Contents');
     if (fresh) {
+      if (externalFocus) await canvas.focus();
       const marker = session.peer.movement.length;
       const before = await floorZ();
       await page.keyboard.down('w');
@@ -365,8 +381,8 @@ try {
     } else {
       session.peer.sendPlay(snapshot(1, 'initial'));
       await state('ready');
-      if (closeMode === 'ready') {
-        await testClose({ wasConfirmed: false, fresh: true });
+      if (closeMode === 'ready' || closeMode === 'external-focus') {
+        await testClose({ wasConfirmed: false, fresh: true, externalFocus: closeMode === 'external-focus' });
         assert.deepEqual(session.requests, ['table']);
       } else if (closeMode === 'foreign') {
         await fillButton.focus();
