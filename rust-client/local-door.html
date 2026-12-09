@@ -21,6 +21,7 @@
     #local-join:focus-visible, #game:focus-visible { outline:3px solid #fbd788; outline-offset:3px; }
     #local-session-status { margin:0; color:#d5e4f3; }
     #game { display:block; inline-size:100%; aspect-ratio:16/9; background:#131f32; border:1px solid #30465f; border-radius:.65rem; touch-action:none; }
+    #local-door-hud:not(:empty) { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(17rem,100%),1fr)); gap:.75rem; padding:.75rem; border:1px solid #30465f; border-radius:.65rem; }
     kbd { padding:.04em .26em; border:1px solid #536987; border-radius:.24rem; font-size:.85em; }
     @media (max-width:26rem) { #local-join { inline-size:100%; } }
   </style>
@@ -30,7 +31,7 @@
   <header>
     <p class="tag">Radio Client · Rust preview</p>
     <h1>Try a Door</h1>
-    <p class="intro">Request one oak-door interaction in a local test world. This does not connect to an online server or use a Minecraft account.</p>
+    <p class="intro">Try an oak door, server messages, and read-only inventory in the same local test world. No online server or Minecraft account is used.</p>
   </header>
   <main aria-label="Radio local door test">
     <div class="session">
@@ -41,7 +42,8 @@
     <canvas id="game" tabindex="0" aria-label="Radio Client local door test world" aria-describedby="local-controls">
       This door test requires a browser with WebGL2.
     </canvas>
-    <p id="local-controls">Focus the world and drag to aim. Right-click the closed door once. After the server opens it, press <kbd>W</kbd> again to walk through.</p>
+    <p id="local-controls">Focus the world and drag to aim. With your selected slot empty, right-click the closed door once. After the server opens it, press <kbd>W</kbd> again to walk through. Chat and inventory are read-only here.</p>
+    <section id="local-door-hud" aria-label="Server messages and read-only inventory"></section>
     <noscript>JavaScript is required to start the local session.</noscript>
   </main>
 </body>

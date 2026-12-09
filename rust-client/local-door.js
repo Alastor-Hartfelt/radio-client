@@ -50,7 +50,7 @@ if (!isLocalDoorPage(location.href)) {
       }
       if (!isLocalDoorPage(location.href)) throw new Error("Not the local door test page.");
       await wasm.probe_eagler_local_door();
-      show("closed", "Local door checks complete. You can join again.");
+      show("closed", "Door, chat, and inventory checks complete. You can join again.");
     } catch {
       if (status.dataset.state === "active") {
         show("error", "The local session ended before door checks passed. You can try again.");
