@@ -416,6 +416,9 @@ pub struct OfflineSession {
     play_entry: Option<PlayEntry>,
     projection_policy: ProjectionPolicy,
     scene_updates: Vec<SceneUpdate>,
+    // Validated post-Login world receipts are kept private until the first
+    // authoritative pose anchors this dimension. Shares the ordinary cap.
+    pre_pose_scene_updates: Vec<SceneUpdate>,
     position_revision: u64,
     respawn_correction: Option<RespawnCorrection>,
     player_load: PlayerLoad,
@@ -721,11 +724,12 @@ impl OfflineSession {
     }
 
     fn queue_scene(&mut self, update: SceneUpdate) -> Result<(), SessionError> {
-        if self.scene_updates.len() >= MAX_PENDING_SCENE_EVENTS
+        if self.scene_updates.len() + self.pre_pose_scene_updates.len() >= MAX_PENDING_SCENE_EVENTS
             || (matches!(update, SceneUpdate::Column(..))
                 && self
                     .scene_updates
                     .iter()
+                    .chain(self.pre_pose_scene_updates.iter())
                     .filter(|e| matches!(e, SceneUpdate::Column(..)))
                     .count()
                     >= MAX_PENDING_SCENE_COLUMNS)
@@ -744,7 +748,13 @@ impl OfflineSession {
                 self.fixture_door = FixtureDoorUse::Terminal;
             }
         }
-        self.scene_updates.push(update);
+        if !matches!(update, SceneUpdate::Reset)
+            && self.play_entry.as_ref().is_some_and(|entry| entry.position.is_none())
+        {
+            self.pre_pose_scene_updates.push(update);
+        } else {
+            self.scene_updates.push(update);
+        }
         Ok(())
     }
 
@@ -1605,6 +1615,7 @@ impl OfflineSession {
         let result = self.step_active(input);
         if result.is_err() {
             self.phase = Phase::Stopped;
+            self.pre_pose_scene_updates.clear();
             self.fixture_mining = FixtureMining::default();
             self.fixture_door = FixtureDoorUse::Disabled;
             self.discard_combat_observations();
@@ -1657,6 +1668,7 @@ impl OfflineSession {
         let result = self.handle_packet(packet);
         if result.is_err() {
             self.phase = Phase::Stopped;
+            self.pre_pose_scene_updates.clear();
             self.fixture_mining = FixtureMining::default();
             self.fixture_door = FixtureDoorUse::Disabled;
             self.discard_combat_observations();
@@ -1699,6 +1711,7 @@ impl OfflineSession {
     }
 
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
+        self.pre_pose_scene_updates.clear();
         self.respawn_correction = None;
         self.player_load = PlayerLoad::default();
         self.fixture_mining = FixtureMining::default();
@@ -2328,6 +2341,7 @@ impl OfflineSession {
                 // Respawn in a delivered bundle. Drop those receipts atomically
                 // and leave one reset marker for any subsequent new-world packets.
                 self.scene_updates.clear();
+                self.pre_pose_scene_updates.clear();
                 self.scene_updates.push(SceneUpdate::Reset);
                 self.sounds.clear();
 
@@ -2405,6 +2419,7 @@ impl OfflineSession {
                 self.respawn_correction = None;
                 self.player_load.anchor = Some(absolute.position);
                 self.position_revision = self.position_revision.wrapping_add(1);
+                self.scene_updates.append(&mut self.pre_pose_scene_updates);
                 Ok(reply)
             }
             _ => Err(SessionError::WrongPhase),
