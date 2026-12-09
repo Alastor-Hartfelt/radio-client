@@ -970,6 +970,7 @@ enum TerrainPreview {
         mining: Option<MiningHook>,
         craft_table_use: bool,
         oak_door_use: bool,
+        half_step_enabled: bool,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -1309,6 +1310,7 @@ pub(crate) fn start_live_fixture(
     mining: Option<MiningHook>,
     craft_table_use: bool,
     oak_door_use: bool,
+    half_step_enabled: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1357,6 +1359,7 @@ pub(crate) fn start_live_fixture(
                 mining,
                 craft_table_use,
                 oak_door_use,
+                half_step_enabled,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1858,6 +1861,7 @@ fn start(
         let released_touch_motion = touch_input.is_some() && motion_was_held && !motion_held;
         motion_was_held = motion_held;
         let moved = motion_ready && ((dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0);
+        let mut stepped_up = false;
         if moved {
             camera.look(dx as f32, dy as f32);
             let mut target = camera;
@@ -1875,18 +1879,41 @@ fn start(
                 Some(TerrainPreview::Live {
                     state,
                     touch_enabled,
+                    half_step_enabled,
+                    vertical,
                     ..
                 }) => {
                     let world = state.borrow();
                     if world.connected && world.motion_anchor_ready && world.cache.columns().len() != 0 {
-                        if *touch_enabled || crouch_enabled {
-                            let next = voxel_collision::move_horizontal_stance(
+                        if *touch_enabled || crouch_enabled || *half_step_enabled {
+                            // Don't try to step during an explicit or already queued
+                            // jump, in the air, or after focus/readiness is lost.
+                            let step = if *half_step_enabled
+                                && grounded == Some(true)
+                                && stance == PlayerStance::Standing
+                                && !jump_held
+                                && !sneak_held
+                                && vertical.as_ref().is_some_and(FixtureVertical::ready_for_half_step)
+                                && !document.hidden()
+                                && document.has_focus().unwrap_or(false)
+                                && document.active_element().is_some_and(|element|
+                                    element.is_same_node(Some(canvas.as_ref())))
+                            {
+                                voxel_collision::try_step_half_block(
+                                    world.cache.world(), camera.position, delta,
+                                    |cell| resident_cell(&world.cache, cell),
+                                )
+                            } else {
+                                None
+                            };
+                            stepped_up = step.is_some();
+                            let next = step.unwrap_or_else(|| voxel_collision::move_horizontal_stance(
                                 world.cache.world(),
                                 camera.position,
                                 delta,
                                 stance,
                                 |cell| resident_cell(&world.cache, cell),
-                            );
+                            ));
                             camera.position = next.eye;
                             blocked = next.horizontal_collision;
                             let unknown = if next.blocked_by_unknown {
@@ -1960,9 +1987,9 @@ fn start(
                             camera,
                             blocked && moved,
                             frame.on_ground,
-                            // A one-tick grounded descent has no later motion
-                            // candidate; do not discard it in the wire throttle.
-                            released_touch_motion || lower_support,
+                            // A same-frame grounded height change may be the
+                            // last movement; don't discard it in the throttle.
+                            released_touch_motion || lower_support || (stepped_up && frame.on_ground),
                         );
                     }
                 } else if moved {

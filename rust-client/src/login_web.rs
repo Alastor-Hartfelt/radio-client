@@ -27,7 +27,7 @@ use crate::{
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
-    loopback_fixture::{combined_target_from_href, craft_target_from_href, door_target_from_href, port as fixture_port, HOST},
+    loopback_fixture::{combined_target_from_href, craft_target_from_href, door_target_from_href, half_step_target_matches, port as fixture_port, HOST},
     offline_session::{CombatVictim, OfflineSession, Phase, PlayerLoadRequest, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     player_input_wire::PlayerInput,
@@ -170,6 +170,7 @@ struct LiveProbe {
     gpu: Option<LiveGpuHooks>,
     inventory_probe: bool,
     jump_probe: bool,
+    half_step_probe: bool,
     touch_probe: bool,
     placement_probe: bool,
     mining_probe: bool,
@@ -224,6 +225,7 @@ impl LiveProbe {
             gpu: None,
             inventory_probe: false,
             jump_probe: false,
+            half_step_probe: false,
             touch_probe: false,
             placement_probe: false,
             mining_probe: false,
@@ -613,7 +615,7 @@ impl Probe {
                 .as_ref()
                 .is_some_and(|live| {
                     live.started && !live.craft_probe && !live.mining_probe && !live.system_chat_probe
-                        && live.terrain.borrow().motion_anchor_ready
+                        && !live.half_step_probe && live.terrain.borrow().motion_anchor_ready
                 })
             || self.observation_minimum_ms.is_some()
         {
@@ -797,7 +799,8 @@ impl Probe {
     fn send_selection(&mut self, slot: u8) -> Result<(), JsValue> {
         if self.done || self.observation_minimum_ms.is_some()
             || !self.live.as_ref().is_some_and(|live| {
-                live.started && !live.system_chat_probe && !live.craft_table_probe && !live.door_probe && live.terrain.borrow().motion_anchor_ready
+                live.started && !live.system_chat_probe && !live.craft_table_probe && !live.door_probe
+                    && !live.half_step_probe && live.terrain.borrow().motion_anchor_ready
             })
         {
             return Ok(());
@@ -1409,6 +1412,7 @@ impl Probe {
                 mining,
                 live.craft_table_probe,
                 live.door_probe,
+                live.half_step_probe,
             )?;
             live.renderer = Some(renderer);
             live.started = true;
@@ -1876,6 +1880,32 @@ pub fn probe_eagler_local_jump(url: &str, username: &str) -> Result<Promise, JsV
     )
 }
 
+/// Opt in to bounded half-step movement only on its dedicated loopback page.
+#[wasm_bindgen]
+pub fn probe_eagler_local_half_step(url: &str, username: &str) -> Result<Promise, JsValue> {
+    let invalid = || JsValue::from_str("half-step requires its exact loopback page, peer and Radio profile");
+    if username != "Radio" {
+        return Err(invalid());
+    }
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location"))
+        .map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    if !half_step_target_matches(&href, url) {
+        return Err(invalid());
+    }
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            jump_probe: true,
+            half_step_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to trusted touch controls in a synthetic direct Play fixture.
 /// Ordinary previews do not mount the touch surface.
 #[wasm_bindgen]
@@ -2198,6 +2228,7 @@ struct DirectFixtureOptions {
     abort_signal: Option<AbortSignal>,
     inventory_probe: bool,
     jump_probe: bool,
+    half_step_probe: bool,
     touch_probe: bool,
     placement_probe: bool,
     mining_probe: bool,
@@ -2277,6 +2308,7 @@ fn local_direct_live(
     live.gpu = options.gpu;
     live.inventory_probe = options.inventory_probe;
     live.jump_probe = options.jump_probe;
+    live.half_step_probe = options.half_step_probe;
     live.touch_probe = options.touch_probe;
     live.placement_probe = options.placement_probe;
     live.mining_probe = options.mining_probe;
