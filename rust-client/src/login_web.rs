@@ -21,7 +21,7 @@ use crate::{
     entity_combat_wire::CombatPacket,
     entity_hurt_visual::{EntityHurtFlash, EntityLifetime},
     entity_visual::EntityVisual,
-    fixture_craft::FixtureCraftStatus,
+    fixture_craft::{FixtureCraft, FixtureCraftStatus, FIXTURE_RECIPE_DISPLAY_ID},
     interactions::{BlockFace, BlockHit, BlockPosition, DigAction},
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
@@ -45,10 +45,12 @@ const WISP_FIXTURE_PORT: u16 = 25565;
 const DEADLINE_MS: i32 = 5_000;
 const SWAP_SOURCE_SLOT: i16 = 9;
 const SWAP_HOTBAR_INDEX: u8 = 0;
-const FIXTURE_CRAFT_CHOICE: CraftChoice = CraftChoice {
-    menu_id: 2,
-    recipe_id: 7,
-};
+fn fixture_craft_choice(fixture: &FixtureCraft) -> Option<CraftChoice> {
+    fixture.bound_container_id().map(|menu_id| CraftChoice {
+        menu_id,
+        recipe_id: FIXTURE_RECIPE_DISPLAY_ID,
+    })
+}
 const MESSAGE_LIMIT: usize = MAX_FRAME_BYTES + 3;
 const MAX_BROWSER_BUFFER: usize = 2 * 1024 * 1024;
 const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
@@ -718,7 +720,7 @@ impl Probe {
 
     fn send_fixture_craft(&mut self, choice: CraftChoice) -> bool {
         if self.done
-            || choice != FIXTURE_CRAFT_CHOICE
+            || fixture_craft_choice(self.engine.session().fixture_craft()) != Some(choice)
             || !self
                 .live
                 .as_ref()
@@ -749,7 +751,7 @@ impl Probe {
     }
 
     fn send_fixture_craft_pickup(&mut self, choice: CraftChoice) -> bool {
-        if self.done || choice != FIXTURE_CRAFT_CHOICE
+        if self.done || fixture_craft_choice(self.engine.session().fixture_craft()) != Some(choice)
             || !matches!(&self.transport, Transport::Direct)
             || self.engine.session().bundle_open()
         {
@@ -1301,7 +1303,8 @@ impl Probe {
         if let Some((panel, view)) = &live.craft_control {
             let fixture = self.engine.session().fixture_craft();
             view.set(match fixture.status() {
-                FixtureCraftStatus::Ready => CraftPanelState::Ready(FIXTURE_CRAFT_CHOICE),
+                FixtureCraftStatus::Ready => fixture_craft_choice(fixture)
+                    .map_or(CraftPanelState::Unavailable, CraftPanelState::Ready),
                 FixtureCraftStatus::FillPending => CraftPanelState::Pending,
                 FixtureCraftStatus::OutputAvailable => CraftPanelState::Confirmed(fixture.output()),
                 FixtureCraftStatus::NotConfirmed => CraftPanelState::Unavailable,
@@ -1347,12 +1350,14 @@ impl Probe {
                     let session = self.engine.session();
                     let fixture = session.fixture_craft();
                     view.set(match fixture.status() {
-                        FixtureCraftStatus::Ready => CraftPanelState::Ready(FIXTURE_CRAFT_CHOICE),
+                        FixtureCraftStatus::Ready => fixture_craft_choice(fixture)
+                            .map_or(CraftPanelState::Unavailable, CraftPanelState::Ready),
                         FixtureCraftStatus::FillPending => CraftPanelState::Pending,
                         FixtureCraftStatus::OutputAvailable if session.check_fixture_craft_pickup().is_ok() => {
-                            fixture.output().map_or(CraftPanelState::Unavailable, |stack| {
-                                CraftPanelState::PickupReady(FIXTURE_CRAFT_CHOICE, stack)
-                            })
+                            fixture_craft_choice(fixture).zip(fixture.output()).map_or(
+                                CraftPanelState::Unavailable,
+                                |(choice, stack)| CraftPanelState::PickupReady(choice, stack),
+                            )
                         }
                         FixtureCraftStatus::PickupPending => CraftPanelState::PickupPending,
                         FixtureCraftStatus::PickupConfirmed => {
