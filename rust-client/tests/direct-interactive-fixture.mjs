@@ -9,6 +9,7 @@ import {
 } from './direct-interactive-peer.mjs';
 import { fixtureSlabChunk, slabFixture } from './slab-terrain-peer.mjs';
 import { createMenuSwapPeer } from './menu-swap-peer.mjs';
+import { blockPlacementPath, createBlockPlacementPeer } from './block-placement-peer.mjs';
 import { createJumpTerrainPeer } from './jump-terrain-peer.mjs';
 import { fixturePlaceholderChunk, placeholderBlock, placeholderNeighbor, replacePlaceholderWithAir } from './placeholder-terrain-peer.mjs';
 
@@ -30,7 +31,7 @@ const server = http.createServer(async ({ url }, res) => {
 const wsServer = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 const errors = [];
 const sessions = new Map();
-const routes = new Set(['/first', '/reconnect', '/early-close', '/slabs', '/inventory', '/gpu-fallback', '/gpu-handoff', '/jump', '/jump-ceiling', '/placeholder']);
+const routes = new Set(['/first', '/reconnect', '/early-close', '/slabs', '/inventory', '/gpu-fallback', '/gpu-handoff', '/jump', '/jump-ceiling', '/placeholder', blockPlacementPath]);
 server.on('upgrade', (req, socket, head) => {
   if (!routes.has(req.url) || req.headers.origin !== 'http://127.0.0.1:' + server.address().port) {
     socket.destroy();
@@ -76,7 +77,8 @@ wsServer.on('connection', (socket, { url }) => {
     };
   }
   if (url === '/placeholder') options.column = fixturePlaceholderChunk;
-  const peer = url === '/inventory' ? createMenuSwapPeer(options) :
+  const peer = url === blockPlacementPath ? createBlockPlacementPeer(options) :
+    url === '/inventory' ? createMenuSwapPeer(options) :
     (url === '/jump' || url === '/jump-ceiling') ? createJumpTerrainPeer({ ...options, ceiling: url === '/jump-ceiling' }) :
     createDirectInteractivePeer(options);
   const session = { peer, socket, slabHits };
@@ -118,7 +120,9 @@ async function open(route, page = null) {
     const mod = await import(jsPath);
     await mod.default();
     let start = () => mod.probe_eagler_local_interactive(url, username);
-    if (route === '/inventory') {
+    if (route === '/block-placement') {
+      start = () => mod.probe_eagler_local_placement(url, username);
+    } else if (route === '/inventory') {
       start = () => mod.probe_eagler_local_inventory(url, username);
     } else if (route === '/jump' || route === '/jump-ceiling') {
       start = () => mod.probe_eagler_local_jump(url, username);
@@ -434,8 +438,57 @@ try {
   unknown.socket.close(1000, 'placeholder fixture complete');
   assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
   await eventually(() => unknown.peer.closed?.code === 1000);
+
+  await open(blockPlacementPath, page);
+  await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
+    null, { timeout: 4000 });
+  const placing = sessions.get(blockPlacementPath);
+  await eventually(() => placing.peer.chunkAcks === 1 && placing.peer.keepAliveReplies === 1);
+  async function lookAtPlacement(cell) {
+    await page.waitForFunction(cell => document.querySelector('#game').dataset.placementOutline === cell,
+      cell, { timeout: 4000 });
+  }
+  const rightClick = () => canvas.click({ button: 'right', position: { x: 240, y: 160 } });
+  await rightClick(); // No held stack: must never send Place.
+  placing.peer.keepAlive();
+  await eventually(() => placing.peer.keepAliveReplies === 2);
+  assert.equal(placing.peer.placements.length, 0);
+  placing.peer.offerHeldItem();
+  await lookAtPlacement('8,2,8');
+  const outline = PNG.sync.read(await canvas.screenshot());
+  let cyan = 0;
+  for (let i = 0; i < outline.data.length; i += 4) {
+    const [r, g, b] = outline.data.subarray(i, i + 3);
+    if (r < 65 && g > r + 35 && b > r + 35 && b >= g - 10) cyan++;
+  }
+  assert.ok(cyan > 100, 'the prospective cell has an actual cyan outline');
+  const baseRev = Number(await canvas.getAttribute('data-terrain-revision'));
+  await rightClick();
+  await eventually(() => placing.peer.pendingPlacement === 1 && placing.peer.swings === 1);
+  assert.equal(Number(await canvas.getAttribute('data-terrain-revision')), baseRev);
+  assert.match(await hotbar.textContent(), /\[1: item 1 ×2\]/);
+  placing.peer.acceptPlacement();
+  await page.waitForFunction(rev => Number(document.querySelector('#game').dataset.terrainRevision) > rev,
+    baseRev, { timeout: 4000 });
+  await lookAtPlacement('8,2,9');
+  await held('[1: item 1 ×1]');
+  const confirmedRev = Number(await canvas.getAttribute('data-terrain-revision'));
+  await rightClick();
+  await eventually(() => placing.peer.pendingPlacement === 2 && placing.peer.swings === 2);
+  placing.peer.rejectPlacement();
+  placing.peer.keepAlive();
+  await eventually(() => placing.peer.keepAliveReplies === 3);
+  assert.equal(Number(await canvas.getAttribute('data-terrain-revision')), confirmedRev);
+  assert.match(await hotbar.textContent(), /\[1: item 1 ×1\]/);
+  await canvas.focus();
+  await page.keyboard.down('w');
+  try { await eventually(() => placing.peer.movement.length > 0); }
+  finally { await page.keyboard.up('w'); }
+  placing.socket.close(1000, 'placement fixture complete');
+  assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
+  await eventually(() => placing.peer.closed?.code === 1000);
   assert.deepEqual(errors, []);
-  console.log('Chromium/WASM ' + (webgpu ? 'WebGPU' : 'WebGL2') + ': sustained direct EaglerX, dynamic terrain, inventory, jump/ceiling, placeholder terrain and fallback; WebGPU callback handoff checked separately.');
+  console.log('Chromium/WASM ' + (webgpu ? 'WebGPU' : 'WebGL2') + ': sustained direct EaglerX, dynamic terrain, inventory, jump/ceiling, authoritative placement, placeholder terrain and fallback; WebGPU callback handoff checked separately.');
 } finally {
   await browser?.close();
   for (const client of wsServer.clients) client.terminate();
