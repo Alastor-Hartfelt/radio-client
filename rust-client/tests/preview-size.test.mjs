@@ -102,3 +102,22 @@ test('ordinary index, glue and conditional WebGPU sources cannot reference local
   }
   assert.equal((await localPlaySizes(site)).assets.length, 2);
 });
+
+test('local join accounts for the shared renderer on a separate conditional path', async t => {
+  const site = await makePackage(t);
+  const regular = await previewSizes(site);
+  await makeLocalPlay(site);
+  assert.equal((await localPlaySizes(site)).withRenderer, null);
+  const rendererImport = "\nawait import('./webgpu.js');";
+  await writeFile(new URL('local-play.js', site), localJS + rendererImport);
+  const local = await localPlaySizes(site);
+  assert.deepEqual(await previewSizes(site), regular);
+  assert.equal(local.total.raw, Buffer.byteLength(localHTML + localJS + rendererImport));
+  assert.deepEqual(local.renderer, regular.assets[3]);
+  assert.deepEqual(local.withRenderer, {
+    raw: local.total.raw + local.renderer.raw,
+    gzip: local.total.gzip + local.renderer.gzip,
+  });
+  assert.match(formatLocalPlaySizes(local), /shared, conditional/);
+  assert.match(formatLocalPlaySizes(local), /if not cached/);
+});

@@ -42,10 +42,22 @@ export async function localPlaySizes(site) {
   const total = assets.reduce((sum, asset) => ({
     raw: sum.raw + asset.raw, gzip: sum.gzip + asset.gzip,
   }), { raw: 0, gzip: 0 });
-  return { assets, total };
+  const optionalRenderer = /\bimport\s*\(\s*["'](?:\.\/|\/)?webgpu\.js["']\s*\)/.test(module)
+    ? await source(base, 'webgpu.js')
+    : null;
+  const renderer = optionalRenderer && {
+    name: 'webgpu.js',
+    raw: optionalRenderer.length,
+    gzip: gzipSync(optionalRenderer, { level: 9 }).length,
+  };
+  const withRenderer = renderer && {
+    raw: total.raw + renderer.raw,
+    gzip: total.gzip + renderer.gzip,
+  };
+  return { assets, total, renderer, withRenderer };
 }
 
-export function formatLocalPlaySizes({ assets, total }) {
+export function formatLocalPlaySizes({ assets, total, renderer, withRenderer }) {
   const row = (name, { raw, gzip }) => `| ${name} | ${raw} | ${gzip} |`;
   return [
     '### Standalone opt-in local play assets (not preview startup)',
@@ -54,6 +66,8 @@ export function formatLocalPlaySizes({ assets, total }) {
     '| --- | ---: | ---: |',
     ...assets.map(asset => row('`' + asset.name + '`', asset)),
     row('Standalone assets only', total),
+    ...(renderer ? [row('`webgpu.js` (shared, conditional)', renderer),
+      row('With WebGPU module, if not cached', withRenderer)] : []),
     '',
     'Shared Wasm and glue are reported above, not duplicated in this add-on total. This is not measured network transfer.',
   ].join('\n');
