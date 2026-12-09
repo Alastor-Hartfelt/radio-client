@@ -116,6 +116,16 @@ fn parts(kind: ProxyKind) -> &'static [Part] {
 /// Packed position, normal, RGB (nine floats per vertex), in input order.
 /// Invalid input returns an error rather than uploading malformed coordinates.
 pub fn entity_vertices(proxies: &[EntityProxy]) -> Result<Vec<f32>, EntityMeshError> {
+    entity_vertices_with_hurt(proxies, None)
+}
+
+/// Render one uniquely selected, already-vetted proxy with an original
+/// muted warm tint. Selection is an index into this frame's submitted
+/// proxies; an absent or out-of-range index leaves all colors unchanged.
+pub fn entity_vertices_with_hurt(
+    proxies: &[EntityProxy],
+    hurt_index: Option<usize>,
+) -> Result<Vec<f32>, EntityMeshError> {
     if proxies.len() > MAX_ENTITY_PROXIES {
         return Err(EntityMeshError::TooManyProxies {
             count: proxies.len(),
@@ -150,7 +160,7 @@ pub fn entity_vertices(proxies: &[EntityProxy]) -> Result<Vec<f32>, EntityMeshEr
         state: 0,
     });
     let unit = geometry::triangles(&faces);
-    for proxy in proxies {
+    for (index, proxy) in proxies.iter().enumerate() {
         let yaw = proxy.yaw.rem_euclid(360.0).to_radians().sin_cos();
         // Handles both signed angles and packed rotations presented as 0..360.
         let pitch = ((proxy.pitch.rem_euclid(360.0) + 180.0).rem_euclid(360.0) - 180.0)
@@ -158,6 +168,11 @@ pub fn entity_vertices(proxies: &[EntityProxy]) -> Result<Vec<f32>, EntityMeshEr
             .to_radians()
             .sin_cos();
         for part in parts(proxy.kind) {
+            let rgb = if hurt_index == Some(index) {
+                muted_hurt_color(part.rgb)
+            } else {
+                part.rgb
+            };
             for vertex in &unit {
                 let mut local: [f32; 3] = std::array::from_fn(|i| {
                     part.min[i] + (part.max[i] - part.min[i]) * vertex.position[i]
@@ -174,11 +189,16 @@ pub fn entity_vertices(proxies: &[EntityProxy]) -> Result<Vec<f32>, EntityMeshEr
                     std::array::from_fn(|i| (proxy.position[i] + f64::from(local[i])) as f32);
                 output.extend_from_slice(&position);
                 output.extend_from_slice(&rotate_yaw(normal, yaw));
-                output.extend_from_slice(&part.rgb);
+                output.extend_from_slice(&rgb);
             }
         }
     }
     Ok(output)
+}
+
+fn muted_hurt_color(base: [f32; 3]) -> [f32; 3] {
+    let red = [0.78, 0.20, 0.12];
+    std::array::from_fn(|channel| base[channel] * 0.20 + red[channel] * 0.80)
 }
 
 fn rotate_yaw([x, y, z]: [f32; 3], (sin, cos): (f32, f32)) -> [f32; 3] {
@@ -321,5 +341,30 @@ mod tests {
             entity_vertices(&[item]),
             Err(EntityMeshError::NonFinitePose { index: 0 })
         );
+    }
+    #[test]
+    fn only_selected_proxy_changes_color_without_changing_pose_or_geometry() {
+        let pigs = [
+            EntityProxy {
+                position: [1.0, -1.0, 2.0],
+                ..proxy(ProxyKind::Pig)
+            },
+            EntityProxy {
+                position: [4.0, -1.0, 3.0],
+                ..proxy(ProxyKind::Pig)
+            },
+        ];
+        let ordinary = entity_vertices(&pigs).unwrap();
+        let tinted = entity_vertices_with_hurt(&pigs, Some(1)).unwrap();
+        let first_end = PIG.len() * VERTICES_PER_BOX * PROXY_VERTEX_STRIDE;
+        assert_eq!(tinted.len(), ordinary.len());
+        assert_eq!(&ordinary[..first_end], &tinted[..first_end]);
+        for (old, new) in vertices(&ordinary[first_end..]).zip(vertices(&tinted[first_end..])) {
+            assert_eq!(old[..6], new[..6]);
+            assert_eq!(new[6..9], muted_hurt_color([old[6], old[7], old[8]]));
+            assert!(new[6] > new[7] + 0.35 && new[6] > new[8] + 0.35);
+        }
+        assert_eq!(entity_vertices_with_hurt(&pigs, None).unwrap(), ordinary);
+        assert_eq!(entity_vertices_with_hurt(&pigs, Some(2)).unwrap(), ordinary);
     }
 }

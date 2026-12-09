@@ -102,6 +102,7 @@ pub mod entity_combat_wire;
 pub mod entity_interaction;
 
 pub mod entity_cache;
+pub mod entity_hurt_visual;
 pub mod entity_mesh;
 
 pub mod entity_wire;
