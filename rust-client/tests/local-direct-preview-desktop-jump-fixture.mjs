@@ -158,7 +158,7 @@ try {
   const assets = new Set([url, ...['/local-preview.js', '/local-preview.css', '/pkg/radio_rust_web.js',
     '/pkg/radio_rust_web_bg.wasm', '/favicon.ico'].map(path => origin + path)]);
   const sockets = [];
-  for (const mode of ['desktop']) {
+  for (const mode of ['desktop', 'touch', 'contradictory']) {
     const prior = sessions.length;
     const desktop = mode === 'desktop';
     const context = await browser.newContext({ serviceWorkers:'block', viewport:{width:920,height:720},
@@ -319,7 +319,7 @@ try {
       assert.equal(faults,0);
     } finally { await context.close(); }
   }
-  console.log('Packaged Local Preview desktop jump: trusted quick-tap/held arcs, raw grounded rise/descent/landing and fresh W; fake, modified, orphan repeat, and blurred inputs never jump.');
+  console.log('Packaged Local Preview desktop jump: trusted quick-tap/held arcs, raw grounded rise/descent/landing and fresh W; fake, modified, orphan repeat, blurred, touch and contradictory inputs never jump.');
 
 } finally {
   try {
