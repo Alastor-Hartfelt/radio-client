@@ -1,4 +1,4 @@
-//! Java 26.2 / protocol 776 player-list packet validation without retention.
+//! Java 26.2 / protocol 776 player-list validation with an optional bounded identity projection.
 //! Wire order: mc26-data e8fe67509133c2999aaf40fa810f3b6a4a8c2a58,
 //! packets.json and packet_schema.json (from the Mojang 26.2 server).
 //! Checked against Mojang client SHA-1 2dc72797acbc1b63fc16a11c4ac393605f453754
@@ -52,13 +52,31 @@ pub enum PlayerInfoError {
 /// one byte: all eight bit positions have meanings in 776. Entries use the
 /// same mask and encode fields in its ascending bit order, not action blocks.
 pub fn validate_player_info_update(payload: &[u8]) -> Result<(), PlayerInfoError> {
+    walk_updates(payload, |_, _| {})
+}
+
+pub(crate) const MAX_PREVIEW_NAMES_PER_PACKET: usize = 64;
+
+pub(crate) fn preview_profile_updates(payload: &[u8])
+    -> Result<Option<Vec<([u8;16], &str)>>, PlayerInfoError>
+{
+    let mut names = Vec::new();
+    let mut overflow = false;
+    walk_updates(payload, |uuid, name| {
+        if names.len() < MAX_PREVIEW_NAMES_PER_PACKET { names.push((uuid, name)); }
+        else { overflow = true; }
+    })?;
+    Ok((!overflow).then_some(names))
+}
+
+fn walk_updates<'a>(payload: &'a [u8], mut profile: impl FnMut([u8;16], &'a str)) -> Result<(), PlayerInfoError> {
     let mut r = Reader::new(payload)?;
     let mask = r.byte()?;
     let count = r.length(MAX_ENTRIES)?;
     for _ in 0..count {
-        r.take(16)?;
+        let uuid: [u8;16] = r.take(16)?.try_into().unwrap();
         if mask & ADD_PLAYER != 0 {
-            r.utf(MAX_NAME_UNITS)?;
+            let name = r.utf(MAX_NAME_UNITS)?;
             let props = r.length(MAX_PROPERTIES)?;
             for _ in 0..props {
                 r.utf(MAX_PROPERTY_NAME_UNITS)?;
@@ -67,6 +85,7 @@ pub fn validate_player_info_update(payload: &[u8]) -> Result<(), PlayerInfoError
                     r.utf(MAX_PROPERTY_SIGNATURE_UNITS)?;
                 }
             }
+            profile(uuid, name);
         }
         if mask & INITIALIZE_CHAT != 0 && r.bool()? {
             r.take(16 + 8)?; // Session UUID and expiry (epoch milliseconds).
@@ -104,6 +123,18 @@ pub fn validate_player_info_remove(payload: &[u8]) -> Result<(), PlayerInfoError
     let count = r.length(MAX_ENTRIES)?;
     r.take(count * 16)?;
     r.finish()
+}
+
+pub(crate) fn preview_profile_removals(payload: &[u8])
+    -> Result<Option<Vec<[u8;16]>>, PlayerInfoError>
+{
+    let mut r = Reader::new(payload)?;
+    let count = r.length(MAX_ENTRIES)?;
+    let ids = r.take(count * 16)?;
+    r.finish()?;
+    Ok((count <= MAX_PREVIEW_NAMES_PER_PACKET).then(|| {
+        ids.chunks_exact(16).map(|id| id.try_into().unwrap()).collect()
+    }))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -159,13 +190,13 @@ impl<'a> Reader<'a> {
         self.take(length)
     }
 
-    fn utf(&mut self, max_units: usize) -> Result<(), PlayerInfoError> {
+    fn utf(&mut self, max_units: usize) -> Result<&'a str, PlayerInfoError> {
         let bytes = self.byte_array(max_units * 3)?;
         let s = std::str::from_utf8(bytes).map_err(|_| PlayerInfoError::InvalidUtf8)?;
         if s.encode_utf16().count() > max_units {
             return Err(PlayerInfoError::Limit);
         }
-        Ok(())
+        Ok(s)
     }
 
     fn component(&mut self) -> Result<(), PlayerInfoError> {
@@ -252,6 +283,26 @@ fn der<'a>(data: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_only_retains_add_names_and_exact_removals_after_full_validation() {
+        let uuid = [7u8; 16];
+        let mut addition = vec![1 | 0x20, 1];
+        addition.extend(uuid);
+        addition.extend([4, b'P', b'e', b'e', b'r', 0, 1, 8, 0, 4, b'F', b'a', b'k', b'e']);
+        // Truncated literal component: no partial identity result.
+        let mut truncated = addition.clone();
+        truncated.pop();
+        assert!(preview_profile_updates(&truncated).is_err());
+        assert_eq!(preview_profile_updates(&addition), Ok(Some(vec![(uuid, "Peer")])));
+        assert_eq!(preview_profile_updates(&[0, 0]), Ok(Some(vec![])));
+        let mut remove = vec![1];
+        remove.extend(uuid);
+        assert_eq!(preview_profile_removals(&remove), Ok(Some(vec![uuid])));
+        remove.push(0);
+        assert_eq!(preview_profile_removals(&remove), Err(PlayerInfoError::TrailingBytes));
+    }
+
     use crate::protocol::encode_varint;
 
     const NEGATIVE_ONE: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 0x0f];
