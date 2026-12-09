@@ -21,6 +21,8 @@ mod browser_touch;
 mod browser_craft;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod craft_lifetime;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod creative_roundtrip;
 
 #[cfg(target_arch = "wasm32")]
 mod status_web;
