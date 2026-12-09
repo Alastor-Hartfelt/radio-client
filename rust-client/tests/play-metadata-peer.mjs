@@ -20,11 +20,19 @@ const removeEffect = Buffer.from([0x4e, 23, 0]);
 // Signed head angle and mixed-endian LP_VEC3 for synthetic entity 23.
 const turnHead = Buffer.from([0x53, 23, 0xc0]);
 const setMotion = Buffer.from([0x65, 23, 0xf1, 0xff, 0x3f, 0xfe, 0xff, 0xff]);
+// Ordinary border initialization, then every known border-change wire shape.
+const initializeBorder = Buffer.from('2b000000000000000000000000000000004050000000000000405000000000000000f086a70e050f', 'hex');
+const borderCenter = Buffer.from('58c0290000000000004035400000000000', 'hex');
+const borderLerp = Buffer.from('5940500000000000004048000000000000c413', 'hex');
+const borderSize = Buffer.from('5a4048000000000000', 'hex');
+const borderWarnDelay = Buffer.from('5b0f', 'hex');
+const borderWarnDistance = Buffer.from('5cac02', 'hex');
 const truncatedCommands = Buffer.from([0x10, 1]); // Declares a node; then abruptly ends.
 
 export function expectedMetadata(path) {
   assert.ok(path === playMetadataPath || path === malformedMetadataPath);
-  return (path === playMetadataPath ? [commands, playerInfo, playerRemove, recipes, updateEffect, removeEffect, turnHead, setMotion] : [truncatedCommands])
+  return (path === playMetadataPath ? [commands, playerInfo, playerRemove, recipes, updateEffect, removeEffect, turnHead, setMotion,
+    initializeBorder, borderCenter, borderLerp, borderSize, borderWarnDelay, borderWarnDistance] : [truncatedCommands])
     .map(frame => Buffer.from(frame));
 }
 
@@ -94,7 +102,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     peer.sendMetadata();
     assert.deepEqual(sent.slice(before), expectedMetadata(playMetadataPath));
     peer.releaseTerrain();
-    assert.deepEqual(peer.metadataEvents, [0x10, 0x46, 0x45, 0x85, 0x84, 0x4e, 0x53, 0x65, 0x2d]);
+    assert.deepEqual(peer.metadataEvents, [0x10, 0x46, 0x45, 0x85, 0x84, 0x4e, 0x53, 0x65, 0x2b, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x2d]);
     assert.equal(sent.at(-1)[0], 0x2d);
     assert.throws(() => peer.receive(Buffer.from([0x06]), true), /unexpected extra/);
   });
