@@ -45,6 +45,181 @@ pub fn move_horizontal(world: &World, eye: [f32; 3], delta: [f32; 2]) -> ([f32; 
     (position, blocked)
 }
 
+/// Result of a coverage-aware fixture sweep. Coverage stalls must never be
+/// encoded as a physical horizontal collision.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HorizontalMove {
+    pub eye: [f32; 3],
+    pub horizontal_collision: bool,
+    pub blocked_by_unknown: bool,
+    pub invalid: bool,
+}
+
+/// Sweep a bounded horizontal request against verified solid shapes and known
+/// terrain. Like the preview's original movement, small interleaved X/Z steps
+/// allow sliding; unlike it, each axis clips to the nearest safe contact.
+///
+/// `loaded` must certify network coverage including the dimension's Y limits.
+/// A loaded air cell is clear. An unloaded cell or a loaded state without
+/// verified geometry is conservatively non-enterable, but not a solid hit.
+pub fn move_horizontal_loaded(
+    world: &World,
+    eye: [f32; 3],
+    delta: [f32; 2],
+    mut loaded: impl FnMut([i32; 3]) -> bool,
+) -> HorizontalMove {
+    let mut out = HorizontalMove {
+        eye,
+        horizontal_collision: false,
+        blocked_by_unknown: false,
+        invalid: false,
+    };
+    if eye.into_iter().any(|v| !v.is_finite() || v.abs() > SAFE_COORDINATE)
+        || delta.into_iter().any(|v| !v.is_finite() || v.abs() > MAX_MOVE)
+        || (eye[0] + delta[0]).abs() > SAFE_COORDINATE
+        || (eye[2] + delta[1]).abs() > SAFE_COORDINATE
+    {
+        out.invalid = true;
+        return out;
+    }
+    if delta == [0.0; 2] {
+        return out;
+    }
+
+    let steps = ((delta[0].abs().max(delta[1].abs()) / MAX_AXIS_STEP).ceil() as u32).max(1);
+    let step = [delta[0] / steps as f32, delta[1] / steps as f32];
+    for _ in 0..steps {
+        for (axis, amount) in [(0, step[0]), (2, step[1])] {
+            if amount == 0.0 {
+                continue;
+            }
+            let body = horizontal_body(out.eye);
+            let min = body.min();
+            let max = body.max();
+            let current = f64::from(out.eye[axis]);
+            let target = out.eye[axis] + amount;
+            if target.abs() > SAFE_COORDINATE {
+                out.invalid = true;
+                return out;
+            }
+            let travel = f64::from(target) - current;
+            if travel == 0.0 {
+                continue;
+            }
+            let forward = travel > 0.0;
+            let distance = travel.abs();
+            let leading = if forward { max[axis] } else { min[axis] };
+            let mut closest = distance;
+            let mut hit = None;
+            let mut start_unknown = false;
+            let mut start_solid = false;
+            let mut lower = min.map(|v| v.floor() as i32);
+            let mut upper = max.map(|v| v.floor() as i32);
+            if forward {
+                upper[axis] = (max[axis] + travel).floor() as i32;
+            } else {
+                lower[axis] = (min[axis] + travel).floor() as i32;
+            }
+            for y in lower[1]..=upper[1] {
+                for z in lower[2]..=upper[2] {
+                    for x in lower[0]..=upper[0] {
+                        let cell = [x, y, z];
+                        let (bounds, reason) = match loaded_bounds(world, cell, &mut loaded) {
+                            Some(pair) => pair,
+                            None => continue,
+                        };
+                        let lo = bounds.min();
+                        let hi = bounds.max();
+                        if (0..3).any(|other| other != axis &&
+                            (lo[other] >= max[other] || hi[other] <= min[other]))
+                        {
+                            continue;
+                        }
+                        if body.overlaps(bounds) {
+                            match reason {
+                                HorizontalBlocker::Solid => start_solid = true,
+                                HorizontalBlocker::Unknown => start_unknown = true,
+                            }
+                            continue;
+                        }
+                        let gap = if forward { lo[axis] - leading } else { leading - hi[axis] };
+                        if gap >= 0.0 && (gap < closest ||
+                            (gap == closest && hit == Some(HorizontalBlocker::Unknown)
+                                && reason == HorizontalBlocker::Solid))
+                        {
+                            closest = gap;
+                            hit = Some(reason);
+                        }
+                    }
+                }
+            }
+            if start_unknown {
+                out.blocked_by_unknown = true;
+                return out;
+            }
+            if start_solid {
+                out.horizontal_collision = true;
+                return out;
+            }
+            if let Some(reason) = hit {
+                match reason {
+                    HorizontalBlocker::Solid => out.horizontal_collision = true,
+                    HorizontalBlocker::Unknown => out.blocked_by_unknown = true,
+                }
+                let contact = current + if forward { closest } else { -closest };
+                // Prevent conversion back to f32 from rounding into the blocker.
+                let mut safe = contact as f32;
+                if forward && f64::from(safe) > contact {
+                    safe = safe.next_down();
+                } else if !forward && f64::from(safe) < contact {
+                    safe = safe.next_up();
+                }
+                out.eye[axis] = safe;
+            } else {
+                out.eye[axis] = target;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HorizontalBlocker {
+    Solid,
+    Unknown,
+}
+
+fn horizontal_body([x, y, z]: [f32; 3]) -> Aabb {
+    let [x, y, z] = [x, y, z].map(f64::from);
+    let radius = f64::from(BODY_RADIUS);
+    let epsilon = f64::from(EDGE_EPSILON);
+    Aabb::new(
+        [x - radius, y - f64::from(EYE_HEIGHT) + epsilon, z - radius],
+        [x + radius - epsilon, y + f64::from(HEAD_ABOVE_EYES) - epsilon, z + radius - epsilon],
+    )
+    .expect("bounded, finite horizontal player body")
+}
+
+fn loaded_bounds(
+    world: &World,
+    [x, y, z]: [i32; 3],
+    loaded: &mut impl FnMut([i32; 3]) -> bool,
+) -> Option<(Aabb, HorizontalBlocker)> {
+    let pos = [x, y, z];
+    if loaded(pos) {
+        match lookup_block_shape(world.block(x, y, z)) {
+            ShapeLookup::Empty => return None,
+            ShapeLookup::Solid(shape) => {
+                return Some((shape.bounds.translated(pos.map(f64::from))?, HorizontalBlocker::Solid));
+            }
+            ShapeLookup::Unverified | ShapeLookup::InvalidState => {}
+        }
+    }
+    let unknown = Aabb::new([0.0; 3], [1.0; 3])?.translated(pos.map(f64::from))?;
+    Some((unknown, HorizontalBlocker::Unknown))
+}
+
+
 /// Shared solid bounds for horizontal collision and block targeting. Unknown
 /// and invalid non-air states keep the preview's conservative cube fallback.
 pub(crate) fn solid_bounds(state: BlockState, block: [i32; 3]) -> Option<Aabb> {
@@ -367,5 +542,66 @@ mod tests {
         world.set_block(0, 1, 0, 1);
         assert_eq!(move_vertical(&world, eye, 1.0, |_| true),
             VerticalMove { eye, contact: VerticalContact::Overlapping });
+    }
+
+    #[test]
+    fn loaded_air_is_clear_but_unloaded_holes_block_only_coverage() {
+        let mut world = World::default();
+        let eye = [14.5, EYE_HEIGHT, 0.5];
+        let delta = [3.0, 2.0];
+        let open = move_horizontal_loaded(&world, eye, delta, |_| true);
+        assert!((open.eye[0] - 17.5).abs() < 0.001);
+        assert!(!open.horizontal_collision && !open.blocked_by_unknown);
+
+        world.set_block(16, 0, 0, 1); // untrusted stale data in the missing column
+        let blocked = move_horizontal_loaded(&world, eye, delta, |[x, _, _]| x < 16);
+        assert!((blocked.eye[0] - 15.701).abs() < 0.001);
+        assert!((blocked.eye[2] - 2.5).abs() < 0.001, "orthogonal axis should slide");
+        assert_eq!(blocked.eye[1], eye[1]);
+        assert!(blocked.blocked_by_unknown && !blocked.horizontal_collision && !blocked.invalid);
+        let repeat = move_horizontal_loaded(&world, blocked.eye, [0.2, 0.0], |[x, _, _]| x < 16);
+        assert_eq!(repeat.eye, blocked.eye);
+        assert!(repeat.blocked_by_unknown && !repeat.horizontal_collision);
+
+        // Cross the same kind of boundary on the negative side without treating
+        // floor/column dividers as truncation toward zero.
+        let negative = move_horizontal_loaded(&world, [-14.5, EYE_HEIGHT, -0.5], [-3.0, -2.0], |[x, _, _]| x >= -16);
+        assert!((negative.eye[0] + 15.70).abs() < 0.001);
+        assert!((negative.eye[2] + 2.5).abs() < 0.001);
+        assert!(negative.blocked_by_unknown && !negative.horizontal_collision);
+    }
+
+    #[test]
+    fn nearest_verified_blocker_wins_and_represents_only_real_collision() {
+        let mut world = World::default();
+        let eye = [13.5, EYE_HEIGHT, 0.5];
+        world.set_block(15, 0, 0, 1);
+        let before_hole = move_horizontal_loaded(&world, eye, [4.0, 0.0], |[x, _, _]| x < 16);
+        assert!((before_hole.eye[0] - 14.701).abs() < 0.001);
+        assert!(before_hole.horizontal_collision && !before_hole.blocked_by_unknown);
+
+        // A registry-valid but unverified state has no claim to a verified
+        // collision shape. It prevents entry without wire collision flags.
+        world.set_block(15, 0, 0, 200);
+        let unknown_shape = move_horizontal_loaded(&world, eye, [4.0, 0.0], |_| true);
+        assert_eq!(unknown_shape.eye, before_hole.eye);
+        assert!(unknown_shape.blocked_by_unknown && !unknown_shape.horizontal_collision);
+        assert!(move_horizontal(&world, eye, [4.0, 0.0]).1, "legacy policy stays unchanged");
+    }
+
+    #[test]
+    fn loaded_slab_solids_clip_only_their_occupied_half() {
+        let mut world = World::default();
+        for state in [13_332, 13_333, 13_398, 13_399] {
+            world.set_block(1, 0, 0, state);
+            let floor = move_horizontal_loaded(&world, [0.5, EYE_HEIGHT, 0.5], [2.0, 0.0], |_| true);
+            assert!((floor.eye[0] - 0.701).abs() < 0.001);
+            assert!(floor.horizontal_collision && !floor.blocked_by_unknown);
+            let raised = move_horizontal_loaded(&world, [0.5, EYE_HEIGHT + 0.5, 0.5], [2.0, 0.0], |_| true);
+            assert!((raised.eye[0] - 2.5).abs() < 0.001);
+            assert!(!raised.horizontal_collision && !raised.blocked_by_unknown);
+        }
+        assert!(move_horizontal_loaded(&world, [0.5, EYE_HEIGHT, 0.5], [5.0, 0.0], |_| panic!("invalid"))
+            .invalid);
     }
 }
