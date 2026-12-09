@@ -155,6 +155,20 @@ ordinary stone when checking a future authorized server; do not generalize
 to effect-modified mining, configurable tool components, wear, drops,
 empty-hand stone completion, or physical touch.
 
+## Read-only system text preview
+
+In the dedicated synthetic Direct route, Java 26.2 System Chat (`0x79`)
+routes literal text to the chat list or action bar using its overlay bit.
+Set Action Bar Text (`0x57`) reaches the same bar without an overlay byte;
+a valid empty bar explicitly clears it. Ordinary sessions only check
+structure. The fixture limits display to printable ASCII literals and
+literal children, renders text rather than HTML, and does not open links,
+interpret formatting, store messages, or send chat acknowledgements.
+Unsupported text components stay inert; malformed wire still stops the
+connection. Use synthetic text and check UI lifetime without recording
+server message contents. This does not verify signed player chat, sending
+messages, account login, or actual server presentation.
+
 ## Entity feedback scope
 
 The local Direct EaglerX test opt-in can show a brief warm tint on one
