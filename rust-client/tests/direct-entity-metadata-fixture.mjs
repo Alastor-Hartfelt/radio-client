@@ -14,9 +14,13 @@ const host = '127.0.0.1';
 const path = '/entity-observation';
 const badEquipmentPath = '/entity-observation-bad-equipment';
 const badMetadataPath = '/entity-observation-bad-metadata';
-const routes = [path, badEquipmentPath, badMetadataPath];
-// Entity 42, main-hand iron sword plus helmet. Both stack patches are empty.
-const equipment = Buffer.from('662a8001bf0700000501e2070000', 'hex');
+const unsupportedComponentPath = '/entity-observation-unsupported-component';
+const routes = [path, badEquipmentPath, badMetadataPath, unsupportedComponentPath];
+// Entity 42, main-hand iron sword: damage 7, unbreakable, inert name X,
+// one inert lore line Y; the helmet after it has an empty patch.
+const equipment = Buffer.from('662a8001bf07040003070406080001580b01080001590501e2070000', 'hex');
+// Custom-data component ID 0 is known but its shape is not supported here.
+const unsupportedComponent = Buffer.from('662a0001bf070100000a00', 'hex');
 const badSlot = Buffer.from('662a0800', 'hex'); // Invalid packed slot ordinal 8.
 const badSerializer = Buffer.from('632a097fff', 'hex'); // Unknown serializer 127 for a living field.
 const metadata = Buffer.from('632a000020090341200000ff', 'hex'); // Base flags + living health.
@@ -165,10 +169,12 @@ try {
       assert.equal(await within(closed, 'WebSocket did not close'), 1000);
     } else {
       const equipmentCase = route === badEquipmentPath;
-      const packet = equipmentCase ? badSlot : badSerializer;
+      const componentCase = route === unsupportedComponentPath;
+      const packet = equipmentCase ? badSlot : componentCase ? unsupportedComponent : badSerializer;
       peer.sendPlay(packet);
       const result = await getResult();
-      assert.match(result.error ?? '', equipmentCase ? /Equipment.*InvalidSlot/ : /EntityMetadata.*Serializer/);
+      assert.match(result.error ?? '', equipmentCase ? /Equipment.*InvalidSlot/
+        : componentCase ? /Equipment.*UnsupportedComponent/ : /EntityMetadata.*Serializer/);
       await within(closed, 'malformed state did not close socket');
       assert.equal(inbound.length, beforeCalls, 'malformed packet generated a reply');
       assert.ok(received.some(body => Buffer.isBuffer(body) && body.equals(packet)));
@@ -180,7 +186,7 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('Chromium/WebGL2: visible terrain and pig after exact Entity Equipment and Data receipt, unchanged pixels and no replies; invalid slot and unknown serializer rejected.');
+  console.log('Chromium/WebGL2: visible terrain and pig after exact Entity Equipment and Data receipt, including a supported sword patch, unchanged pixels and no replies; invalid slot, component, and serializer rejected.');
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
