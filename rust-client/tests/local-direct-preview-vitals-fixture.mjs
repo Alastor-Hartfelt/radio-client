@@ -219,9 +219,69 @@ try {
   peer.sendPlay(xp(0.25, 7, 55));
   await expectVitals(['14.5', '13 / 20', 'Level 7 · 25% progress']);
 
+  peer.sendPlay(respawn('minecraft:overworld'));
+  await fence(peer);
+  await expectVitals(blank); // Same world identifier does not keep stale status.
+  peer.sendPlay(loadStart);
+  peer.sendPlay(xp(0.5, 4, 19));
+  await fence(peer);
+  assert.equal(record.readies, 1);
+  await expectVitals(blank); // Real XP still cannot show before anchor/current draw.
+  peer.sendTeleport({ position: [8.5, 1, 12.5] });
+  await until(() => peer.teleportAcks === 1, 3000);
+  await expectVitals(blank);
+  record.allowedReadies++;
+  record.allowedBatches++;
+  peer.sendPlay(Buffer.from([0x0c]));
+  peer.sendPlay(column());
+  peer.sendPlay(Buffer.from([0x0b, 1]));
+  await until(() => record.readies === 2 && record.batches === 1, 3000);
+  await expectVitals(['', '', 'Level 4 · 50% progress']);
+  peer.sendPlay(health(11.25, 0, 0));
+  await expectVitals(['11.25', '0 / 20', 'Level 4 · 50% progress']);
+  await page.locator('#local-preview-leave').click();
+  await expectVitals(blank);
+  await page.locator('#local-preview-status[data-state=closed]').waitFor({ state: 'attached', timeout: 6000 });
+  await until(() => sessions[0].closed, 2000);
   assert.equal(sockets, 1);
+
+  async function fresh(index) {
+    await page.locator('#local-preview-status[data-can-join=true]').waitFor({ state:'attached', timeout:7000 });
+    await page.locator('#local-preview-join').click();
+    await page.locator('#local-preview-status[data-state=active]').waitFor({ state:'attached', timeout:8500 });
+    await until(() => sessions[index]?.peer.keepAliveReplies === 1, 2000);
+    await expectVitals(blank);
+    const next = sessions[index];
+    next.allowedReadies++;
+    next.peer.sendPlay(loadStart);
+    await until(() => next.readies === 1, 3000);
+    await expectVitals(blank); // No previous session's health or XP survives ready.
+    return next;
+  }
+  const next = await fresh(1);
+  next.peer.sendPlay(health(3.5, 12, 1));
+  await expectVitals(['3.5', '12 / 20', '']);
+  next.peer.sendPlay(health(NaN, 20, 5));
+  await expectVitals(blank);
+  await page.locator('#local-preview-status[data-state=error]').waitFor({ state: 'attached', timeout: 6000 });
+  await until(() => next.closed, 2000);
+  assert.equal(sockets, 2);
+
+  const lost = await fresh(2);
+  lost.peer.sendPlay(xp(0.75, 6, 30));
+  await expectVitals(['', '', 'Level 6 · 75% progress']);
+  await canvas.evaluate(element => {
+    const gl = element.getContext('webgl2');
+    const extension = gl?.getExtension('WEBGL_lose_context');
+    if (!extension) throw new Error('real context-loss extension unavailable');
+    extension.loseContext();
+  });
+  await page.setViewportSize({ width: 930, height: 740 }); // Request an actual next draw even while idle.
+  await expectVitals(blank);
+  await until(() => lost.closed, 2500);
+  assert.equal(sockets, 3, 'renderer failure cannot redial automatically');
   assert.equal(faults, 0);
-  console.log('Packaged Local Preview vitals: withheld before readiness and rendered from fresh receipts.');
+  console.log('Packaged Local Preview vitals: complete fresh health/food and independent XP, current ready/draw only, clears on same-world reset, Leave, invalid receipt and native WebGL2 context loss.');
 
 } finally {
   try {
