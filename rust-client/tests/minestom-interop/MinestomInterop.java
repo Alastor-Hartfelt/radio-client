@@ -25,6 +25,7 @@ import net.minestom.server.instance.Instance;
 import net.minestom.server.instance.LightingChunk;
 import net.minestom.server.instance.block.Block;
 import net.minestom.server.instance.block.BlockFace;
+import net.minestom.server.network.player.PlayerConnection;
 import net.minestom.server.world.DimensionType;
 
 /** Disposable independent loopback target for a single Radio Wisp probe. */
@@ -38,8 +39,17 @@ public final class MinestomInterop {
     private static final UUID UUID_DIRECT_FIXTURE =
             UUID.fromString("0292787d-86c4-3f7a-9c35-507d3cc7457a");
     private static final String DIRECT_READ_ONLY = "--direct-read-only-test";
+    private static final String DIRECT_ONE_SHOT = "--direct-one-shot-creative-test";
     private static final String ONE_SHOT = "--one-shot-creative-test";
     private static final int TARGET_X = 8, TARGET_Y = 1, TARGET_Z = 8;
+
+    private static boolean directOneShotPose(Pos position) {
+        return Math.abs(position.x() - 8.5) <= 0.18
+                && Math.abs(position.y() - 1.0) <= 0.02
+                && position.z() >= 11.2 && position.z() <= 11.9
+                && Math.abs(Math.IEEEremainder(position.yaw() - 180, 360)) <= 1
+                && Math.abs(position.pitch() - 22) <= 1;
+    }
 
     private static boolean verifyOneShotWorld(Instance world) {
         if (world.getChunks().size() != 1) return false;
@@ -135,11 +145,13 @@ public final class MinestomInterop {
         boolean oneShot = args.length == 2 && ONE_SHOT.equals(args[1]);
         boolean roundTrip = args.length == 2 && ROUND_TRIP.equals(args[1]);
         boolean directReadOnly = args.length == 2 && DIRECT_READ_ONLY.equals(args[1]);
-        if ((!oneShot && !roundTrip && !directReadOnly && args.length != 1)
+        boolean directOneShot = args.length == 2 && DIRECT_ONE_SHOT.equals(args[1]);
+        boolean creativeTest = oneShot || directOneShot;
+        if ((!creativeTest && !roundTrip && !directReadOnly && args.length != 1)
                 || !args[0].matches("[1-9][0-9]{3,4}"))
             throw new IllegalArgumentException(
-                    "Expected PORT [--one-shot-creative-test | --dimension-round-trip-test | --direct-read-only-test]");
-        UUID identityForRun = directReadOnly ? UUID_DIRECT_FIXTURE : UUID_FIXTURE;
+                    "Expected PORT [--one-shot-creative-test | --dimension-round-trip-test | --direct-read-only-test | --direct-one-shot-creative-test]");
+        UUID identityForRun = (directReadOnly || directOneShot) ? UUID_DIRECT_FIXTURE : UUID_FIXTURE;
         int port = Integer.parseInt(args[0]);
         if (port < 1024 || port > 65535)
             throw new IllegalArgumentException("Test port is outside its supported bounds");
@@ -153,6 +165,8 @@ public final class MinestomInterop {
         };
         Runtime.getRuntime().addShutdownHook(new Thread(stop, "interop-stop"));
         try {
+            var local = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+            var directOwner = new AtomicReference<PlayerConnection>();
             var world = MinecraftServer.getInstanceManager().createInstanceContainer(ChunkLoader.noop());
             world.setChunkSupplier(LightingChunk::new);
             world.viewDistance(2);
@@ -162,7 +176,7 @@ public final class MinestomInterop {
                 for (int z = 0; z < 16; z++) world.setBlock(x, 0, z, Block.STONE, false);
             }
             for (int x = 5; x <= 10; x++) {
-                if (oneShot && x == TARGET_X) {
+                if (creativeTest && x == TARGET_X) {
                     world.setBlock(TARGET_X, TARGET_Y, TARGET_Z, Block.STONE, false);
                     continue;
                 }
@@ -188,36 +202,48 @@ public final class MinestomInterop {
             var events = MinecraftServer.getGlobalEventHandler();
             events.addListener(AsyncPlayerPreLoginEvent.class, event -> {
                 var identity = event.getGameProfile();
-                if (!FIXTURE.equals(identity.name()) || !identityForRun.equals(identity.uuid()))
-                    event.getConnection().disconnect();
+                var connection = event.getConnection();
+                if (!FIXTURE.equals(identity.name()) || !identityForRun.equals(identity.uuid())) {
+                    connection.disconnect();
+                    return;
+                }
+                // This is an admission check for the separately isolated fixture,
+                // not public authentication. A Direct mutation run is never rearmed.
+                if (directOneShot && (!(connection.getRemoteAddress() instanceof InetSocketAddress peer)
+                        || !local.equals(peer.getAddress())
+                        || !directOwner.compareAndSet(null, connection))) {
+                    connection.disconnect();
+                }
             });
             events.addListener(AsyncPlayerConfigurationEvent.class, event -> {
                 event.setSpawningInstance(world);
                 var player = event.getPlayer();
-                player.setRespawnPoint(new Pos(8.5, 1.0, 12.5, 180, oneShot ? 22 : 0));
-                player.setGameMode(oneShot ? GameMode.CREATIVE : GameMode.ADVENTURE);
+                player.setRespawnPoint(new Pos(8.5, 1.0, 12.5, 180, creativeTest ? 22 : 0));
+                player.setGameMode(creativeTest ? GameMode.CREATIVE : GameMode.ADVENTURE);
             });
 
-            if (oneShot || roundTrip || directReadOnly) {
+            if (creativeTest || roundTrip || directReadOnly) {
                 events.addListener(PlayerBlockPlaceEvent.class, event -> event.setCancelled(true));
                 events.addListener(InventoryPreClickEvent.class, event -> event.setCancelled(true));
                 events.addListener(CreativeInventoryActionEvent.class, event -> event.setCancelled(true));
             }
             if (roundTrip || directReadOnly) events.addListener(PlayerBlockBreakEvent.class, event -> event.setCancelled(true));
-            if (oneShot) {
+            if (creativeTest) {
                 var spent = new AtomicBoolean();
                 events.addListener(PlayerBlockBreakEvent.class, event -> {
                     var player = event.getPlayer();
                     var block = event.getBlockPosition();
                     boolean allowed = !event.isCancelled()
                             && event.getInstance() == world
-                            && UUID_FIXTURE.equals(player.getUuid())
+                            && identityForRun.equals(player.getUuid())
                             && FIXTURE.equals(player.getUsername())
                             && player.getGameMode() == GameMode.CREATIVE
                             && event.getBlockFace() == BlockFace.SOUTH
                             && block.blockX() == TARGET_X && block.blockY() == TARGET_Y
                             && block.blockZ() == TARGET_Z
                             && event.getBlock().stateId() == Block.STONE.stateId()
+                            && (!directOneShot || (directOwner.get() == player.getPlayerConnection()
+                                    && directOneShotPose(player.getPosition())))
                             && spent.compareAndSet(false, true);
                     if (!allowed) {
                         event.setCancelled(true);
@@ -231,7 +257,6 @@ public final class MinestomInterop {
                 });
             }
 
-            var local = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
             server.start(new InetSocketAddress(local, port));
             System.out.println("Minestom fixture listening on 127.0.0.1:" + port);
             new CountDownLatch(1).await(12, TimeUnit.MINUTES);
