@@ -26,7 +26,7 @@ use crate::{
     inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
     loopback_fixture::{port as fixture_port, HOST},
-    offline_session::{CombatVictim, OfflineSession, Phase, SceneUpdate, SessionError},
+    offline_session::{CombatVictim, OfflineSession, Phase, PlayerLoadRequest, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     player_input_wire::PlayerInput,
     protocol::MAX_FRAME_BYTES,
@@ -196,6 +196,7 @@ impl LiveProbe {
                 correction: None,
                 motion_anchor_ready: false,
                 motion_epoch: 0,
+                player_load_request: None,
             })),
             renderer: None,
             started: false,
@@ -540,6 +541,21 @@ impl Probe {
         Ok(())
     }
 
+    fn send_player_loaded(&mut self, proof: PlayerLoadRequest) -> Result<(), JsValue> {
+        if self.done || self.engine.session().player_load_request() != Some(proof) {
+            return Ok(());
+        }
+        let bytes = self
+            .engine
+            .session_mut()
+            .encode_player_loaded(proof)
+            .map_err(|e| JsValue::from_str(&format!("player-loaded acknowledgement unavailable: {e:?}")))?;
+        if !bytes.is_empty() {
+            self.send_session_frames(&bytes)?;
+        }
+        Ok(())
+    }
+
     fn send_inventory_swap(&mut self) -> Result<(), JsValue> {
         if self.done
             || !self
@@ -856,6 +872,7 @@ impl Probe {
                 state.revision = state.revision.wrapping_add(1);
             }
         }
+        live.terrain.borrow_mut().player_load_request = self.engine.session().player_load_request();
         Self::sync_sidebar(&self.window, self.engine.session(), live)?;
         let Some(entry) = self.engine.session().play_entry() else {
             return Ok(());
@@ -898,6 +915,7 @@ impl Probe {
                 });
                 handle
             });
+            let weak_player_loaded = probe.clone();
             let renderer = browser::start_live_fixture(
                 live.gpu.take(),
                 live.jump_probe,
@@ -930,6 +948,15 @@ impl Probe {
                     }
                 }),
                 input_intent,
+                Box::new(move |proof| {
+                    if let Some(probe) = weak_player_loaded.upgrade() {
+                        if let Ok(mut state) = probe.try_borrow_mut() {
+                            if let Err(error) = state.send_player_loaded(proof) {
+                                state.settle(Err(error));
+                            }
+                        }
+                    }
+                }),
             )?;
             live.renderer = Some(renderer);
             live.started = true;

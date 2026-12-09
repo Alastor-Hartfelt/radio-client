@@ -24,7 +24,7 @@ use crate::{
     light_cache::LightCache,
     live_mesh_cache::{LiveMeshCache, MAX_LIVE_MESH_FLOATS},
     mesh_upload::{MeshUploadPlanner, TerrainPrefix, UploadKind},
-    offline_session::{HotbarSnapshot, SoundCue, StatusSnapshot},
+    offline_session::{HotbarSnapshot, PlayerLoadRequest, SoundCue, StatusSnapshot},
     scene,
     scene_revisions::SceneRevisions,
     sound_preview::browser::{AudioState, PlayOutcome, PreviewAudio},
@@ -710,6 +710,7 @@ pub(crate) struct LiveTerrain {
     pub correction: Option<Camera>,
     pub motion_anchor_ready: bool,
     pub motion_epoch: u64,
+    pub player_load_request: Option<PlayerLoadRequest>,
 }
 
 #[derive(Clone, Copy)]
@@ -725,6 +726,7 @@ pub(crate) enum ActionTarget {
 }
 type ActionHook = Box<dyn FnMut(ActionTarget, FixtureAction)>;
 type MotionHook = Box<dyn FnMut(f64, Camera, bool, bool, bool)>;
+pub(crate) type PlayerLoadHook = Box<dyn FnMut(PlayerLoadRequest)>;
 
 enum TerrainPreview {
     Captured(World),
@@ -737,6 +739,8 @@ enum TerrainPreview {
         action: ActionHook,
         select: SelectionHook,
         input_intent: Option<InputIntentHook>,
+        player_load: PlayerLoadHook,
+        initial_compiled_scene: (u64, SceneRevisions),
     },
 }
 
@@ -966,6 +970,7 @@ pub(crate) fn start_live_fixture(
     action: ActionHook,
     select: SelectionHook,
     input_intent: Option<InputIntentHook>,
+    player_load: PlayerLoadHook,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -974,7 +979,7 @@ pub(crate) fn start_live_fixture(
     }
     let mut mesh_cache = BrowserMesh::default();
     let mut column_cache = scene::ColumnMeshCache::default();
-    {
+    let initial_compiled_scene = {
         let current = state.borrow();
         compose_live_mesh(
             &mut mesh_cache,
@@ -984,7 +989,8 @@ pub(crate) fn start_live_fixture(
             None,
             None,
         )?;
-    }
+        (current.motion_epoch, current.scene_stamp)
+    };
     let renderer = if let Some(LiveGpuHooks { draw, upload }) = gpu {
         let mut renderer = Renderer::WebGpu {
             draw,
@@ -1009,6 +1015,8 @@ pub(crate) fn start_live_fixture(
                 action,
                 select,
                 input_intent,
+                player_load,
+                initial_compiled_scene,
             },
             vertices: Vec::new(),
             mesh_cache: Some((mesh_cache, column_cache)),
@@ -1075,7 +1083,13 @@ fn start(
                 owned = scene::demo_vertices();
                 &owned
             };
-            Renderer::WebGl(WebGlRenderer::new(&canvas, vertices)?)
+            let webgl = WebGlRenderer::new(&canvas, vertices)?;
+            if preview.as_ref().is_some_and(|data| data.mesh_cache.is_some())
+                && webgl.gl.get_error() != Gl::NO_ERROR
+            {
+                return Err(err("WebGL2 rejected the initial terrain mesh."));
+            }
+            Renderer::WebGl(webgl)
         }
     };
     let controls = Rc::new(RefCell::new(Controls::default()));
@@ -1204,10 +1218,12 @@ fn start(
         _ => 0,
     };
     let mut past_destination = None;
-    let mut applied_scene = match &terrain {
-        Some(TerrainPreview::Live { state, .. }) => Some(state.borrow().scene_stamp),
-        _ => None,
+    let (mut applied_motion_epoch, mut applied_scene) = match &terrain {
+        Some(TerrainPreview::Live { initial_compiled_scene: (epoch, stamp), .. }) =>
+            (*epoch, Some(*stamp)),
+        _ => (0, None),
     };
+    let mut reported_player_load = None;
     let mut rendered_lead_x = None;
     let mut last_hurt_requested: Option<EntityLifetime> = None;
     let mut rendered_hurt_id = None;
@@ -1678,11 +1694,42 @@ fn start(
                 if work.rebuild_terrain {
                     terrain_mesh_builds = terrain_mesh_builds.wrapping_add(1);
                 }
+                applied_motion_epoch = world.motion_epoch;
                 applied_scene = Some(stamp);
                 last_hurt_requested = requested_hurt;
                 refreshed = true;
             } else if frame_index == 0 {
                 rendered_lead_x = world.entities.first().map(|entity| entity.position[0]);
+            }
+        }
+        if let Some(TerrainPreview::Live { state, player_load, .. }) = &mut terrain {
+            let ready = {
+                let world = state.borrow();
+                world.player_load_request.filter(|request| {
+                    let [x, y, z] = request.section;
+                    // The successfully assembled prefix processes every section in
+                    // every resident column's layout, even with zero output faces.
+                    // Only inspect that residency when it still matches the exact
+                    // accepted prefix and its world generation.
+                    world.connected
+                        && world.motion_anchor_ready
+                        && !world.bundle_open
+                        && world.motion_epoch == applied_motion_epoch
+                        && applied_scene.is_some_and(|stamp|
+                            stamp.terrain == world.scene_stamp.terrain
+                                && stamp.light == world.scene_stamp.light)
+                        && world.cache.column([x, z])
+                            .is_some_and(|column| column.contains_section_y(y))
+                })
+            };
+            if let Some(request) = ready.filter(|request| Some(*request) != reported_player_load) {
+                reported_player_load = Some(request);
+                // The bridge may stop this fixture. Never call it during a state
+                // borrow or proceed into draw after it retires the current frame.
+                player_load(request);
+                if !frame_is_current(&frame_owner) {
+                    return;
+                }
             }
         }
         let ratio = browser.device_pixel_ratio().clamp(1.0, 2.0);
