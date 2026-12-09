@@ -428,6 +428,76 @@ mod tests {
         EntitySnapshot { id, kind: 10, position: [x, 1.0, 2.0], yaw, pitch, on_ground: true }
     }
 
+    #[test]
+    fn observer_relative_track_survives_noop_sync_and_replaces_from_current_visual() {
+        let mut cache = EntityCache::new();
+        cache.insert(entity(5, 8.5, 180.0, 0.0)).unwrap();
+        let generation = cache.generation(5).unwrap();
+        let mut visual = EntityVisual::default();
+        visual.sync_authoritative_relative_only(&cache, 0.0, |_| None).unwrap();
+        cache.set_position(5, [9.875, 1.0, 2.0], true).unwrap();
+        let hint = |_| Some((generation, RelativeVisualHint::Relative));
+        visual.sync_authoritative_relative_only(&cache, 1_800.0, hint).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 1_820.0, |_| None).unwrap();
+        assert_eq!(visual.sample(1_850.0).unwrap()[0].position[0], 9.1875);
+        cache.set_position(5, [10.5, 1.0, 2.0], true).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 1_850.0, hint).unwrap();
+        assert_eq!(visual.sample(1_850.0).unwrap()[0].position[0], 9.1875);
+        assert_eq!(visual.sample(1_900.0).unwrap()[0].position[0], 9.84375);
+        assert_eq!(visual.sample(1_950.0).unwrap()[0].position[0], 10.5);
+    }
+
+    #[test]
+    fn observer_unqualified_motion_stale_hint_and_reused_id_never_blend() {
+        let mut cache = EntityCache::new();
+        cache.insert(entity(5, 8.5, 180.0, 0.0)).unwrap();
+        let generation = cache.generation(5).unwrap();
+        let mut visual = EntityVisual::default();
+        visual.sync_authoritative_relative_only(&cache, 0.0, |_| None).unwrap();
+        cache.set_position(5, [9.0, 1.0, 2.0], true).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 20.0, |_| None).unwrap();
+        assert_eq!(visual.sample(20.0).unwrap()[0].position[0], 9.0);
+        cache.set_position(5, [9.5, 1.0, 2.0], true).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 40.0,
+            |_| Some((generation + 1, RelativeVisualHint::Relative))).unwrap();
+        assert_eq!(visual.sample(40.0).unwrap()[0].position[0], 9.5);
+        cache.remove(5);
+        cache.insert(entity(5, 10.0, 180.0, 0.0)).unwrap();
+        let new_generation = cache.generation(5).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 60.0,
+            |_| Some((new_generation, RelativeVisualHint::Relative))).unwrap();
+        assert_eq!(visual.sample(60.0).unwrap()[0].position[0], 10.0);
+    }
+
+    #[test]
+    fn observer_explicit_snap_size_gap_and_invalid_clock_discard_segments() {
+        let mut cache = EntityCache::new();
+        cache.insert(entity(5, 8.5, 180.0, 0.0)).unwrap();
+        let generation = cache.generation(5).unwrap();
+        let relative = |_| Some((generation, RelativeVisualHint::Relative));
+        let mut visual = EntityVisual::default();
+        visual.sync_authoritative_relative_only(&cache, 0.0, |_| None).unwrap();
+        cache.set_position(5, [9.875, 1.0, 2.0], true).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 20.0, relative).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 30.0,
+            |_| Some((generation, RelativeVisualHint::Snap))).unwrap();
+        assert_eq!(visual.sample(30.0).unwrap()[0].position[0], 9.875);
+        cache.set_position(5, [13.0, 1.0, 2.0], true).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 40.0, relative).unwrap();
+        assert_eq!(visual.sample(40.0).unwrap()[0].position[0], 13.0);
+        cache.set_position(5, [14.0, 1.0, 2.0], true).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 60.0, relative).unwrap();
+        cache.set_position(5, [15.0, 1.0, 2.0], true).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 400.0, relative).unwrap();
+        assert_eq!(visual.sample(400.0).unwrap()[0].position[0], 15.0);
+        cache.set_position(5, [16.0, 1.0, 2.0], true).unwrap();
+        visual.sync_authoritative_relative_only(&cache, f64::NAN, relative).unwrap();
+        assert_eq!(visual.sample(400.0).unwrap()[0].position[0], 16.0);
+        cache.set_position(5, [17.0, 1.0, 2.0], true).unwrap();
+        visual.sync_authoritative_relative_only(&cache, 399.0, relative).unwrap();
+        assert_eq!(visual.sample(400.0).unwrap()[0].position[0], 17.0);
+    }
+
     fn pickup_scene() -> (EntityCache, EntityVisual, PickupNotice) {
         use crate::entity_registry::PIG;
         let mut cache = EntityCache::new();
