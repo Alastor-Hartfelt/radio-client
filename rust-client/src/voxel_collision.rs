@@ -1,6 +1,6 @@
 //! Bounded horizontal AABB collision against preview solid shapes.
-//! Separate bounded horizontal and vertical sweeps, with no gravity, jumping,
-//! auto-step, or waterlogged-fluid simulation.
+//! Separate bounded horizontal and vertical sweeps and one opt-in dry slab
+//! step for known fixture terrain. No gravity, jumping, or fluid simulation.
 use crate::{
     block_shapes::{lookup_block_shape, Aabb, ShapeLookup},
     world::{BlockState, World},
@@ -336,6 +336,103 @@ pub fn move_horizontal_stance(
         }
     }
     out
+}
+
+/// Try a dry half-slab step in a *standing, not-jumping* fixture frame.
+/// The caller owns that input/vertical-mode gate; the solver independently
+/// verifies actual floor contact and refuses all uncertain coverage. On
+/// failure keep the original movement and its existing collision flags.
+pub(crate) fn try_step_half_block(
+    world: &World,
+    eye: [f32; 3],
+    delta: [f32; 2],
+    mut loaded: impl FnMut([i32; 3]) -> bool,
+) -> Option<HorizontalMove> {
+    const RISE: f32 = 0.5;
+    // At most two interleaved horizontal sweep substeps in this preview.
+    const MAX_STEP_TRAVEL: f32 = MAX_AXIS_STEP * 2.0;
+    if delta.into_iter().any(|v| !v.is_finite() || v.abs() > MAX_STEP_TRAVEL) {
+        return None;
+    }
+
+    let mut verified_loaded = |cell: [i32; 3]| {
+        loaded(cell)
+            && crate::terrain_view::is_verified_projected_state(world.block(cell[0], cell[1], cell[2]))
+    };
+    let baseline = move_horizontal_loaded(world, eye, delta, &mut verified_loaded);
+    if baseline.invalid || baseline.blocked_by_unknown || !baseline.horizontal_collision {
+        return None;
+    }
+    let floor = move_vertical(world, eye, -2.0 * EDGE_EPSILON, &mut verified_loaded);
+    if floor.contact != VerticalContact::Floor || (floor.eye[1] - eye[1]).abs() > EDGE_EPSILON {
+        return None;
+    }
+
+    // Raise at the original X/Z through its overhead volume. Destination
+    // headroom in isolation cannot certify this lifted path.
+    let lifted = move_vertical(world, floor.eye, RISE, &mut verified_loaded);
+    if lifted.contact != VerticalContact::Clear {
+        return None;
+    }
+    let retry = move_horizontal_loaded(world, lifted.eye, delta, &mut verified_loaded);
+    if retry.invalid || retry.blocked_by_unknown || retry.horizontal_collision {
+        return None;
+    }
+    let distance = |end: [f32; 3]| {
+        f64::from(end[0] - eye[0]).hypot(f64::from(end[2] - eye[2]))
+    };
+    if distance(retry.eye) <= distance(baseline.eye) + f64::from(EDGE_EPSILON) {
+        return None;
+    }
+
+    let landed = move_vertical(world, retry.eye, -(RISE + EDGE_EPSILON), &mut verified_loaded);
+    let rise = landed.eye[1] - floor.eye[1];
+    if landed.contact != VerticalContact::Floor || (rise - RISE).abs() > EDGE_EPSILON
+        || !verified_dry_half_slab_support(world, landed.eye, &mut verified_loaded)
+    {
+        return None;
+    }
+    Some(HorizontalMove { eye: landed.eye, ..retry })
+}
+
+fn verified_dry_half_slab_support(
+    world: &World,
+    eye: [f32; 3],
+    loaded: &mut impl FnMut([i32; 3]) -> bool,
+) -> bool {
+    use crate::block_shapes::SlabHalf;
+    let body = horizontal_body(eye, PlayerStance::Standing);
+    let [min_x, _, min_z] = body.min();
+    let [max_x, _, max_z] = body.max();
+    let feet = f64::from(eye[1] - EYE_HEIGHT);
+    let y = feet.floor() as i32;
+    let epsilon = f64::from(EDGE_EPSILON);
+    if (feet - (f64::from(y) + 0.5)).abs() > epsilon {
+        return false;
+    }
+    let mut support = false;
+    for z in min_z.floor() as i32..=max_z.ceil() as i32 - 1 {
+        for x in min_x.floor() as i32..=max_x.ceil() as i32 - 1 {
+            if !loaded([x, y, z]) {
+                return false;
+            }
+            let state = world.block(x, y, z);
+            if state == crate::world::AIR {
+                continue;
+            }
+            // Exact dry half-slab support (with optional air beside it) only.
+            // Do not infer a valid landing from a fluid or different shape
+            // intersecting the footprint, even if one other cell is a slab.
+            let ShapeLookup::Solid(shape) = lookup_block_shape(state) else { return false; };
+            if !shape.slab.is_some_and(|slab| slab.half == SlabHalf::Bottom && !slab.waterlogged) {
+                return false;
+            }
+            let overlap_x = max_x.min(f64::from(x) + 1.0) - min_x.max(f64::from(x));
+            let overlap_z = max_z.min(f64::from(z) + 1.0) - min_z.max(f64::from(z));
+            support |= overlap_x > epsilon && overlap_z > epsilon;
+        }
+    }
+    support
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
