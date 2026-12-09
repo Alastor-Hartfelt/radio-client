@@ -124,6 +124,7 @@ struct LiveProbe {
     mining_probe: bool,
     craft_probe: bool,
     craft_pickup_probe: bool,
+    craft_table_probe: bool,
     entity_visual_probe: bool,
     hurt_observed: bool,
     sidebar_probe: bool,
@@ -172,6 +173,7 @@ impl LiveProbe {
             mining_probe: false,
             craft_probe: false,
             craft_pickup_probe: false,
+            craft_table_probe: false,
             entity_visual_probe: false,
             hurt_observed: false,
             sidebar_probe: false,
@@ -511,6 +513,9 @@ impl Probe {
     }
 
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+        if self.live.as_ref().is_some_and(|live| live.craft_table_probe) {
+            return self.send_fixture_table_use(target, command);
+        }
         if self.done
             || !self
                 .live
@@ -559,6 +564,28 @@ impl Probe {
             .session_mut()
             .encode_block_action(Self::block_action_hit(hit), matches!(command, FixtureAction::Break))
             .map_err(|e| JsValue::from_str(&format!("fixture action failed: {e:?}")))?;
+        if !bytes.is_empty() {
+            self.send_session_frames(&bytes)?;
+        }
+        Ok(())
+    }
+
+    fn send_fixture_table_use(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+        let ActionTarget::Block(hit) = target else { return Ok(()) };
+        if self.done
+            || !matches!(command, FixtureAction::Use)
+            || !matches!(&self.transport, Transport::Direct)
+            || !self.engine.session().fixture_table_can_request()
+        {
+            return Ok(());
+        }
+        let raw_state = self.live.as_ref().filter(|live| {
+            live.started && live.craft_table_probe
+                && live.craft_pickup_control.as_ref().and_then(|(panel, _)| panel.upgrade()).is_some()
+        }).and_then(|live| browser::verified_crafting_table_state(&live.terrain.borrow(), hit));
+        let Some(raw_state) = raw_state else { return Ok(()) };
+        let bytes = self.engine.session_mut().encode_fixture_table_use(Self::block_action_hit(hit), raw_state)
+            .map_err(|_| JsValue::from_str("could not encode fixture crafting table use"))?;
         if !bytes.is_empty() {
             self.send_session_frames(&bytes)?;
         }
@@ -622,7 +649,7 @@ impl Probe {
     fn send_selection(&mut self, slot: u8) -> Result<(), JsValue> {
         if self.done || self.observation_minimum_ms.is_some()
             || !self.live.as_ref().is_some_and(|live| {
-                live.started && !live.system_chat_probe && live.terrain.borrow().motion_anchor_ready
+                live.started && !live.system_chat_probe && !live.craft_table_probe && live.terrain.borrow().motion_anchor_ready
             })
         {
             return Ok(());
@@ -871,6 +898,9 @@ impl Probe {
         if reset_scene {
             live.combined_anchor = None;
             live.combined_motion_observed = false;
+            if live.craft_table_probe {
+                live.craft_pickup_observed = false;
+            }
             if live.combined_play {
                 live.system_chat_observed = false;
             }
@@ -1206,6 +1236,7 @@ impl Probe {
                     }
                 }),
                 mining,
+                live.craft_table_probe,
             )?;
             live.renderer = Some(renderer);
             live.started = true;
@@ -1736,6 +1767,34 @@ pub fn probe_eagler_local_craft_pickup(url: &str, username: &str) -> Result<Prom
     )
 }
 
+/// Use a trusted action on the standalone exact loopback crafting-table fixture.
+#[wasm_bindgen]
+pub fn probe_eagler_local_craft_table() -> Result<Promise, JsValue> {
+    let invalid = || JsValue::from_str("craft table requires the exact loopback fixture page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location"))
+        .map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let port = href.strip_prefix("http://127.0.0.1:")
+        .and_then(|tail| tail.strip_suffix("/local-craft.html"))
+        .ok_or_else(invalid)?;
+    let parsed = port.parse::<u16>().ok()
+        .filter(|value| *value != 0 && value.to_string() == port)
+        .ok_or_else(invalid)?;
+    let url = format!("ws://127.0.0.1:{parsed}/local-direct-craft");
+    local_direct_live(
+        &url,
+        "Radio",
+        DirectFixtureOptions {
+            craft_probe: true,
+            craft_pickup_probe: true,
+            craft_table_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Start the strict combined fixture from its exact same-origin loopback page.
 #[wasm_bindgen]
 pub fn probe_eagler_local_combined_play() -> Result<Promise, JsValue> {
@@ -1921,6 +1980,7 @@ struct DirectFixtureOptions {
     mining_probe: bool,
     craft_probe: bool,
     craft_pickup_probe: bool,
+    craft_table_probe: bool,
     entity_visual_probe: bool,
     hurt_probe: bool,
     sidebar_probe: bool,
@@ -1946,7 +2006,10 @@ fn local_direct_live(
         .session_mut()
         .set_fixture_projection(options.projection_policy)
         .map_err(|e| JsValue::from_str(&format!("invalid fixture projection: {e:?}")))?;
-    if options.craft_pickup_probe {
+    if options.craft_table_probe {
+        session.session_mut().arm_fixture_table_acquisition()
+            .map_err(|_| JsValue::from_str("could not arm fixture crafting table acquisition"))?;
+    } else if options.craft_pickup_probe {
         session.session_mut().arm_fixture_craft_pickup()
             .map_err(|e| JsValue::from_str(&format!("could not arm craft pickup fixture: {e:?}")))?;
     } else if options.craft_probe {
@@ -1991,6 +2054,7 @@ fn local_direct_live(
     live.mining_probe = options.mining_probe;
     live.craft_probe = options.craft_probe;
     live.craft_pickup_probe = options.craft_pickup_probe;
+    live.craft_table_probe = options.craft_table_probe;
     live.entity_visual_probe = options.entity_visual_probe;
     live.sidebar_probe = options.sidebar_probe;
     live.system_chat_probe = options.system_chat_probe;
