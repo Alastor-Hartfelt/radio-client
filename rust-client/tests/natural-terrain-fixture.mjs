@@ -7,10 +7,12 @@ import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 import { WebSocketServer } from 'ws';
 import {
-  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername,
+  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath,
 } from './natural-terrain-peer.mjs';
 
 const host = '127.0.0.1';
+const ore = process.argv.includes('--ore');
+const routePath = ore ? oreTerrainPath : naturalTerrainPath;
 const js = '/pkg/radio_rust_web.js';
 const wasm = '/pkg/radio_rust_web_bg.wasm';
 const site = createServer(async ({ url }, res) => {
@@ -27,13 +29,13 @@ const errors = [];
 let socket;
 let peer;
 site.on('upgrade', (request, connection, head) => {
-  if (socket || request.url !== naturalTerrainPath ||
+  if (socket || request.url !== routePath ||
       request.headers.origin !== `http://${host}:${site.address().port}`) return connection.destroy();
   relay.handleUpgrade(request, connection, head, ws => relay.emit('connection', ws));
 });
 relay.on('connection', ws => {
   socket = ws;
-  peer = createNaturalTerrainPeer({ send: bytes => ws.send(bytes) });
+  peer = createNaturalTerrainPeer({ send: bytes => ws.send(bytes), ore });
   ws.on('error', error => errors.push(error.message));
   ws.on('message', (bytes, binary) => {
     try { peer.receive(bytes, binary); }
@@ -59,8 +61,10 @@ async function until(predicate, label) {
 
 function assertMaterialPixels(png) {
   // Original flat south-face swatches, not vanilla textures.
-  const expected = { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
-  const hits = { sand: 0, gravel: 0, clay: 0, diorite: 0 };
+  const expected = ore
+    ? { iron: [124, 94, 81], deepIron: [92, 68, 64], diamond: [69, 131, 137], deepDiamond: [51, 94, 105] }
+    : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
+  const hits = Object.fromEntries(Object.keys(expected).map(name => [name, 0]));
   let placeholder = 0;
   for (let i = 0; i < png.data.length; i += 4) {
     for (const [name, rgb] of Object.entries(expected)) {
@@ -100,7 +104,7 @@ try {
     await bindings.default();
     globalThis.naturalFixtureResult = bindings.probe_eagler_local_interactive(endpoint, username)
       .then(ok => ({ ok }), error => ({ error: String(error) }));
-  }, { endpoint: origin.replace(/^http:/, 'ws:') + naturalTerrainPath, username: naturalTerrainUsername });
+  }, { endpoint: origin.replace(/^http:/, 'ws:') + routePath, username: naturalTerrainUsername });
   const canvas = page.locator('#game');
   const screenshot = async () => PNG.sync.read(await canvas.screenshot());
   const stats = () => canvas.evaluate(({ dataset }) => ({
@@ -141,7 +145,7 @@ try {
   const before = await screenshot();
   assertMaterialPixels(before);
   const obstructed = pose => pose.collided && pose.onGround && pose.z >= 8.29 && pose.z < 8.65;
-  await walk(obstructed, 'loaded clay wall did not collide');
+  await walk(obstructed, 'loaded solid wall did not collide');
   await center();
   await remesh(peer.clearCenter);
   const hole = await screenshot();
@@ -150,14 +154,16 @@ try {
   await center();
   await remesh(peer.clearPassage);
   assert.ok(changed(hole, await screenshot()) > 100, 'authoritative section update did not render the new passage');
-  await walk(pose => pose.onGround && !pose.collided && pose.z < 7.4, 'player did not cross the opened clay lane');
+  await walk(pose => pose.onGround && !pose.collided && pose.z < 7.4, 'player did not cross the opened solid lane');
 
   socket.close(1000, 'natural terrain fixture complete');
   await until(() => peer.closed?.code === 1000, 'direct fixture did not close cleanly');
   assert.deepEqual(await page.evaluate(() => globalThis.naturalFixtureResult),
     { ok: 'Synthetic direct EaglerX interactive session completed' });
   assert.deepEqual(errors, []);
-  console.log('Chromium/WASM WebGL2 verified strict sand, gravel, clay and diorite pixels, clay collision, and one-column remeshing plus passage after authoritative air updates.');
+  console.log(ore
+    ? 'Chromium/WASM verified strict iron and diamond ore pixels for stone and deepslate, collision, and passage after authoritative air updates.'
+    : 'Chromium/WASM WebGL2 verified strict sand, gravel, clay and diorite pixels, clay collision, and one-column remeshing plus passage after authoritative air updates.');
 } finally {
   await browser?.close();
   for (const ws of relay.clients) ws.terminate();

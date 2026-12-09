@@ -5,10 +5,12 @@ import { pathToFileURL } from 'node:url';
 import { createDirectInteractivePeer, directInteractiveUsername } from './direct-interactive-peer.mjs';
 
 export const naturalTerrainPath = '/natural-terrain';
+export const oreTerrainPath = '/ore-terrain';
 export const naturalTerrainUsername = directInteractiveUsername;
 export const naturalCamera = Object.freeze({ position: Object.freeze([8.5, 1, 12.5]), yaw: 180, pitch: 0 });
 // Air, grass, sand, gravel, clay, diorite. Original registry IDs, not renderer colors.
-const palette = [0, 9, 118, 124, 6946, 4];
+const naturalPalette = [0, 9, 118, 124, 6946, 4];
+const orePalette = [0, 9, 131, 132, 5307, 5308];
 
 function varint(value) {
   const bytes = [];
@@ -19,7 +21,8 @@ function varint(value) {
   return Buffer.from(bytes);
 }
 
-export function fixtureNaturalColumn() {
+export function fixtureNaturalColumn(ore = false) {
+  const palette = ore ? orePalette : naturalPalette;
   const longs = Buffer.alloc(2048);
   let occupied = 0;
   for (let y = 0; y < 16; y++) {
@@ -53,10 +56,10 @@ function removeRemaining() {
   return Buffer.concat([Buffer.from([0x54]), Buffer.alloc(8), varint(2), varint(0x871), varint(0x873)]);
 }
 
-export function createNaturalTerrainPeer({ send }) {
+export function createNaturalTerrainPeer({ send, ore = false }) {
   let stage = 'wall';
   const peer = createDirectInteractivePeer({
-    send, column: fixtureNaturalColumn,
+    send, column: () => fixtureNaturalColumn(ore),
     validateMovement({ x, y, z, onGround, collided }) {
       const passage = stage === 'passage';
       return onGround && Math.abs(x - 8.5) < 0.01 && Math.abs(y - 1) < 0.01 &&
@@ -90,5 +93,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     assert.deepEqual([4, 6, 8, 10].map(x => Number((word >> BigInt(4 * x)) & 15n)), [2, 3, 4, 5]);
     assert.deepEqual(removeCenter(), Buffer.from('08000002000000700200', 'hex'));
     assert.deepEqual(removeRemaining(), Buffer.from('54000000000000000002f110f310', 'hex'));
+  });
+  test('ore column carries raw iron and diamond on both host stones', () => {
+    const packet = fixtureNaturalColumn(true);
+    const at = packet.length - 7 - 2 - 2048;
+    assert.deepEqual([...packet.subarray(at - 10, at)], [0, 9, 0x83, 1, 0x84, 1, 0xbb, 0x29, 0xbc, 0x29]);
+    const word = packet.readBigUInt64BE(at + (2 * 16 + 7) * 8);
+    assert.deepEqual([4, 6, 8, 10].map(x => Number((word >> BigInt(4 * x)) & 15n)), [2, 3, 4, 5]);
   });
 }
