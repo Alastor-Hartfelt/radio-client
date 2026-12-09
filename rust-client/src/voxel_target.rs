@@ -158,6 +158,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn offset_flower_selects_the_shifted_box_without_blocking_player_movement() {
+        use crate::voxel_collision::{move_horizontal_loaded, EYE_HEIGHT};
+        let mut world = World::default();
+        world.set_block(0, 0, 0, 2_321);
+        world.set_block(0, 0, -1, 5);
+        let shifted_hit = target(&world, [0.25, 0.3, 2.5], [0.0, 0.0, -1.0], 5.0).unwrap();
+        assert_eq!((shifted_hit.block, shifted_hit.face), ([0, 0, 0], Face::South));
+        assert_eq!(shifted_hit.cursor[2], 7.0 / 16.0);
+        let centered_miss = target(&world, [0.5, 0.3, 2.5], [0.0, 0.0, -1.0], 5.0).unwrap();
+        assert_eq!(centered_miss.block, [0, 0, -1]);
+        let moved = move_horizontal_loaded(&world, [0.5, EYE_HEIGHT, 2.5], [0.0, -2.0], |_| true);
+        assert!(!moved.horizontal_collision);
+        assert!((moved.eye[2] - 0.5).abs() < 0.00001);
+    }
+
+    #[test]
     fn see_through_glass_is_selected_at_the_outer_face_and_stops_a_walk() {
         use crate::voxel_collision::{move_horizontal_loaded, EYE_HEIGHT};
         let mut world = World::default();

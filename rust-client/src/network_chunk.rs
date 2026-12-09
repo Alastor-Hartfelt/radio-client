@@ -509,6 +509,30 @@ mod tests {
     }
 
     #[test]
+    fn strict_plants_retain_raw_chunks_without_counting_as_blocking() {
+        use crate::protocol::encode_varint;
+        let nbt = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(nbt).unwrap().0).unwrap();
+        let body = |raw| {
+            let mut chunk = vec![0; 9];
+            let mut section = vec![0x10, 0, 0, 0, 0];
+            encode_varint(raw, &mut section);
+            section.extend([0;2]);
+            encode_varint(section.len() as i32, &mut chunk);
+            chunk.extend(section);
+            chunk.extend([0;7]);
+            chunk
+        };
+        for raw in [2248, 2249, 2250, 2321, 2324, 2325, 2333] {
+            let chunk = NetworkChunk::decode(&body(raw), layout, 1).unwrap();
+            assert_eq!(chunk.world.block(0, 0, 0), raw as u32);
+            assert_eq!(chunk.projected.solid_blocks, 0);
+        }
+        assert!(matches!(NetworkChunk::decode(&body(2322), layout, 1),
+            Err(NetworkChunkError::Projection(TerrainViewError::UnknownState { state: 2322, .. }))));
+    }
+
+    #[test]
     fn strict_soul_sand_stays_raw_and_collides_below_its_full_selection() {
         use crate::{
             block_registry::FullTerrainMaterial,

@@ -476,6 +476,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vegetation_hash_matches_signed_and_wrapped_java_vectors() {
+        use PlantKind::*;
+        for ([x, z], offset) in [
+            ([0, 0], [-0.25, -0.20000000298023224, -0.25]),
+            ([1, 0], [0.11666667461395264, -0.1333333333333333, -0.01666666567325592]),
+            ([-123, -456], [-0.21666666492819786, -0.053333330949147495, 0.18333333730697632]),
+            ([29999, -29999], [-0.25, -0.12000000059604643, 0.016666680574417114]),
+        ] {
+            assert_eq!(ShortGrass.visual_offset([x, 301, z]), offset);
+            assert_eq!(Fern.visual_offset([x, -64, z]), offset);
+            assert_eq!(Poppy.visual_offset([x, -33, z]), [offset[0], 0.0, offset[2]]);
+            assert_eq!(DeadBush.visual_offset([x, 319, z]), [0.0; 3]);
+        }
+    }
+
+    #[test]
     fn leaf_state_order_is_exact_and_excludes_neighboring_types() {
         use LeafKind::*;
         for (first, kind) in [
