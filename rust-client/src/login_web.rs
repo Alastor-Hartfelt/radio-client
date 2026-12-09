@@ -15,13 +15,15 @@ use crate::{
     camera::Camera,
     direct_play::DirectPlay,
     direct_transport,
+    entity_combat_wire::CombatPacket,
+    entity_hurt_visual::{EntityHurtFlash, EntityLifetime},
     entity_visual::EntityVisual,
     fixture_craft::FixtureCraftStatus,
     interactions::{BlockFace, BlockHit, BlockPosition},
     inventory_swap::InventorySwapError,
     light_cache::LightCache,
     loopback_fixture::{port as fixture_port, HOST},
-    offline_session::{OfflineSession, Phase, SceneUpdate, SessionError},
+    offline_session::{CombatVictim, OfflineSession, Phase, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     protocol::MAX_FRAME_BYTES,
     scene_revisions::{SceneLayer, SceneRevisions},
@@ -152,6 +154,8 @@ impl LiveProbe {
                 entities: Vec::new(),
                 visual_entities: None,
                 visual_update_ms: 0.0,
+                hurt_flash: None,
+                hurt_update_ms: 0.0,
                 scene_stamp: SceneRevisions::default(),
                 correction: None,
             })),
@@ -210,7 +214,13 @@ impl Probe {
         }
         self.done = true;
         if let Some(live) = self.live.as_ref() {
-            live.terrain.borrow_mut().connected = false;
+            {
+                let mut display = live.terrain.borrow_mut();
+                display.connected = false;
+                if let Some(hurt) = display.hurt_flash.as_mut() {
+                    hurt.clear();
+                }
+            }
             if let Some(control) = &live.swap_control {
                 let _ = control.update(InventorySwapView::Disconnected);
             }
@@ -481,8 +491,10 @@ impl Probe {
             let mut sounds = self.engine.session_mut().take_sounds();
             sounds.truncate(32usize.saturating_sub(display.sounds.len()));
             display.sounds.extend(sounds);
+            let observations = self.engine.session_mut().take_combat_observations();
             let entity_revision = self.engine.session().entity_revision();
-            if live.entities_revision != entity_revision {
+            let entities_changed = live.entities_revision != entity_revision;
+            if entities_changed {
                 let snap = self.engine.session_mut().take_entity_snaps();
                 let entities = self.engine.session().entities();
                 if let Some(visual) = &mut display.visual_entities {
@@ -509,6 +521,45 @@ impl Probe {
                 display.revision = display.revision.wrapping_add(1);
                 live.entities_revision = entity_revision;
             }
+
+            // Only the explicit render fixture can consume these observations.
+            // Simulated damage amounts, world state and gameplay never depend on them.
+            let LiveTerrain {
+                entities: displayed,
+                hurt_flash,
+                hurt_update_ms,
+                ..
+            } = &mut *display;
+            if let Some(hurt) = hurt_flash.as_mut() {
+                let entities = self.engine.session().entities();
+                let candidates = observations.iter().filter_map(|notice| match (notice.victim, notice.packet) {
+                    (CombatVictim::RemoteEntity { id, generation }, CombatPacket::Hurt(_))
+                        if live.started && browser::entity_proxy_is_submitted(displayed, id) =>
+                    {
+                        Some(EntityLifetime { id, generation })
+                    }
+                    _ => None,
+                });
+                let mut candidates = candidates.peekable();
+                if entities_changed || candidates.peek().is_some() {
+                    let now = self.window.performance().ok_or_else(|| {
+                        JsValue::from_str("browser performance clock required for entity hurt fixture")
+                    })?.now();
+                    *hurt_update_ms = now;
+                    // Reject stale identities before considering a new packet.
+                    // Expiry and repaint decisions for this tint stay in the renderer.
+                    if entities_changed {
+                        let _ = hurt.advance(now, |id| {
+                            browser::entity_proxy_is_submitted(displayed, id)
+                                .then(|| entities.generation(id))
+                                .flatten()
+                        });
+                    }
+                    for lifetime in candidates {
+                        let _ = hurt.observe(now, lifetime, entities.generation(lifetime.id));
+                    }
+                }
+            }
         }
         let updates = self.engine.session_mut().take_scene_updates();
         if !updates.is_empty() {
@@ -516,6 +567,9 @@ impl Probe {
             for update in updates {
                 let delta = match update {
                     SceneUpdate::Reset => {
+                        if let Some(hurt) = state.hurt_flash.as_mut() {
+                            hurt.clear();
+                        }
                         state.scene_stamp.bump(SceneLayer::Terrain);
                         state.cache = TerrainCache::new(4)
                             .map_err(|_| JsValue::from_str("invalid terrain cache"))?;
@@ -1035,6 +1089,21 @@ pub fn probe_eagler_local_entities(url: &str, username: &str) -> Result<Promise,
     )
 }
 
+/// Exercise a capped presentation-only hurt tint on a known remote proxy.
+/// Local victim and damage notices are ignored; this sends no extra packets.
+#[wasm_bindgen]
+pub fn probe_eagler_local_hurt(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            entity_visual_probe: true,
+            hurt_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]
@@ -1061,6 +1130,7 @@ struct DirectFixtureOptions {
     placement_probe: bool,
     craft_probe: bool,
     entity_visual_probe: bool,
+    hurt_probe: bool,
     projection_policy: ProjectionPolicy,
 }
 
@@ -1096,6 +1166,9 @@ fn local_direct_live(
     live.entity_visual_probe = options.entity_visual_probe;
     if live.entity_visual_probe {
         live.terrain.borrow_mut().visual_entities = Some(EntityVisual::default());
+    }
+    if options.hurt_probe {
+        live.terrain.borrow_mut().hurt_flash = Some(EntityHurtFlash::default());
     }
     live.projection_policy = options.projection_policy;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
