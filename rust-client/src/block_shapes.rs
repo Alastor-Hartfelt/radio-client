@@ -63,6 +63,95 @@ impl Aabb {
     }
 }
 
+/// Strict preview of dry, straight Java 26.2 oak stairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StraightOakStair {
+    facing: StairFacing,
+    top: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StairFacing {
+    North,
+    South,
+    West,
+    East,
+}
+
+impl StraightOakStair {
+    /// Full-footprint half slab, then the extra half tread, in local space.
+    /// The two positive-volume boxes touch but do not overlap.
+    pub(crate) fn boxes(self) -> [Aabb; 2] {
+        let (base_min, base_max, tread_min, tread_max) = if self.top {
+            (0.5, 1.0, 0.0, 0.5)
+        } else {
+            (0.0, 0.5, 0.5, 1.0)
+        };
+        let mut min = [0.0, tread_min, 0.0];
+        let mut max = [1.0, tread_max, 1.0];
+        match self.facing {
+            StairFacing::North => max[2] = 0.5,
+            StairFacing::South => min[2] = 0.5,
+            StairFacing::West => max[0] = 0.5,
+            StairFacing::East => min[0] = 0.5,
+        }
+        [
+            Aabb { min: [0.0, base_min, 0.0], max: [1.0, base_max, 1.0] },
+            Aabb { min, max },
+        ]
+    }
+}
+
+/// Fixed 26.2 block states from the checksummed Mojang reports pinned to
+/// mc26-data e8fe67509133c2999aaf40fa810f3b6a4a8c2a58. Wet and corner
+/// stair forms are deliberately not admitted.
+pub(crate) fn dry_straight_oak_stair(state: u32) -> Option<StraightOakStair> {
+    use StairFacing::*;
+    let (facing, top) = match state {
+        3908 => (North, true),
+        3918 => (North, false),
+        3928 => (South, true),
+        3938 => (South, false),
+        3948 => (West, true),
+        3958 => (West, false),
+        3968 => (East, true),
+        3978 => (East, false),
+        _ => return None,
+    };
+    Some(StraightOakStair { facing, top })
+}
+
+#[cfg(test)]
+mod straight_oak_stair_tests {
+    use super::*;
+
+    #[test]
+    fn exact_dry_straight_states_have_two_disjoint_boxes() {
+        for (top, bottom, min, max) in [
+            (3908, 3918, [0.0, 0.0], [1.0, 0.5]),
+            (3928, 3938, [0.0, 0.5], [1.0, 1.0]),
+            (3948, 3958, [0.0, 0.0], [0.5, 1.0]),
+            (3968, 3978, [0.5, 0.0], [1.0, 1.0]),
+        ] {
+            for (raw, base_y, tread_y) in [
+                (top, [0.5, 1.0], [0.0, 0.5]),
+                (bottom, [0.0, 0.5], [0.5, 1.0]),
+            ] {
+                let [base, tread] = dry_straight_oak_stair(raw).unwrap().boxes();
+                assert_eq!(base.min(), [0.0, base_y[0], 0.0]);
+                assert_eq!(base.max(), [1.0, base_y[1], 1.0]);
+                assert_eq!(tread.min(), [min[0], tread_y[0], min[1]]);
+                assert_eq!(tread.max(), [max[0], tread_y[1], max[1]]);
+                assert!(!base.overlaps(tread));
+            }
+        }
+        let accepted: Vec<_> = (3906..=3987)
+            .filter(|&raw| dry_straight_oak_stair(raw).is_some())
+            .collect();
+        assert_eq!(accepted, [3908, 3918, 3928, 3938, 3948, 3958, 3968, 3978]);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShapeMaterial {
     Stone,
