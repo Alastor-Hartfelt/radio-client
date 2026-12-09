@@ -1533,12 +1533,7 @@ impl OfflineSession {
                 Ok(Vec::new())
             }
             PlayPacket::Respawn(respawn) if self.phase == Phase::Play => {
-                self.reset_fixture_sidebar();
-                self.pickup_notice = None;
-                if let Some(notices) = self.fixture_head_yaw.as_mut() {
-                    notices.clear();
-                }
-                self.disable_fixture_inventory_swaps();
+                // Resolve the new registry layout before touching the old world.
                 let layout = self
                     .dimension_layout(respawn.spawn.dimension_type)
                     .ok_or(SessionError::UnknownDimension(respawn.spawn.dimension_type))?;
@@ -1547,9 +1542,24 @@ impl OfflineSession {
                 entry.dimension = respawn.spawn.dimension.to_owned();
                 entry.layout = layout;
                 entry.position = None;
+
+                // Old-world packets may already be queued, including before a
+                // Respawn in a delivered bundle. Drop those receipts atomically
+                // and leave one reset marker for any subsequent new-world packets.
+                self.scene_updates.clear();
+                self.scene_updates.push(SceneUpdate::Reset);
+                self.sounds.clear();
+
+                // Preserve ordinary inventory, health, XP, and connection-side
+                // pacing/ack bookkeeping. Do not infer the keep-mask semantics.
+                self.reset_fixture_sidebar();
+                self.pickup_notice = None;
+                if let Some(notices) = self.fixture_head_yaw.as_mut() {
+                    notices.clear();
+                }
+                self.disable_fixture_inventory_swaps();
                 self.disconnect_fixture_readonly_inventory();
                 self.fixture_craft.invalidate();
-                self.queue_scene(SceneUpdate::Reset)?;
                 self.entities.clear();
                 self.discard_combat_observations();
                 self.entity_snaps.clear();
@@ -1712,6 +1722,186 @@ mod tests {
     fn feed_swap_fixture(state: &mut OfflineSession, id: i32, fields: &[u8]) -> Step {
         let frame = FrameCodec::new().encode(id, fields).unwrap();
         state.step(&frame).unwrap()
+    }
+
+    fn respawn_test_string(body: &mut Vec<u8>, value: &str) {
+        crate::protocol::encode_varint(value.len() as i32, body);
+        body.extend(value.as_bytes());
+    }
+
+    fn respawn_test_spawn(index: u8, name: &str) -> Vec<u8> {
+        // CommonPlayerSpawnInfo, preserving the exact 26.2 order and widths.
+        let mut body = vec![index];
+        respawn_test_string(&mut body, name);
+        body.extend(42i64.to_be_bytes());
+        // Creative, absent previous mode, debug, flat, death, cooldown, sea level.
+        body.extend([1, 0xff, 0, 0, 0, 0, 63]);
+        body
+    }
+
+    fn respawn_test_session() -> OfflineSession {
+        let mut state = begin();
+        state.step(&login_finished()).unwrap();
+        let mut registry = Vec::new();
+        respawn_test_string(&mut registry, "minecraft:dimension_type");
+        registry.push(2);
+        for (id, min_y, height, sky) in [
+            ("minecraft:overworld", -64i32, 384i32, 1),
+            ("minecraft:the_nether", 0, 256, 0),
+        ] {
+            respawn_test_string(&mut registry, id);
+            registry.extend(b"\x01\x0a\x03\x00\x05min_y");
+            registry.extend(min_y.to_be_bytes());
+            registry.extend(b"\x03\x00\x06height");
+            registry.extend(height.to_be_bytes());
+            registry.extend(b"\x01\x00\x0chas_skylight");
+            registry.extend([sky, 0]);
+        }
+        feed_swap_fixture(&mut state, 7, &registry);
+        let mut biomes = Vec::new();
+        respawn_test_string(&mut biomes, "minecraft:worldgen/biome");
+        biomes.push(1);
+        respawn_test_string(&mut biomes, "minecraft:plains");
+        biomes.push(0); // omitted entry data; no biome names are used to render.
+        feed_swap_fixture(&mut state, 7, &biomes);
+        feed_swap_fixture(&mut state, 3, &[]);
+        state.enter_play().unwrap();
+        let mut login = vec![0, 0, 0, 23, 0, 2];
+        respawn_test_string(&mut login, "minecraft:overworld");
+        respawn_test_string(&mut login, "minecraft:the_nether");
+        login.extend([20, 8, 6, 0, 1, 0]);
+        login.extend(respawn_test_spawn(0, "minecraft:overworld"));
+        login.extend([0, 0]); // offline mode, no secure chat enforcement.
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_LOGIN, &login);
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &[0; 61]);
+        state
+    }
+
+    fn respawn_test_teleport(flags: u32) -> Vec<u8> {
+        let mut body = vec![0xac, 2]; // absolute teleport ID 300
+        for value in [8.25f64, 64.0, -2.25, 0.25, 0.0, -0.25] {
+            body.extend(value.to_be_bytes());
+        }
+        body.extend(94.0f32.to_be_bytes());
+        body.extend((-17.0f32).to_be_bytes());
+        body.extend(flags.to_be_bytes());
+        body
+    }
+
+    fn respawn_test_sound(x_eighths: i32) -> Vec<u8> {
+        let mut body = Vec::new();
+        // Direct holder avoids any registry assumptions except the verified
+        // stone sound preview key.
+        body.push(0);
+        respawn_test_string(&mut body, "minecraft:block.stone.break");
+        body.extend([0, 4]); // no fixed range, Blocks
+        for coord in [x_eighths, 512, 0] {
+            body.extend(coord.to_be_bytes());
+        }
+        body.extend(1.0f32.to_be_bytes());
+        body.extend(1.0f32.to_be_bytes());
+        body.extend(0i64.to_be_bytes());
+        body
+    }
+
+    #[test]
+    fn same_socket_respawn_clears_old_world_before_new_pose_and_acks_once() {
+        let mut state = respawn_test_session();
+        let old = state.play_entry().unwrap().layout;
+        assert_eq!((old.min_y(), old.section_count(), old.has_skylight()), (-64, 24, true));
+        let old_generation = spawn_combat_peer(&mut state, 42);
+        let old_entity_revision = state.entity_revision();
+        state.step(&[6, 0x2a, 42, 0, 0, 0, 0]).unwrap();
+        assert_eq!(state.combat_observations.len(), 1);
+        feed_swap_fixture(&mut state, world_sounds::CLIENTBOUND_SOUND, &respawn_test_sound(-16));
+        assert_eq!(state.sounds.len(), 1);
+        feed_swap_fixture(&mut state, inventory_wire::CLIENTBOUND_PLAYER_INVENTORY, &[0, 2, 1, 0, 0]);
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_HEALTH, b"A\x98\x00\x00\x11@\x00\x00\x00");
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_EXPERIENCE, b"?\x00\x00\x00\x02\x09");
+        let retained_hotbar = state.hotbar();
+        let retained_status = state.status_snapshot();
+        assert!(retained_hotbar.slots[0].is_some());
+        assert!(retained_status.health.is_some() && retained_status.xp.is_some());
+
+        for i in 0..MAX_PENDING_SCENE_EVENTS {
+            let mut old_column = 99i32.to_be_bytes().to_vec();
+            old_column.extend((i as i32).to_be_bytes());
+            feed_swap_fixture(&mut state, play_updates::CLIENTBOUND_FORGET_CHUNK, &old_column);
+        }
+        assert_eq!(state.scene_updates.len(), MAX_PENDING_SCENE_EVENTS);
+
+        // Simulate one completed server bundle, old world to new world, with
+        // no consumer drain between packets. Respawn itself emits no reply.
+        feed_swap_fixture(&mut state, crate::play_bundle::BUNDLE_DELIMITER_ID, &[]);
+        let mut respawn = respawn_test_spawn(1, "minecraft:the_nether");
+        respawn.push(3); // stock-layout keep byte; not interpreted by this core.
+        assert!(feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn).send.is_empty());
+        assert!(feed_swap_fixture(&mut state, world_sounds::CLIENTBOUND_SOUND, &respawn_test_sound(24)).send.is_empty());
+        assert!(feed_swap_fixture(&mut state, crate::play_bundle::BUNDLE_DELIMITER_ID, &[]).send.is_empty());
+        assert_eq!(state.phase, Phase::Play);
+        let entry = state.play_entry().unwrap();
+        assert_eq!(entry.player_id, 23);
+        assert_eq!(entry.dimension, "minecraft:the_nether");
+        assert_eq!((entry.layout.min_y(), entry.layout.section_count(), entry.layout.has_skylight()), (0, 16, false));
+        assert_eq!(entry.position, None);
+        assert!(state.entities().is_empty());
+        assert!(state.velocity.is_empty());
+        assert_ne!(state.entity_revision(), old_entity_revision);
+        assert!(state.take_combat_observations().is_empty());
+        assert_eq!(state.hotbar(), retained_hotbar);
+        assert_eq!(state.status_snapshot(), retained_status);
+        let sounds = state.take_sounds();
+        assert_eq!(sounds.len(), 1);
+        assert_eq!(sounds[0].position, [3.0, 64.0, 0.0]);
+
+        let status = Movement {
+            change: MovementChange::StatusOnly,
+            on_ground: false,
+            horizontal_collision: false,
+        };
+        assert_eq!(state.encode_play_movement(status), Err(SessionError::WrongPhase));
+
+        let prior_revision = state.position_revision();
+        let outbound = feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &respawn_test_teleport(0)).send;
+        let (ack, used) = decode_uncompressed_frame(&outbound).unwrap();
+        assert_eq!(ack, [0, 0xac, 2]);
+        let (echo, next) = decode_uncompressed_frame(&outbound[used..]).unwrap();
+        assert_eq!(used + next, outbound.len());
+        let position = state.play_entry().unwrap().position.unwrap();
+        assert_eq!(position.position, [8.25, 64.0, -2.25]);
+        assert_eq!(position.delta_movement, [0.25, 0.0, -0.25]);
+        assert_eq!(position.rotation, play::Rotation { yaw: 94.0, pitch: -17.0 });
+        let mut expected_echo = vec![0x1f];
+        for coord in position.position { expected_echo.extend(coord.to_be_bytes()); }
+        expected_echo.extend(94.0f32.to_be_bytes());
+        expected_echo.extend((-17.0f32).to_be_bytes());
+        expected_echo.push(0);
+        assert_eq!(echo, expected_echo);
+        assert_eq!(state.position_revision(), prior_revision + 1);
+        assert_eq!(state.encode_play_movement(status).unwrap(), [2, 0x21, 0]);
+
+        // First column after the correction must use 16 (Nether) sections,
+        // not the old world’s 24. Uniform air and biome use singleton palettes.
+        let mut chunk = vec![0; 9]; // chunk x/z and empty heightmap list
+        let sections = [0u8; 8].repeat(16);
+        crate::protocol::encode_varint(sections.len() as i32, &mut chunk);
+        chunk.extend(sections);
+        chunk.extend([0; 7]); // no block entities, four empty masks, two empty array lists
+        assert!(feed_swap_fixture(&mut state, CLIENTBOUND_CHUNK_WITH_LIGHT, &chunk).send.is_empty());
+        assert!(matches!(&state.take_scene_updates()[..], [SceneUpdate::Reset, SceneUpdate::Column(..)]));
+        assert_ne!(spawn_combat_peer(&mut state, 42), old_generation);
+    }
+
+    #[test]
+    fn same_socket_respawn_without_fresh_absolute_base_rejects_relative_correction() {
+        let mut state = respawn_test_session();
+        let mut respawn = respawn_test_spawn(1, "minecraft:the_nether");
+        respawn.push(0);
+        assert!(feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn).send.is_empty());
+        let frame = FrameCodec::new().encode(play::CLIENTBOUND_POSITION, &respawn_test_teleport(1)).unwrap();
+        assert_eq!(state.step(&frame), Err(SessionError::RelativePositionUnsupported(1)));
+        assert_eq!(state.phase, Phase::Stopped);
+        assert!(state.play_entry().unwrap().position.is_none());
     }
 
     #[test]
