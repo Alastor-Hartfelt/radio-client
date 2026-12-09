@@ -32,7 +32,7 @@ use crate::{
     inventory_swap::{InventorySwap, InventorySwapError},
     inventory_wire::{self, InventoryError, InventoryPacket, ItemStack, ReadonlyInventory, ReadonlyInventoryError},
     login::{self, ClientboundLogin, LoginError, WireUuid},
-    network_chunk::{NetworkChunk, NetworkChunkError, NetworkLight},
+    network_chunk::{NetworkChunk, NetworkChunkError, NetworkLight, RawPlot},
     play::{self, Movement, MovementChange, PlayError, PlayPacket, PlayerPosition},
     play_bundle::{BundleError, BundleEvent, PlayBundle},
     play_liveness::{self, LivenessError, PlayLiveness},
@@ -430,6 +430,24 @@ impl DoorUseAttempt {
 }
 
 #[derive(Default)]
+struct SandboxWire {
+    raw_plot: Option<RawPlot>,
+    issued: u32,
+    pending: Option<u32>,
+    ack: Option<u32>,
+    retired: bool,
+}
+
+impl SandboxWire {
+    fn retire(&mut self) {
+        self.raw_plot = None;
+        self.pending = None;
+        self.ack = None;
+        self.retired = true;
+    }
+}
+
+#[derive(Default)]
 pub struct OfflineSession {
     pub phase: Phase,
     framing: FrameCodec,
@@ -446,6 +464,7 @@ pub struct OfflineSession {
     respawn_correction: Option<RespawnCorrection>,
     player_load: PlayerLoad,
     interactions: InteractionAck,
+    sandbox_wire: Option<SandboxWire>,
     fixture_mining: FixtureMining,
     chunk_pacer: Option<ChunkPacer>,
     play_bundle: PlayBundle,
@@ -512,6 +531,101 @@ impl OfflineSession {
         }
         self.readonly_inventory = Some(ReadonlyInventory::default());
         Ok(())
+    }
+
+    /// Exact separately bound Local Sandbox route; no ordinary editable
+    /// inventory or generic block action is authorized by this opt-in.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_sandbox_creative(&mut self) -> Result<(), SessionError> {
+        if self.sandbox_wire.is_some() || self.fixture_mining.enabled
+            || !matches!(self.fixture_door, FixtureDoorUse::Disabled)
+        {
+            return Err(SessionError::FixtureInventoryReadonly);
+        }
+        self.arm_fixture_readonly_inventory()?;
+        self.sandbox_wire = Some(SandboxWire::default());
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn sandbox_raw_plot(&self) -> Option<&RawPlot> {
+        let scope = self.sandbox_wire.as_ref()?;
+        (self.phase == Phase::Play && !scope.retired && !self.bundle_open() && self.player_load.anchor.is_some())
+            .then_some(scope.raw_plot.as_ref())?
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn sandbox_creative_ready(&self) -> bool {
+        self.phase == Phase::Play
+            && !self.bundle_open()
+            && self.player_status.mode == Some(GameMode::Creative)
+            && self.player_load.anchor.is_some()
+            && self.play_entry().is_some_and(|entry| entry.dimension == "minecraft:overworld"
+                && entry.position.as_ref().is_some_and(|pose| pose.position.iter().all(|p| p.is_finite())
+                    && (0.0..16.0).contains(&pose.position[0])
+                    && (0.0..16.0).contains(&pose.position[2])))
+            && self.sandbox_raw_plot().is_some()
+            && self.readonly_inventory.as_ref().is_some_and(ReadonlyInventory::sandbox_creative_stone)
+    }
+
+    /// Exact accepted acknowledgement, never the boolean idle shortcut.
+    /// Suppress receipt during bundle staging or after scope retirement.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn sandbox_creative_ack(&self) -> Option<u32> {
+        let scope = self.sandbox_wire.as_ref()?;
+        (self.phase == Phase::Play && !scope.retired && !self.bundle_open())
+            .then_some(scope.ack)?
+    }
+
+    /// Defense in depth after the browser route's trusted ray, occupancy,
+    /// current renderer and one-use permit validation. Preflight and frame
+    /// both native sends before reserving the exact connection sequence.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn encode_sandbox_creative(
+        &mut self, hit: BlockHit, break_block: bool,
+    ) -> Result<Option<(u32, Vec<u8>)>, SessionError> {
+        use crate::block_registry::{AIR, STONE};
+        if !self.sandbox_creative_ready() || !self.interactions.idle() || hit.inside_block
+            || hit.world_border || hit.cursor.iter().any(|coord| !(0.0..=1.0).contains(coord))
+        {
+            return Ok(None);
+        }
+        let scope = self.sandbox_wire.as_ref().ok_or(SessionError::WrongPhase)?;
+        let raw = scope.raw_plot.as_ref().ok_or(SessionError::WrongPhase)?;
+        let BlockPosition { x, y, z } = hit.position;
+        if scope.pending.is_some() || scope.issued >= 8 || raw.state([x, y, z]) != Some(STONE) {
+            return Ok(None);
+        }
+        if break_block {
+            if !(1..=2).contains(&y) { return Ok(None); }
+        } else if hit.face != BlockFace::Up || !(0..=1).contains(&y)
+            || raw.state([x, y + 1, z]) != Some(AIR)
+        {
+            return Ok(None);
+        }
+
+        let sequence = scope.issued + 1;
+        let (id, payload) = if break_block {
+            interactions::encode_dig(DigAction::Start, hit.position, hit.face, sequence)
+        } else {
+            interactions::encode_use_on_block(Hand::Main, hit, sequence)
+        }.map_err(SessionError::Interaction)?;
+        let mut bytes = self.framing.encode(id, &payload).map_err(SessionError::Framing)?;
+        let (swing_id, swing) = interactions::encode_swing(Hand::Main);
+        bytes.extend(self.framing.encode(swing_id, &swing).map_err(SessionError::Framing)?);
+        if self.interactions.issue().map_err(SessionError::ActionAck)? != Some(sequence) {
+            self.retire_sandbox_creative();
+            return Err(SessionError::WrongPhase);
+        }
+        let scope = self.sandbox_wire.as_mut().ok_or(SessionError::WrongPhase)?;
+        scope.issued = sequence;
+        scope.pending = Some(sequence);
+        scope.ack = None;
+        Ok(Some((sequence, bytes)))
+    }
+
+    fn retire_sandbox_creative(&mut self) {
+        if let Some(scope) = self.sandbox_wire.as_mut() { scope.retire(); }
     }
 
     /// Fixed Local Preview only. An unreadable inventory must not take
@@ -823,6 +937,19 @@ impl OfflineSession {
             };
             if !still_scoped {
                 self.fixture_door = FixtureDoorUse::Terminal;
+            }
+        }
+        if let Some(scope) = self.sandbox_wire.as_mut().filter(|scope| !scope.retired) {
+            match &update {
+                SceneUpdate::Blocks(changes) => {
+                    if let Some(plot) = scope.raw_plot.as_mut() {
+                        for change in changes {
+                            plot.observe([change.x, change.y, change.z], change.state_id);
+                        }
+                    }
+                }
+                SceneUpdate::Unload([0, 0]) | SceneUpdate::Reset => scope.retire(),
+                _ => {}
             }
         }
         if !matches!(update, SceneUpdate::Reset)
@@ -1417,16 +1544,23 @@ impl OfflineSession {
     }
 
     fn apply_inventory_packet(&mut self, id: i32, bytes: &[u8], direct: bool) -> Result<(), SessionError> {
+        if self.sandbox_wire.is_some()
+            && matches!(id, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT | inventory_wire::CLIENTBOUND_CONTAINER_SLOT)
+            && decode_varint(bytes).is_ok_and(|(menu, _)| menu > 0)
+        {
+            self.retire_sandbox_creative();
+        }
         if let Some(inventory) = self.readonly_inventory.as_mut() {
             if !self.fixture_mining.readonly_authority {
                 let result = inventory.observe(id, bytes);
-                if result.is_err() && self.local_preview_inventory_optional && direct
+                if result.is_err() && (self.local_preview_inventory_optional || self.sandbox_wire.is_some()) && direct
                     // These recognized inventory packets have one-byte IDs.
                     // The transport has already enforced the frame boundary;
                     // never turn its limits or an unrelated packet into an optional error.
                     && bytes.len() < crate::direct_transport::MAX_MESSAGE_BYTES
                 {
                     inventory.clear();
+                    self.retire_sandbox_creative();
                     return Ok(());
                 }
                 return result.map_err(SessionError::ReadonlyInventory);
@@ -1762,6 +1896,9 @@ impl OfflineSession {
         if self.phase != Phase::Fresh {
             return Err(SessionError::WrongPhase);
         }
+        if self.sandbox_wire.is_some() {
+            return Err(SessionError::WrongPhase);
+        }
         let mut bytes = encode_login_handshake(host, port).map_err(SessionError::Handshake)?;
         bytes.extend(login::encode_login_start(name, uuid).map_err(SessionError::Login)?);
         self.readonly_inventory = None;
@@ -1784,6 +1921,9 @@ impl OfflineSession {
     /// suffix after `consumed` on the next call; that next frame can use a new
     /// compression format and/or a different protocol phase.
     pub fn step(&mut self, input: &[u8]) -> Result<Step, SessionError> {
+        if self.sandbox_wire.is_some() {
+            return Err(SessionError::WrongPhase);
+        }
         if !matches!(
             self.phase,
             Phase::Login | Phase::Configuration | Phase::AwaitingPlayLogin | Phase::Play
@@ -1793,6 +1933,7 @@ impl OfflineSession {
         let result = self.step_active(input);
         if result.is_err() {
             self.phase = Phase::Stopped;
+            self.retire_sandbox_creative();
             self.pre_pose_scene_updates.clear();
             self.fixture_mining = FixtureMining::default();
             self.fixture_door = FixtureDoorUse::Disabled;
@@ -1846,6 +1987,7 @@ impl OfflineSession {
         let result = self.handle_packet(packet, true);
         if result.is_err() {
             self.phase = Phase::Stopped;
+            self.retire_sandbox_creative();
             self.pre_pose_scene_updates.clear();
             self.fixture_mining = FixtureMining::default();
             self.fixture_door = FixtureDoorUse::Disabled;
@@ -1889,6 +2031,7 @@ impl OfflineSession {
     }
 
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
+        self.retire_sandbox_creative();
         self.pre_pose_scene_updates.clear();
         self.scoped_entity_pose_pending.clear();
         self.respawn_correction = None;
@@ -2265,8 +2408,11 @@ impl OfflineSession {
                             .is_ok_and(|(id, width)| id >= 0 && width == packet.payload.len()),
                         _ => false,
                     };
-                    if clears || self.fixture_mining.readonly_authority || self.local_preview_inventory_optional {
+                    if clears || self.fixture_mining.readonly_authority
+                        || self.local_preview_inventory_optional || self.sandbox_wire.is_some()
+                    {
                         inventory.clear();
+                        self.retire_sandbox_creative();
                         if let Some(fence) = self.fixture_mining.wear_fence.as_mut() {
                             fence.updated = None;
                         }
@@ -2352,6 +2498,9 @@ impl OfflineSession {
                     }
                     PlayerStatusUpdate::GameMode(value) => {
                         self.player_status.mode = Some(value);
+                        if value != GameMode::Creative {
+                            self.retire_sandbox_creative();
+                        }
                         self.interrupt_fixture_mining_if_ineligible();
                     }
                     PlayerStatusUpdate::OtherGameEvent { event, parameter }
@@ -2428,9 +2577,25 @@ impl OfflineSession {
                 return Ok(Vec::new());
             }
             BLOCK_CHANGED_ACK_ID if self.phase == Phase::Play => {
+                if self.sandbox_wire.as_ref().is_some_and(|scope| !scope.retired) {
+                    let exact = decode_varint(&packet.payload).is_ok_and(|(sequence, width)| {
+                        let mut canonical = Vec::new();
+                        crate::protocol::encode_varint(sequence, &mut canonical);
+                        sequence >= 0 && width == packet.payload.len() && canonical == packet.payload
+                    });
+                    if !exact {
+                        return Err(SessionError::ActionAck(AckError::InvalidSequence));
+                    }
+                }
                 self.interactions
                     .observe(&packet.payload)
                     .map_err(SessionError::ActionAck)?;
+                if let Some(scope) = self.sandbox_wire.as_mut().filter(|scope| !scope.retired) {
+                    let sequence = decode_varint(&packet.payload).ok().map(|(seq, _)| seq as u32);
+                    if scope.pending.is_some() && sequence == scope.pending {
+                        scope.ack = scope.pending.take();
+                    }
+                }
                 if let FixtureDoorUse::Pending(attempt) = &mut self.fixture_door {
                     // observe() already verified exact width and signed bounds.
                     attempt.acknowledged |= decode_varint(&packet.payload)
@@ -2524,13 +2689,25 @@ impl OfflineSession {
                 .registry("minecraft:worldgen/biome")
                 .filter(|registry| !registry.entries.is_empty())
                 .ok_or(SessionError::MissingBiomeRegistry)?;
-            let (terrain, lighting) = NetworkChunk::decode_and_take_light_with_policy(
+            let retain_plot = direct && self.sandbox_wire.as_ref().is_some_and(|scope| !scope.retired);
+            let (terrain, lighting, raw_plot) = NetworkChunk::decode_with_raw_plot(
                 &packet.payload,
                 entry.layout,
                 biomes.entries.len() as u32,
                 self.projection_policy,
+                retain_plot,
             )
             .map_err(SessionError::NetworkChunk)?;
+            if retain_plot && terrain.column == [0, 0] {
+                let scope = self.sandbox_wire.as_mut().ok_or(SessionError::WrongPhase)?;
+                if scope.raw_plot.is_some() || raw_plot.is_none() {
+                    // A complete same-column replacement cannot be attributed
+                    // to a current one-shot request.
+                    scope.retire();
+                } else {
+                    scope.raw_plot = raw_plot;
+                }
+            }
             if let Some(pacer) = self
                 .chunk_pacer
                 .as_mut()
@@ -2562,6 +2739,9 @@ impl OfflineSession {
                     .ok_or(SessionError::UnknownDimension(login.spawn.dimension_type))?;
                 self.disconnect_fixture_readonly_inventory();
                 self.player_status.mode = spawn_game_mode(login.spawn.game_mode);
+                if self.player_status.mode != Some(GameMode::Creative) {
+                    self.retire_sandbox_creative();
+                }
                 self.play_entry = Some(PlayEntry {
                     player_id: login.player_id,
                     dimension: login.spawn.dimension.to_owned(),
@@ -2574,6 +2754,7 @@ impl OfflineSession {
                 Ok(Vec::new())
             }
             PlayPacket::Respawn(respawn) if self.phase == Phase::Play => {
+                self.retire_sandbox_creative();
                 // Resolve the new registry layout before touching the old world.
                 let layout = self
                     .dimension_layout(respawn.spawn.dimension_type)
@@ -2628,6 +2809,9 @@ impl OfflineSession {
                 Ok(Vec::new())
             }
             PlayPacket::Position(position) if self.phase == Phase::Play => {
+                if self.sandbox_wire.as_ref().is_some_and(|scope| scope.pending.is_some()) {
+                    self.retire_sandbox_creative();
+                }
                 let previous = self.play_entry().and_then(|entry| entry.position);
                 let old = if let Some(prior) = previous {
                     Transform {
@@ -5371,6 +5555,133 @@ mod tests {
         full.extend([1, 0xb7, 7, 0, 0]);
         full.extend([0; 10]);
         full
+    }
+
+    fn sandbox_test_session() -> OfflineSession {
+        let mut state = OfflineSession::default();
+        state.arm_sandbox_creative().unwrap();
+        assert!(state.arm_sandbox_creative().is_err());
+        assert_eq!(state.begin("127.0.0.1", 25565, "Radio", [0; 16]), Err(SessionError::WrongPhase));
+        state.begin_direct_configuration().unwrap();
+        let dimension = b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        let biomes = b"\x18minecraft:worldgen/biome\x01\x10minecraft:plains\x00";
+        direct_close_test_packet(&mut state, 7, dimension);
+        direct_close_test_packet(&mut state, 7, biomes);
+        direct_close_test_packet(&mut state, 3, &[]);
+        state.enter_play().unwrap();
+        let login = b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00";
+        direct_close_test_packet(&mut state, play::CLIENTBOUND_LOGIN, login);
+        state
+    }
+
+    fn sandbox_stone_chunk(column: [i32; 2]) -> Vec<u8> {
+        let mut chunk = prepose_test_chunk(column, 24);
+        let section = 11 + 4 * 8; // 24*8 needs a two-byte section-length VarInt.
+        chunk[section] = 0x10; // uniform block palette has 4096 stone cells.
+        chunk[section + 5] = 1;
+        chunk
+    }
+
+    fn sandbox_stone_menu(state: &mut OfflineSession) {
+        let mut menu = vec![0, 1, 46];
+        menu.extend([0; 36]);
+        menu.extend([1, 1, 0, 0]);
+        menu.extend([0; 10]);
+        direct_close_test_packet(state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT, &menu);
+        direct_close_test_packet(state, inventory_wire::CLIENTBOUND_HELD_SLOT, &[0]);
+    }
+
+    fn sandbox_mutation(state: &mut OfflineSession, [x, y, z]: [u32; 3], id: u32) {
+        let mut payload = ((u64::from(x) << 38) | (u64::from(z) << 12) | u64::from(y)).to_be_bytes().to_vec();
+        crate::protocol::encode_varint(id as i32, &mut payload);
+        direct_close_test_packet(state, block_updates::CLIENTBOUND_BLOCK_UPDATE, &payload);
+    }
+
+    fn sandbox_hit(x: i32, y: i32, z: i32) -> BlockHit {
+        BlockHit {
+            position: BlockPosition { x, y, z }, face: BlockFace::Up,
+            cursor: [0.5, 1.0, 0.5], inside_block: false, world_border: false,
+        }
+    }
+
+    #[test]
+    fn sandbox_wire_validates_origin_plot_and_reserves_only_complete_exact_sends() {
+        let mut state = sandbox_test_session();
+        assert!(!state.sandbox_creative_ready());
+        direct_close_test_packet(&mut state, CLIENTBOUND_CHUNK_WITH_LIGHT, &sandbox_stone_chunk([1, 0]));
+        assert!(state.sandbox_raw_plot().is_none());
+        direct_close_test_packet(&mut state, CLIENTBOUND_CHUNK_WITH_LIGHT, &sandbox_stone_chunk([0, 0]));
+        sandbox_stone_menu(&mut state);
+        assert!(!state.sandbox_creative_ready()); // no first absolute pose.
+        direct_close_test_packet(&mut state, play::CLIENTBOUND_POSITION, &[0; 61]);
+        assert!(state.sandbox_creative_ready());
+        assert_eq!(state.sandbox_raw_plot().unwrap().state([8, 0, 8]), Some(1));
+        assert_eq!(state.sandbox_raw_plot().unwrap().state([4, 1, 8]), None);
+        assert!(state.encode_block_action(sandbox_hit(8, 1, 8), true).unwrap().is_empty());
+        assert!(state.select_hotbar(1).unwrap().is_empty());
+        for invalid in [sandbox_hit(4, 1, 8), sandbox_hit(8, 0, 8), sandbox_hit(8, 3, 8)] {
+            assert_eq!(state.encode_sandbox_creative(invalid, true), Ok(None));
+        }
+        let mut invalid = sandbox_hit(8, 1, 8);
+        invalid.cursor[0] = f32::NAN;
+        assert_eq!(state.encode_sandbox_creative(invalid, true), Ok(None));
+        assert_eq!(state.encode_sandbox_creative(sandbox_hit(8, 1, 8), false), Ok(None));
+
+        let (sequence, wire) = state.encode_sandbox_creative(sandbox_hit(8, 1, 8), true).unwrap().unwrap();
+        assert_eq!(sequence, 1);
+        let (action, used) = decode_uncompressed_frame(&wire).unwrap();
+        let (swing, end) = decode_uncompressed_frame(&wire[used..]).unwrap();
+        assert_eq!(action, &[0x29, 0, 0, 0, 2, 0, 0, 0, 0x80, 1, 1, 1]);
+        assert_eq!(swing, &[0x3f, 0]);
+        assert_eq!(used + end, wire.len());
+        assert_eq!(state.encode_sandbox_creative(sandbox_hit(9, 1, 8), true), Ok(None));
+
+        direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[0]);
+        assert_eq!(state.sandbox_creative_ack(), None);
+        direct_close_test_packet(&mut state, 0, &[]);
+        direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+        sandbox_mutation(&mut state, [8, 1, 8], 0);
+        assert_eq!(state.sandbox_creative_ack(), None);
+        assert!(state.sandbox_raw_plot().is_none()); // do not lend staged authority.
+        direct_close_test_packet(&mut state, 0, &[]);
+        assert_eq!(state.sandbox_creative_ack(), Some(1));
+        assert_eq!(state.sandbox_raw_plot().unwrap().state([8, 1, 8]), Some(0));
+        assert_eq!(state.encode_sandbox_creative(sandbox_hit(8, 1, 8), true), Ok(None));
+
+        let (next, wire) = state.encode_sandbox_creative(sandbox_hit(8, 0, 8), false).unwrap().unwrap();
+        assert_eq!(next, 2);
+        assert_eq!(decode_uncompressed_frame(&wire).unwrap().0[0], 0x42);
+        assert_eq!(state.sandbox_creative_ack(), None);
+        direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]);
+        assert_eq!(state.sandbox_creative_ack(), None);
+        direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[2]);
+        assert_eq!(state.sandbox_creative_ack(), Some(2));
+        state.finish_play_input().unwrap();
+        assert_eq!(state.sandbox_creative_ack(), None);
+        assert_eq!(state.encode_sandbox_creative(sandbox_hit(8, 1, 8), true), Ok(None));
+    }
+
+    #[test]
+    fn sandbox_wire_cannot_rearm_after_foreign_menu_or_a_noncanonical_ack() {
+        for outcome in [0, 1] {
+            let mut state = sandbox_test_session();
+            direct_close_test_packet(&mut state, CLIENTBOUND_CHUNK_WITH_LIGHT, &sandbox_stone_chunk([0, 0]));
+            direct_close_test_packet(&mut state, play::CLIENTBOUND_POSITION, &[0; 61]);
+            sandbox_stone_menu(&mut state);
+            assert!(state.sandbox_creative_ready());
+            if outcome == 0 {
+                direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT, &[1, 1, 0, 0]);
+                sandbox_stone_menu(&mut state);
+                assert!(!state.sandbox_creative_ready());
+            } else {
+                assert!(state.encode_sandbox_creative(sandbox_hit(8, 1, 8), true).unwrap().is_some());
+                assert_eq!(state.step_direct_packet(Packet {
+                    id: BLOCK_CHANGED_ACK_ID, payload: vec![0x81, 0],
+                }), Err(SessionError::ActionAck(AckError::InvalidSequence)));
+                assert_eq!(state.sandbox_creative_ack(), None);
+                assert_eq!(state.phase, Phase::Stopped);
+            }
+        }
     }
 
     #[test]
