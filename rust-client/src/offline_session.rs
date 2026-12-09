@@ -2754,6 +2754,16 @@ mod tests {
         assert_eq!(legacy.fixture_craft().output().map(|stack| stack.count), Some(4));
         assert_eq!(legacy.pickup_fixture_craft_output(), Err(SessionError::FixtureCraft(FixtureCraftError::NotReady)));
 
+        let mut raw = OfflineSession::default();
+        raw.arm_fixture_craft_pickup().unwrap();
+        raw.begin("127.0.0.1", 25565, "Radio", PROFILE).unwrap();
+        let mut raw = spawned_fixture_session(raw);
+        feed_swap_fixture(&mut raw, 0x3b, b"\x02\x0c\x08\x00\x05Craft");
+        feed_swap_fixture(&mut raw, 0x12, &contents(1, false, false));
+        assert_eq!(raw.fill_fixture_recipe(), Ok(vec![4, 0x27, 2, 7, 0]));
+        feed_swap_fixture(&mut raw, 0x12, &contents(2, true, false));
+        assert_eq!(raw.pickup_fixture_craft_output(), Err(SessionError::FixtureCraft(FixtureCraftError::NotReady)));
+
         let bundle = crate::play_bundle::BUNDLE_DELIMITER_ID;
         assert!(direct_packet(&mut state, bundle, &[]).is_empty());
         assert_eq!(state.check_fixture_craft_pickup(), Err(SessionError::WrongPhase));
@@ -2799,9 +2809,21 @@ mod tests {
         direct_packet(&mut state, 0x11, &[2]);
         assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::Closed);
         assert_eq!(state.fixture_craft().pickup_cursor(), None);
-        assert!(state.step_direct_packet(Packet { id: 0x12, payload: vec![] }).is_err());
-        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::Disconnected);
-        assert_eq!(state.fixture_craft().pickup_cursor(), None);
+        let mut broken = OfflineSession::default();
+        broken.arm_fixture_craft_pickup().unwrap();
+        let mut broken = direct_craft(broken);
+        direct_packet(&mut broken, 0x12, &contents(1, false, false));
+        broken.fill_fixture_recipe().unwrap();
+        direct_packet(&mut broken, 0x12, &contents(2, true, false));
+        broken.pickup_fixture_craft_output().unwrap();
+        direct_packet(&mut broken, bundle, &[]);
+        direct_packet(&mut broken, 0x12, &contents(3, false, true));
+        direct_packet(&mut broken, 0x12, &[]);
+        assert_eq!(broken.fixture_craft().pickup_cursor(), None);
+        assert!(broken.step_direct_packet(Packet { id: bundle, payload: vec![] }).is_err());
+        assert_eq!(broken.fixture_craft().status(), FixtureCraftStatus::Disconnected);
+        assert_eq!(broken.fixture_craft().pickup_cursor(), None);
+        assert_eq!(broken.pickup_fixture_craft_output(), Err(SessionError::WrongPhase));
     }
 
     /// Independent snapshot vectors with one source slot and an optional
