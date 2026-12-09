@@ -262,6 +262,19 @@ try {
   assert.ok((await uploads()).slice(terrainStart).some(upload =>
     upload.kind === 'full' && upload.bytes >= prefixBytes), 'changed terrain must use the full buffer path');
 
+  // With the last visible overlay removed in one atomic update, the old
+  // suffix is still allocated but must not be drawn or uploaded again.
+  const emptyStart = (await uploads()).length;
+  const occupiedVertices = Number(await canvas.getAttribute('data-vertices'));
+  await barrier(Buffer.from([0]), remove(target), remove(other), Buffer.from([0]));
+  await until(async () => {
+    if (Number(await canvas.getAttribute('data-entities')) !== 0) return false;
+    const colors = pinkMasks(await image());
+    return !colors.left.length && !colors.right.length;
+  }, 'no old actor pixels after both proxies were removed');
+  assert.equal(Number(await canvas.getAttribute('data-vertices')), occupiedVertices - 2 * 7 * 36);
+  assert.deepEqual((await uploads()).slice(emptyStart), [], 'removing the whole suffix only changes the draw count');
+
   await canvas.focus();
   await page.keyboard.down('w');
   try { await until(() => peer.movement.length, 'game movement still uses the normal active canvas'); }
