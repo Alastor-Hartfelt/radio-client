@@ -869,6 +869,100 @@ mod tests {
         assert!(try_step_half_block(&world, start, delta, |_| true).is_none());
     }
 
+    #[test]
+    fn opt_in_stair_step_climbs_two_exact_treads_in_order_without_skipping() {
+        let mut world = step_floor();
+        world.set_block(1, 1, 0, 3978); // east bottom straight dry
+        world.set_block(2, 1, 0, STEP_STONE); // level plateau at the upper tread
+        let eye = [0.65, 1.0 + EYE_HEIGHT, 0.5];
+        let delta = [0.2, 0.0];
+        assert!(move_horizontal_loaded(&world, eye, delta, |_| true).horizontal_collision);
+        assert!(try_step_dry_oak_stair(&world, eye, [0.6, 0.0], |_| true).is_none());
+        let first = try_step_dry_oak_stair(&world, eye, delta, |_| true).unwrap();
+        assert!((first.eye[1] - (1.5 + EYE_HEIGHT)).abs() < 0.00001);
+        assert!(!first.horizontal_collision && !first.blocked_by_unknown && !first.invalid);
+        assert!((first.eye[0] - 0.85).abs() < 0.00001);
+        assert!(try_step_half_block(&world, eye, delta, |_| true).is_none());
+
+        // In-between level movement can advance on the low tread without
+        // claiming a lift. Then a separate, farther frame meets the riser.
+        assert!(try_step_dry_oak_stair(&world, first.eye, delta, |_| true).is_none());
+        let low = move_horizontal_loaded(&world, first.eye, delta, |_| true);
+        assert!(!low.horizontal_collision);
+        let baseline = move_horizontal_loaded(&world, low.eye, delta, |_| true);
+        assert!(baseline.horizontal_collision);
+        // A top slab above this cell leaves standing clearance on the lower
+        // tread, but becomes a real ceiling during the second lift.
+        world.set_block(1, 3, 0, 13_331);
+        assert_eq!(
+            stance_clearance(&world, [f64::from(low.eye[0]), 1.5, f64::from(low.eye[2])], PlayerStance::Standing, |_| true),
+            StanceClearance::Fits,
+        );
+        assert!(try_step_dry_oak_stair(&world, low.eye, delta, |_| true).is_none());
+        world.set_block(1, 3, 0, crate::world::AIR);
+        let second = try_step_dry_oak_stair(&world, low.eye, delta, |_| true).unwrap();
+        assert!((second.eye[1] - (2.0 + EYE_HEIGHT)).abs() < 0.00001);
+        assert!(second.eye[0] > baseline.eye[0] + 0.01);
+        assert!(!second.horizontal_collision && !second.blocked_by_unknown && !second.invalid);
+        assert!(try_step_half_block(&world, low.eye, delta, |_| true).is_none());
+        assert!(try_step_dry_oak_stair(&world, second.eye, delta, |_| true).is_none());
+        let plateau = move_horizontal_loaded(&world, second.eye, [1.0, 0.0], |_| true);
+        assert!(!plateau.horizontal_collision);
+        assert_eq!(plateau.eye[1], second.eye[1]);
+    }
+
+    #[test]
+    fn opt_in_stair_step_handles_true_north_motion_and_negative_integer_top_support() {
+        let mut world = World::default();
+        for z in -4..=0 {
+            for x in -3..=-1 {
+                world.set_block(x, -3, z, STEP_STONE);
+            }
+        }
+        world.set_block(-2, -2, -3, 3918); // north bottom
+        let eye = [-1.5, -2.0 + EYE_HEIGHT, -1.65];
+        let north = [0.0, -0.2];
+        let low = try_step_dry_oak_stair(&world, eye, north, |_| true).unwrap();
+        assert!((low.eye[1] - (-1.5 + EYE_HEIGHT)).abs() < 0.00001);
+        let along = move_horizontal_loaded(&world, low.eye, north, |_| true);
+        assert!(!along.horizontal_collision);
+        let up = try_step_dry_oak_stair(&world, along.eye, north, |_| true).unwrap();
+        assert!((up.eye[1] - (-1.0 + EYE_HEIGHT)).abs() < 0.00001);
+        assert!((up.eye[2] - -2.25).abs() < 0.00001);
+        assert_eq!(up.eye[0], eye[0]);
+        assert_eq!(try_step_dry_oak_stair(&world, along.eye, north, |p| p != [-2, -2, -3]), None);
+    }
+
+    #[test]
+    fn opt_in_stair_step_rejects_wrong_face_diagonal_coverage_airborne_and_unverified_states() {
+        let mut world = step_floor();
+        let east = [0.2, 0.0];
+        let from = [0.65, 1.0 + EYE_HEIGHT, 0.5];
+        world.set_block(1, 1, 0, 3978);
+        let back = [2.35, from[1], 0.5];
+        let side = [1.15, from[1], -0.35];
+        assert!(move_horizontal_loaded(&world, back, [-0.2, 0.0], |_| true).horizontal_collision);
+        assert!(move_horizontal_loaded(&world, side, [0.0, 0.2], |_| true).horizontal_collision);
+        assert!(try_step_dry_oak_stair(&world, back, [-0.2, 0.0], |_| true).is_none());
+        assert!(try_step_dry_oak_stair(&world, side, [0.0, 0.2], |_| true).is_none());
+        assert!(try_step_dry_oak_stair(&world, from, [0.2, 0.05], |_| true).is_none());
+        assert!(try_step_dry_oak_stair(&world, [from[0], from[1] + 0.0625, from[2]], east, |_| true).is_none());
+        for missing in [[0, 0, 0], [0, 3, 0], [1, 1, 0], [1, 3, 0]] {
+            assert!(try_step_dry_oak_stair(&world, from, east, |cell| cell != missing).is_none(), "{missing:?}");
+        }
+        for ceiling in [[0, 3, 0], [1, 3, 0]] {
+            world.set_block(ceiling[0], ceiling[1], ceiling[2], STEP_STONE);
+            assert!(try_step_dry_oak_stair(&world, from, east, |_| true).is_none(), "{ceiling:?}");
+            world.set_block(ceiling[0], ceiling[1], ceiling[2], crate::world::AIR);
+        }
+        for raw in [STEP_STONE, 3968, 3977, 3980, 13_399] {
+            world.set_block(1, 1, 0, raw);
+            assert!(try_step_dry_oak_stair(&world, from, east, |_| true).is_none(), "raw {raw}");
+        }
+        world.set_block(1, 1, 0, crate::terrain_view::UNVERIFIED_STATE_TAG | 3978);
+        assert!(try_step_dry_oak_stair(&world, from, east, |_| true).is_none());
+    }
+
     const STEP_STONE: u32 = crate::terrain_view::PreviewMaterial::Stone as u32;
 
     fn step_floor() -> World {
