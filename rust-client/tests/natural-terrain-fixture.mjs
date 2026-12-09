@@ -97,6 +97,24 @@ try {
   browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
   const page = await browser.newPage({ viewport: { width: 780, height: 480 } });
   page.on('pageerror', error => errors.push(error.message));
+  if (ore) await page.addInitScript(() => {
+    const trackedWrites = new Set(['data-terrain-revision', 'data-terrain-mesh-builds',
+      'data-entity-render-x', 'data-entities', 'data-entity-lead-x', 'data-vertices']);
+    let counts = { stableWrites: 0, frameWrites: 0, bundleReads: 0 };
+    const get = Element.prototype.getAttribute;
+    const set = Element.prototype.setAttribute;
+    Element.prototype.getAttribute = function (name) {
+      if (this.id === 'game' && name === 'data-bundle-open') ++counts.bundleReads;
+      return get.call(this, name);
+    };
+    Element.prototype.setAttribute = function (name, value) {
+      if (this.id === 'game' && trackedWrites.has(name)) ++counts.stableWrites;
+      if (this.id === 'game' && name === 'data-frame') ++counts.frameWrites;
+      return set.call(this, name, value);
+    };
+    globalThis.resetDomCalls = () => { counts = { stableWrites: 0, frameWrites: 0, bundleReads: 0 }; };
+    globalThis.readDomCalls = () => ({ ...counts });
+  });
   const origin = `http://${host}:${site.address().port}`;
   await page.goto(origin);
   await page.evaluate(async ({ endpoint, username }) => {
@@ -145,7 +163,15 @@ try {
   const before = await screenshot();
   assertMaterialPixels(before);
   const obstructed = pose => pose.collided && pose.onGround && pose.z >= 8.29 && pose.z < 8.65;
+  if (ore) await page.evaluate(() => resetDomCalls());
   await walk(obstructed, 'loaded solid wall did not collide');
+  if (ore) {
+    const calls = await page.evaluate(() => readDomCalls());
+    assert.ok(calls.frameWrites >= 3, 'camera movement did not submit enough frames to measure DOM writes');
+    assert.equal(calls.stableWrites, 0, 'camera-only draws must not rewrite unchanged scene diagnostics');
+    assert.equal(calls.bundleReads, 0, 'live RAF must not read an unchanged DOM bundle attribute');
+    console.log('Stable scene DOM operation count over camera-only frames:', calls);
+  }
   await center();
   await remesh(peer.clearCenter);
   const hole = await screenshot();
