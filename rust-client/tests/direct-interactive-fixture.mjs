@@ -10,6 +10,7 @@ import {
 import { fixtureSlabChunk, slabFixture } from './slab-terrain-peer.mjs';
 import { createMenuSwapPeer } from './menu-swap-peer.mjs';
 import { blockPlacementPath, createBlockPlacementPeer } from './block-placement-peer.mjs';
+import { craftPreviewPath, createCraftPreviewPeer } from './craft-preview-peer.mjs';
 import { createJumpTerrainPeer } from './jump-terrain-peer.mjs';
 import { fixturePlaceholderChunk, placeholderBlock, placeholderNeighbor, replacePlaceholderWithAir } from './placeholder-terrain-peer.mjs';
 
@@ -31,7 +32,7 @@ const server = http.createServer(async ({ url }, res) => {
 const wsServer = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 const errors = [];
 const sessions = new Map();
-const routes = new Set(['/first', '/reconnect', '/early-close', '/slabs', '/inventory', '/gpu-fallback', '/gpu-handoff', '/jump', '/jump-ceiling', '/placeholder', blockPlacementPath]);
+const routes = new Set(['/first', '/reconnect', '/early-close', '/slabs', '/inventory', '/gpu-fallback', '/gpu-handoff', '/jump', '/jump-ceiling', '/placeholder', blockPlacementPath, craftPreviewPath, '/craft-rejected']);
 server.on('upgrade', (req, socket, head) => {
   if (!routes.has(req.url) || req.headers.origin !== 'http://127.0.0.1:' + server.address().port) {
     socket.destroy();
@@ -77,7 +78,8 @@ wsServer.on('connection', (socket, { url }) => {
     };
   }
   if (url === '/placeholder') options.column = fixturePlaceholderChunk;
-  const peer = url === blockPlacementPath ? createBlockPlacementPeer(options) :
+  const peer = url === craftPreviewPath || url === '/craft-rejected' ? createCraftPreviewPeer(options) :
+    url === blockPlacementPath ? createBlockPlacementPeer(options) :
     url === '/inventory' ? createMenuSwapPeer(options) :
     (url === '/jump' || url === '/jump-ceiling') ? createJumpTerrainPeer({ ...options, ceiling: url === '/jump-ceiling' }) :
     createDirectInteractivePeer(options);
@@ -120,7 +122,9 @@ async function open(route, page = null) {
     const mod = await import(jsPath);
     await mod.default();
     let start = () => mod.probe_eagler_local_interactive(url, username);
-    if (route === '/block-placement') {
+    if (route === '/craft-preview' || route === '/craft-rejected') {
+      start = () => mod.probe_eagler_local_craft(url, username);
+    } else if (route === '/block-placement') {
       start = () => mod.probe_eagler_local_placement(url, username);
     } else if (route === '/inventory') {
       start = () => mod.probe_eagler_local_inventory(url, username);
@@ -487,8 +491,56 @@ try {
   placing.socket.close(1000, 'placement fixture complete');
   assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
   await eventually(() => placing.peer.closed?.code === 1000);
+
+  for (const route of [craftPreviewPath, '/craft-rejected']) {
+    await open(route, page);
+    await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
+      null, { timeout: 4000 });
+    const craft = sessions.get(route);
+    await eventually(() => craft.peer.chunkAcks === 1 && craft.peer.keepAliveReplies === 1);
+    const fill = page.locator('#fixture-craft-request');
+    const output = page.locator('#fixture-craft-result');
+    async function craftState(state) {
+      await page.waitForFunction(state => document.querySelector('#fixture-craft')?.dataset.state === state,
+        state, { timeout: 4000 });
+    }
+    await craftState('waiting');
+    assert.ok(await fill.isDisabled());
+    craft.peer.offerCraftingTable();
+    await craftState('ready');
+    await fill.dispatchEvent('click');
+    assert.equal(craft.peer.requests, 0);
+    await fill.click();
+    await eventually(() => craft.peer.requests === 1 && craft.peer.pendingPreview);
+    await craftState('pending');
+    assert.ok(await fill.isDisabled() && await output.isHidden());
+    assert.equal(craft.peer.authority.revision, 1);
+    assert.deepEqual(craft.peer.lastRequest, Buffer.from([0x27, 2, 7, 0]));
+    await fill.dispatchEvent('click');
+    assert.equal(craft.peer.requests, 1);
+    if (route === craftPreviewPath) {
+      craft.peer.applyFullCraftPreview();
+      await craftState('confirmed');
+      assert.match(await output.textContent(), /item #63 × 4/);
+    } else {
+      craft.peer.rejectPreview();
+      await craftState('unavailable');
+      assert.ok(await output.isHidden());
+    }
+    assert.ok(await fill.isDisabled());
+    craft.peer.closeCraftingTable();
+    await craftState('closed');
+    assert.ok(await output.isHidden());
+    await canvas.focus();
+    await page.keyboard.down('w');
+    try { await eventually(() => craft.peer.movement.length > 0); }
+    finally { await page.keyboard.up('w'); }
+    craft.socket.close(1000, 'crafting fixture complete');
+    assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
+    await eventually(() => craft.peer.closed?.code === 1000);
+  }
   assert.deepEqual(errors, []);
-  console.log('Chromium/WASM ' + (webgpu ? 'WebGPU' : 'WebGL2') + ': sustained direct EaglerX, dynamic terrain, inventory, jump/ceiling, authoritative placement, placeholder terrain and fallback; WebGPU callback handoff checked separately.');
+  console.log('Chromium/WASM ' + (webgpu ? 'WebGPU' : 'WebGL2') + ': sustained direct EaglerX, dynamic terrain, inventory, jump/ceiling, authoritative placement and recipe fill, placeholder terrain and fallback; WebGPU callback handoff checked separately.');
 } finally {
   await browser?.close();
   for (const client of wsServer.clients) client.terminate();
