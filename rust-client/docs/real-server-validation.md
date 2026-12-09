@@ -925,3 +925,34 @@ and inventory, and the client sent no other gameplay writes.
 These were trusted Chromium input events in an Android-like viewport,
 not a physical phone or tablet test. The browser-to-adapter Leave
 closed normally; upstream normal termination was not asserted.
+
+## One same-socket Creative break and replacement
+
+The separate Creative Round Trip page is a disposable loopback
+operator. It accepts no target address or profile from the page.
+Ordinary Local Preview and Local Play remain read-only. The operator
+permits one trusted break and one trusted replacement at the same
+fixture coordinate, only after the required movement and rendered
+world states. The exact acknowledgement and a newer matching block
+update are both required for each edit. A current draw is required
+before moving to the next phase. Missing, out-of-phase, or stale
+proof cannot report successful gameplay.
+
+On one owned Eaglercraft Direct session through the pinned private
+proxy to the independent native server, Chromium first collided with
+the closed wall. A trusted click broke the exact stone. The browser
+saw acknowledgement 1 and rendered the server's AIR update. A fresh
+walk crossed the opening and returned. A trusted right-click on the
+exact floor support placed the stone. Acknowledgement 2 and the
+server's STONE update restored the rendered wall, and another
+fresh walk stopped at it. Same-camera screenshot pairs changed at
+both edits. Scripted and out-of-phase clicks sent no actions. The
+only optional action packets were dig, swing, place, and swing.
+
+The native server independently verified only that cell changed
+after the break and that every expected terrain cell was restored
+after replacement. The selected stack, inventory and cursor were
+unchanged. Signed keepalives matched before and after. The gameplay
+proof was collected before deliberately disposing the operator.
+This was not a normal upstream-close proof, nor general Creative
+editing, Survival, or broad server compatibility.
