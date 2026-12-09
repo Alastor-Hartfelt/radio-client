@@ -7,3 +7,4 @@ mkdir -p site/pkg
 wasm-bindgen --target web --out-dir site/pkg target/wasm32-unknown-unknown/release/radio_rust_web.wasm
 cp index.html webgpu.js site/
 cp local-play.html local-play.js site/
+cp local-craft.html local-craft.js site/
