@@ -99,3 +99,5 @@ pub mod play_bundle;
 pub mod player_status;
 
 pub mod sound_registry;
+
+pub mod world_sounds;
