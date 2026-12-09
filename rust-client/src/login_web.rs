@@ -38,6 +38,7 @@ use crate::{
     player_status::GameMode,
     player_input_wire::PlayerInput,
     protocol::MAX_FRAME_BYTES,
+    sandbox_surface::{self, SandboxSurface},
     scene_revisions::{SceneLayer, SceneRevisions},
     terrain_cache::TerrainCache,
     terrain_view::ProjectionPolicy,
@@ -382,6 +383,7 @@ impl LiveProbe {
                 readonly_observer_drawn_at: None,
                 craft_lifetime_drawn_scene: None,
                 creative_roundtrip: None,
+                sandbox: None,
                 mining_hand: None,
                 mining_attempt_interrupted: false,
                 mining_continuation: false,
@@ -482,6 +484,7 @@ impl Probe {
                 display.readonly_observer_drawn_at = None;
                 display.craft_lifetime_drawn_scene = None;
                 if let Some(scope) = display.creative_roundtrip.as_mut() { scope.retire(); }
+                if let Some(scope) = display.sandbox.as_mut() { scope.invalidate(); }
                 display.creative_break_open_ready = false;
                 display.creative_break_open_drawn = false;
                 if let Some(hurt) = display.hurt_flash.as_mut() {
@@ -536,7 +539,9 @@ impl Probe {
             Ok(()) => {
                 let _ = self.resolve.call1(
                     &JsValue::UNDEFINED,
-                    &JsValue::from_str(if self.direct_preview_leaving.is_some() {
+                    &JsValue::from_str(if self.live.as_ref().is_some_and(|live| live.terrain.borrow().sandbox.is_some()) {
+                        "Direct local sandbox left"
+                    } else if self.direct_preview_leaving.is_some() {
                         DIRECT_PREVIEW_LEFT
                     } else if self.direct_observation.is_some() {
                         DIRECT_OBSERVATION_COMPLETE
@@ -637,6 +642,46 @@ impl Probe {
             .and_then(|()| self.socket.close_with_code(1000))
         {
             self.settle(Err(error));
+        }
+        true
+    }
+
+    fn sandbox_now(&self) -> Option<u64> {
+        let now = self.window.performance()?.now();
+        (now.is_finite() && now >= 0.0 && now < u64::MAX as f64).then_some(now.floor() as u64)
+    }
+
+    fn leave_sandbox(&mut self, owner: &Weak<RefCell<Self>>, event: Event) -> bool {
+        if self.done || !event.is_trusted() || event.type_() != "click"
+            || self.socket.ready_state() != WebSocket::OPEN
+            || !self.window.document().and_then(|doc| doc.get_element_by_id("local-leave"))
+                .is_some_and(|button| event.current_target().is_some_and(|target|
+                    js_sys::Object::is(button.as_ref(), target.as_ref())))
+        {
+            return false;
+        }
+        {
+            let Some(live) = self.live.as_ref() else { return false; };
+            let mut terrain = live.terrain.borrow_mut();
+            let Some(scope) = terrain.sandbox.as_mut().filter(|scope| !scope.closing()) else {
+                return false;
+            };
+            scope.begin_close();
+        }
+        let owner = owner.clone();
+        let timeout = Closure::once_into_js(move || {
+            if let Some(probe) = owner.upgrade() {
+                probe.borrow_mut().settle(Err(JsValue::from_str("Local Creative sandbox Leave was not acknowledged")));
+            }
+        });
+        match self.window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            timeout.unchecked_ref(), DIRECT_CLOSE_GRACE_MS,
+        ) {
+            Ok(handle) => {
+                if let Some(old) = self.timer.replace(handle) { self.window.clear_timeout_with_handle(old); }
+                if let Err(error) = self.socket.close_with_code(1000) { self.settle(Err(error)); }
+            }
+            Err(error) => self.settle(Err(error)),
         }
         true
     }
@@ -854,6 +899,17 @@ impl Probe {
                 || !(7.45..11.55).contains(&z)
             { return Ok(()); }
         }
+        if let Some(ready) = self.live.as_ref().and_then(|live| {
+            let world = live.terrain.borrow();
+            world.sandbox.as_ref().map(|scope| scope.motion_ready()
+                && world.connected && world.motion_anchor_ready && !world.bundle_open && world.correction.is_none())
+        }) {
+            if !ready || !trusted_directional_attempt || !on_ground
+                || !sandbox_surface::canonical_ground_camera(camera)
+            {
+                return Ok(());
+            }
+        }
         if let Some((view, serial)) = self.live.as_ref().and_then(|live| {
             let world = live.terrain.borrow();
             let scope = world.creative_roundtrip.as_ref()?;
@@ -941,6 +997,7 @@ impl Probe {
         if sent_or_queued_motion {
             if let Some(live) = self.live.as_ref() {
                 let mut world = live.terrain.borrow_mut();
+                if let Some(scope) = world.sandbox.as_mut() { scope.last_sent = Some(camera); }
                 if let Some(scope) = world.creative_roundtrip.as_mut() {
                     if let (Some(view), Some((_,serial)), Some(trial)) =
                         (scope.view, scope.input(), scope.trial.as_mut())
@@ -1067,7 +1124,70 @@ impl Probe {
         Ok(())
     }
 
+    fn send_sandbox_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+        let ActionTarget::Block(hit) = target else { return Ok(()); };
+        if self.done || !matches!(self.transport, Transport::Direct)
+            || self.socket.ready_state() != WebSocket::OPEN || !self.engine.session().sandbox_creative_ready()
+        {
+            return Ok(());
+        }
+        let Some(now) = self.sandbox_now() else { return Err(JsValue::from_str("Missing Sandbox monotonic clock")); };
+        let Some(live) = self.live.as_ref() else { return Ok(()); };
+        if !live.started || !live.renderer.as_ref().is_some_and(LiveFixtureHandle::is_active) {
+            return Ok(());
+        }
+        let terrain = live.terrain.clone();
+        let (queued, flush_pose) = {
+            let mut world = terrain.borrow_mut();
+            if !world.connected || !world.motion_anchor_ready || world.bundle_open || world.correction.is_some() {
+                return Ok(());
+            }
+            let Some(scope) = world.sandbox.as_mut().filter(|scope| scope.motion_ready()) else {
+                return Ok(());
+            };
+            let Some(queued) = scope.take_click() else { return Ok(()); };
+            if queued.hit != hit || !matches!((queued.action, command),
+                (FixtureAction::Break, FixtureAction::Break) | (FixtureAction::Use, FixtureAction::Use))
+                || !sandbox_surface::canonical_ground_camera(queued.camera)
+            {
+                scope.invalidate();
+                return Ok(());
+            }
+            let flush = !scope.last_sent.is_some_and(|sent| sandbox_surface::same_camera(sent, queued.camera));
+            (queued, flush)
+        };
+        let Some((sequence, action_bytes)) = self.engine.session_mut()
+            .encode_sandbox_creative(Self::block_action_hit(hit), matches!(command, FixtureAction::Break))
+            .map_err(|_| JsValue::from_str("Cannot encode the sandbox action"))?
+        else { return Ok(()); };
+        if !terrain.borrow_mut().sandbox.as_mut().is_some_and(|scope|
+            scope.bind_sequence(queued.permit, sequence, now))
+        {
+            return Err(JsValue::from_str("Sandbox action authority expired before sending"));
+        }
+        // If an actual drawn aim changed within the ordinary throttle, order
+        // its grounded pose before the separately admitted action.
+        if flush_pose {
+            let camera = queued.camera;
+            let motion = Movement {
+                change: MovementChange::PositionRotation([
+                    f64::from(camera.position[0]), f64::from(camera.position[1] - EYE_HEIGHT),
+                    f64::from(camera.position[2]),
+                ], Rotation { yaw: camera.yaw.to_degrees()-180.0, pitch: -camera.pitch.to_degrees() }),
+                on_ground: true, horizontal_collision: false,
+            };
+            let bytes = self.engine.session_mut().encode_and_record_movement(motion)
+                .map_err(|_| JsValue::from_str("Cannot encode the drawn sandbox pose"))?;
+            self.send_local_motion_frame(bytes)?;
+            if let Some(scope) = terrain.borrow_mut().sandbox.as_mut() { scope.last_sent = Some(camera); }
+        }
+        self.send_session_frames(&action_bytes)
+    }
+
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+        if self.live.as_ref().is_some_and(|live| live.terrain.borrow().sandbox.is_some()) {
+            return self.send_sandbox_action(target, command);
+        }
         if self.live.as_ref().is_some_and(|live| live.terrain.borrow().creative_roundtrip.is_some()) {
             return self.send_creative_roundtrip_action(target, command);
         }
@@ -1572,6 +1692,11 @@ impl Probe {
             flush_wisp(&self.socket, stream, outbox)
         } else {
             self.send_session_frames(&bytes)?;
+            if let Some(live) = self.live.as_ref() {
+                let mut world = live.terrain.borrow_mut();
+                let epoch = world.motion_epoch;
+                if let Some(scope) = world.sandbox.as_mut() { scope.mark_loaded(epoch); }
+            }
             if let Some(live) = self.live.as_ref().filter(|live|
                 live.survival_stone_trial.as_ref().is_some_and(|trial| trial.dirt)) {
                 let mut world = live.terrain.borrow_mut();
@@ -1816,11 +1941,28 @@ impl Probe {
     }
 
     fn update_live(&mut self, probe: &Weak<RefCell<Self>>) -> Result<(), JsValue> {
+        let sandbox_time = self.sandbox_now();
         let Some(live) = self.live.as_mut() else {
             return Ok(());
         };
         Self::sync_readonly_inventory(&self.window, self.engine.session(), live)?;
         let updates = self.engine.session_mut().take_scene_updates();
+        let sandbox_native = live.terrain.borrow().sandbox.as_ref().and_then(|_| {
+            let now = sandbox_time?;
+            let session = self.engine.session();
+            let invalid_world = session.play_entry().is_some_and(|entry|
+                entry.dimension != "minecraft:overworld");
+            let replacement = invalid_world || updates.iter().any(|change| match change {
+                SceneUpdate::Reset | SceneUpdate::Unload([0, 0]) => true,
+                SceneUpdate::Column(column, _) => column.column == [0, 0],
+                _ => false,
+            });
+            let blocks = updates.iter().filter_map(|u| match u {
+                SceneUpdate::Blocks(changes) => Some(changes), _ => None,
+            }).flatten().take(4097).map(|b| ([b.x, b.y, b.z], b.state_id)).collect::<Vec<_>>();
+            Some((now, session.sandbox_raw_plot().cloned(), session.sandbox_creative_ready(), replacement,
+                blocks, session.sandbox_creative_ack()))
+        });
         let roundtrip_mutations = live.terrain.borrow().creative_roundtrip.as_ref().and_then(|scope| {
             scope.trial.as_ref()?;
             let mut blocks = updates.iter().filter_map(|u| match u {
@@ -2241,6 +2383,16 @@ impl Probe {
         {
             let mut world = live.terrain.borrow_mut();
             world.motion_anchor_ready = true;
+            let sandbox_view = crate::sandbox_action::View {
+                epoch: world.motion_epoch, pose_revision: revision, terrain_revision: world.scene_stamp.terrain,
+            };
+            if !world.bundle_open {
+                if let (Some(scope), Some((now, raw, hand, replacement, blocks, ack))) =
+                    (world.sandbox.as_mut(), sandbox_native)
+                {
+                    scope.commit_native_view(sandbox_view, raw, hand, replacement, &blocks, ack, now);
+                }
+            }
             if world.creative_roundtrip.is_some() {
                 let view = browser::creative_roundtrip_view(&world, revision);
                 if let Some(scope) = world.creative_roundtrip.as_mut() {
@@ -2573,6 +2725,11 @@ impl Probe {
         if self.direct_observation.as_ref().is_some_and(DirectObservationProof::is_closing)
             || self.direct_preview_leaving == Some(true) {
             return Err(JsValue::from_str("Direct operator received data during close"));
+        }
+        if self.live.as_ref().is_some_and(|live|
+            live.terrain.borrow().sandbox.as_ref().is_some_and(SandboxSurface::closing))
+        {
+            return Ok(false);
         }
         if !self.opened {
             return Err(JsValue::from_str("login fixture sent data before opening"));
@@ -3435,6 +3592,7 @@ pub fn probe_eagler_local_placeholder_terrain(
 thread_local! {
     static USED_CREATIVE_ROUNDTRIP_DOCUMENT: Cell<bool> = const { Cell::new(false) };
     static USED_SURVIVAL_DIRT_DOCUMENT: Cell<bool> = const { Cell::new(false) };
+    static USED_SANDBOX_DOCUMENT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// One fixed numeric same-origin owned operator. No target, account, options
@@ -3480,8 +3638,28 @@ pub fn probe_eagler_local_survival_dirt() -> Result<Object, JsValue> {
     Ok(output)
 }
 
+#[wasm_bindgen]
+pub fn probe_eagler_local_sandbox() -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Local sandbox requires its exact numeric loopback page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let url = crate::loopback_fixture::sandbox_target_from_href(&href).ok_or_else(invalid)?;
+    if USED_SANDBOX_DOCUMENT.with(|used| used.replace(true)) {
+        return Err(JsValue::from_str("Local sandbox allows one Join per document"));
+    }
+    let output = Object::new();
+    let done = local_direct_live(&url, "RadioFixture", DirectFixtureOptions {
+        sandbox_operator: Some(output.clone()), jump_probe: true, ..Default::default()
+    })?;
+    Reflect::set(&output, &JsValue::from_str("done"), &done)?;
+    Ok(output)
+}
+
 #[derive(Default)]
 struct DirectFixtureOptions {
+    sandbox_operator: Option<Object>,
     creative_roundtrip: bool,
     creative_trial: bool,
     creative_place: bool,
@@ -3563,6 +3741,17 @@ fn local_direct_live_impl(
             .map_err(|_| JsValue::from_str("could not arm fixture pickup"))?;
     }
     let local_preview_inventory = preview.is_some();
+    if options.sandbox_operator.is_some() {
+        if preview.is_some() || observation.is_some() || options.gpu.is_some()
+            || options.creative_roundtrip || options.creative_trial || options.creative_place
+            || options.survival_stone || options.survival_dirt || options.mining_probe
+            || options.craft_probe || options.door_probe || options.touch_probe
+        {
+            return Err(JsValue::from_str("Local sandbox cannot share other fixture scopes"));
+        }
+        session.session_mut().arm_sandbox_creative()
+            .map_err(|_| JsValue::from_str("Could not arm the disposable Creative sandbox"))?;
+    }
     if local_preview_inventory {
         session.session_mut().arm_local_preview_inventory()
             .map_err(|_| JsValue::from_str("could not arm optional read-only preview inventory"))?;
@@ -3665,6 +3854,11 @@ fn local_direct_live_impl(
     }
     let socket = WebSocket::new(url)?;
     socket.set_binary_type(BinaryType::Arraybuffer);
+    if options.sandbox_operator.is_some() {
+        let now = window.performance().map(|clock| clock.now()).filter(|n| n.is_finite() && *n >= 0.0)
+            .ok_or_else(|| JsValue::from_str("Local sandbox requires a monotonic clock"))?;
+        live.terrain.borrow_mut().sandbox = Some(SandboxSurface::new(now.floor() as u64));
+    }
     start_probe(
         socket,
         window,
@@ -3678,6 +3872,7 @@ fn local_direct_live_impl(
         options.abort_signal,
         preview,
         options.dirt_operator,
+        options.sandbox_operator,
     )
 }
 
@@ -3748,6 +3943,7 @@ fn local_login_impl(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -3768,6 +3964,7 @@ fn start_probe(
     abort_signal: Option<AbortSignal>,
     preview: Option<Object>,
     dirt_operator: Option<Object>,
+    sandbox_operator: Option<Object>,
 ) -> Result<Promise, JsValue> {
     let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
@@ -3788,7 +3985,8 @@ fn start_probe(
         let observation_minimum_ms = observation.as_ref().map(|(_, ms)| *ms);
         let creative_roundtrip = live.as_ref().is_some_and(|live| live.terrain.borrow().creative_roundtrip.is_some());
         let timeout_ms = observation_minimum_ms.map_or(
-            if creative_roundtrip { 60_000 }
+            if sandbox_operator.is_some() { crate::sandbox_action::SESSION_MS as i32 }
+            else if creative_roundtrip { 60_000 }
             else if dirt_lease.is_some() { dirt_lease::SETUP_MS }
             else if craft_lifetime.is_some() { craft_lifetime::INITIAL_MS }
             else if interactive { 15_000 } else { DEADLINE_MS },
@@ -3878,6 +4076,17 @@ fn start_probe(
             }
         }
 
+        if let Some(output) = sandbox_operator.as_ref() {
+            let weak = Rc::downgrade(&probe);
+            let leave = Closure::<dyn FnMut(Event) -> bool>::new(move |event| {
+                weak.upgrade().is_some_and(|probe| probe.try_borrow_mut().is_ok_and(|mut state|
+                    state.leave_sandbox(&weak, event)))
+            }).into_js_value();
+            if !matches!(Reflect::set(output, &JsValue::from_str("leave"), &leave), Ok(true)) {
+                probe.borrow_mut().settle(Err(JsValue::from_str("Could not mount Local sandbox Leave")));
+                return;
+            }
+        }
         if let Some(output) = dirt_operator.as_ref() {
             let weak = Rc::downgrade(&probe);
             let leave = Closure::<dyn FnMut(Event) -> bool>::new(move |event| {
@@ -3926,6 +4135,21 @@ fn start_probe(
         let closed = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
             let mut state = state.borrow_mut();
             if state.done {
+                return;
+            }
+            let sandbox_close = state.live.as_ref().and_then(|live|
+                live.terrain.borrow().sandbox.as_ref().map(SandboxSurface::closing));
+            if let Some(requested) = sandbox_close {
+                let result = if requested && event.was_clean() && event.code() == 1000 {
+                    match &mut state.engine {
+                        Engine::Direct(direct) => direct.finish_play_input().map_err(|_|
+                            JsValue::from_str("Incomplete Local sandbox stream")),
+                        _ => Err(JsValue::from_str("Missing Local sandbox stream")),
+                    }
+                } else {
+                    Err(JsValue::from_str("Local sandbox closed without acknowledged operator Leave"))
+                };
+                state.settle(result);
                 return;
             }
             if let Some(lease) = state.dirt_lease.as_ref() {
@@ -4065,6 +4289,10 @@ fn start_probe(
         let timeout = Closure::wrap(Box::new(move || {
             let mut current = state.borrow_mut();
             if current.done {
+                return;
+            }
+            if current.live.as_ref().is_some_and(|live| live.terrain.borrow().sandbox.is_some()) {
+                current.settle(Err(JsValue::from_str("Local Sandbox time limit reached")));
                 return;
             }
             if let Some(lease) = current.dirt_lease.as_ref() {

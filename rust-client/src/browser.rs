@@ -837,9 +837,271 @@ impl Drop for DiagnosticNodes {
     }
 }
 
+
+#[derive(Clone, Copy)]
+struct SandboxDraw {
+    camera: Camera,
+    epoch: u64,
+    scene: SceneRevisions,
+}
+
+impl SandboxDraw {
+    fn matches(self, other: Self) -> bool {
+        self.epoch == other.epoch && self.scene == other.scene
+            && crate::sandbox_surface::same_camera(self.camera, other.camera)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SandboxGesture {
+    id: i32,
+    button: i16,
+    start: [i32; 2],
+    previous: [i32; 2],
+    started_ms: f64,
+    draw: SandboxDraw,
+}
+
+#[derive(Default)]
+struct SandboxControls {
+    keys: Input,
+    delta: [f64; 2],
+    contact: Option<SandboxGesture>,
+    click: Option<(FixtureAction, SandboxDraw)>,
+    drawn: Option<SandboxDraw>,
+}
+
+fn sandbox_visible(window: &web_sys::Window, canvas: &HtmlCanvasElement) -> bool {
+    let bounds = canvas.get_bounding_client_rect();
+    let width = window.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let height = window.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    canvas.is_connected() && bounds.width() >= 120.0 && bounds.height() >= 67.0
+        && bounds.left() < width && bounds.top() < height
+        && bounds.right() > 0.0 && bounds.bottom() > 0.0
+}
+
+fn cancel_sandbox_input(
+    canvas: &HtmlCanvasElement,
+    input: &RefCell<SandboxControls>,
+    state: &RefCell<LiveTerrain>,
+) {
+    let pointer = {
+        let mut control = input.borrow_mut();
+        control.keys.clear();
+        control.delta = [0.0; 2];
+        control.click = None;
+        control.drawn = None;
+        control.contact.take().map(|contact| contact.id)
+    };
+    if let Some(id) = pointer.filter(|&id| canvas.has_pointer_capture(id)) {
+        let _ = canvas.release_pointer_capture(id);
+    }
+    if let Some(surface) = state.borrow_mut().sandbox.as_mut() {
+        surface.clear_click();
+    }
+}
+
+fn sandbox_event_ready(
+    window: &web_sys::Window,
+    document: &web_sys::Document,
+    canvas: &HtmlCanvasElement,
+    state: &RefCell<LiveTerrain>,
+    draw: SandboxDraw,
+) -> bool {
+    if !fixture_canvas_active(document, canvas) || !sandbox_visible(window, canvas) {
+        return false;
+    }
+    let world = state.borrow();
+    world.connected && world.motion_anchor_ready && !world.bundle_open
+        && world.correction.is_none() && world.motion_epoch == draw.epoch
+        && world.scene_stamp == draw.scene
+        && world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready())
+}
+
+fn attach_sandbox_controls(
+    window: &web_sys::Window,
+    document: &web_sys::Document,
+    canvas: &HtmlCanvasElement,
+    state: &Rc<RefCell<LiveTerrain>>,
+    listeners: &mut Vec<EventListener>,
+) -> Result<Rc<RefCell<SandboxControls>>, JsValue> {
+    let input = Rc::new(RefCell::new(SandboxControls::default()));
+    for (name, pressed) in [("keydown", true), ("keyup", false)] {
+        let (window, document, target, state, input) =
+            (window.clone(), document.clone(), canvas.clone(), state.clone(), input.clone());
+        listen(listeners, canvas, name, move |event: KeyboardEvent| {
+            let code = event.code();
+            if !event.is_trusted() || !matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
+                return;
+            }
+            if !pressed {
+                input.borrow_mut().keys.key(&code, false);
+                return;
+            }
+            let draw = input.borrow().drawn;
+            if !draw.is_some_and(|draw| sandbox_event_ready(&window, &document, &target, &state, draw)) {
+                cancel_sandbox_input(&target, &input, &state);
+                return;
+            }
+            if event.alt_key() || event.ctrl_key() || event.meta_key() || event.shift_key() {
+                return;
+            }
+            event.prevent_default();
+            if !event.repeat() {
+                let mut control = input.borrow_mut();
+                control.click = None;
+                control.keys.key(&code, true);
+            }
+        })?;
+    }
+    for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture"] {
+        let (window, document, target, state, input) =
+            (window.clone(), document.clone(), canvas.clone(), state.clone(), input.clone());
+        listen(listeners, canvas, name, move |event: PointerEvent| {
+            if !event.is_trusted() || !event.is_primary() || event.pointer_type() != "mouse" {
+                return;
+            }
+            let id = event.pointer_id();
+            let plain = !(event.alt_key() || event.ctrl_key() || event.meta_key() || event.shift_key());
+            let point = [event.client_x(), event.client_y()];
+            let time = event.time_stamp();
+            let arena = || {
+                input.borrow().drawn.is_some_and(|draw|
+                    sandbox_event_ready(&window, &document, &target, &state, draw))
+            };
+            if name == "pointerdown" {
+                if !plain || !time.is_finite()
+                    || !matches!((event.button(), event.buttons()), (0, 1) | (1, 4) | (2, 2))
+                    || input.borrow().contact.is_some() || !arena()
+                {
+                    cancel_sandbox_input(&target, &input, &state);
+                    return;
+                }
+                let draw = input.borrow().drawn;
+                if let (Some(draw), Ok(())) = (draw, target.set_pointer_capture(id)) {
+                    let mut control = input.borrow_mut();
+                    control.click = None;
+                    control.contact = Some(SandboxGesture {
+                        id, button: event.button(), start: point, previous: point, started_ms: time, draw,
+                    });
+                    event.prevent_default(); // In particular, suppress middle-button autoscroll.
+                    event.stop_propagation();
+                }
+                return;
+            }
+            let Some(contact) = input.borrow().contact.filter(|contact| contact.id == id) else { return; };
+            if matches!(name, "pointercancel" | "lostpointercapture") {
+                cancel_sandbox_input(&target, &input, &state);
+                return;
+            }
+            let near = |origin: [i32; 2]| origin[0].abs_diff(point[0]) < 5 && origin[1].abs_diff(point[1]) < 5;
+            let mask = match contact.button { 0 => 1, 1 => 4, _ => 2 };
+            if !plain || !arena() || !target.has_pointer_capture(id)
+                || (if name == "pointermove" { event.buttons() != mask }
+                    else { event.button() != contact.button || event.buttons() != 0 })
+                || (contact.button != 1 && (!near(contact.start)
+                    || !(0.0..=500.0).contains(&(time - contact.started_ms))))
+            {
+                cancel_sandbox_input(&target, &input, &state);
+                return;
+            }
+            let bounds = target.get_bounding_client_rect();
+            if contact.button != 1 && (f64::from(point[0]) < bounds.left() || f64::from(point[0]) > bounds.right()
+                || f64::from(point[1]) < bounds.top() || f64::from(point[1]) > bounds.bottom())
+            {
+                cancel_sandbox_input(&target, &input, &state);
+                return;
+            }
+            let mut control = input.borrow_mut();
+            if name == "pointermove" && contact.button == 1 {
+                for i in 0..2 {
+                    let delta = f64::from(point[i]) - f64::from(contact.previous[i]);
+                    control.delta[i] = (control.delta[i] + delta).clamp(-96.0, 96.0);
+                }
+                if let Some(contact) = &mut control.contact { contact.previous = point; }
+            } else if name == "pointerup" {
+                control.contact = None;
+                // Middle-button movement is view only. A click must remain on
+                // the exact last pose and scene seen when its press began.
+                if contact.button != 1 && control.keys.movement() == [0.0, 0.0]
+                    && control.drawn.is_some_and(|draw| draw.matches(contact.draw))
+                {
+                    let action = if contact.button == 0 { FixtureAction::Break } else { FixtureAction::Use };
+                    control.click = Some((action, contact.draw));
+                }
+                drop(control);
+                let _ = target.release_pointer_capture(id);
+            }
+            event.prevent_default();
+            event.stop_propagation();
+        })?;
+    }
+    for name in ["contextmenu", "auxclick"] {
+        listen(listeners, canvas, name, move |event: Event| {
+            event.prevent_default();
+        })?;
+    }
+    for (target, name) in [
+        (canvas.clone().unchecked_into::<EventTarget>(), "blur"),
+        (window.clone().unchecked_into::<EventTarget>(), "blur"),
+        (window.clone().unchecked_into::<EventTarget>(), "pagehide"),
+        (document.clone().unchecked_into::<EventTarget>(), "visibilitychange"),
+    ] {
+        let (document, canvas, state, input) = (document.clone(), canvas.clone(), state.clone(), input.clone());
+        listen(listeners, &target, name, move |event: Event| {
+            if event.is_trusted() && (name != "visibilitychange" || document.hidden()) {
+                cancel_sandbox_input(&canvas, &input, &state);
+            }
+        })?;
+    }
+    Ok(input)
+}
+
+fn sandbox_hit(world: &LiveTerrain, command: FixtureAction, camera: Camera) -> Option<Hit> {
+    use crate::block_registry::{AIR, STONE};
+    let scope = world.sandbox.as_ref()?;
+    let ActionTarget::Block(hit) = aim_target(world, camera)? else { return None; };
+    if !hit.distance.is_finite() || hit.distance <= 0.0 || hit.distance > 4.5
+        || scope.raw_at(hit.block) != Some(STONE)
+    {
+        return None;
+    }
+    // A clear-looking projected fallback isn't authoritative line of sight.
+    let from = camera.position.map(|axis| axis.floor() as i32);
+    for cx in from[0].min(hit.block[0]).div_euclid(16)..=from[0].max(hit.block[0]).div_euclid(16) {
+        for cz in from[2].min(hit.block[2]).div_euclid(16)..=from[2].max(hit.block[2]).div_euclid(16) {
+            if !resident_cell(&world.cache, [cx * 16, from[1], cz * 16])
+                || !resident_cell(&world.cache, [cx * 16, hit.block[1], cz * 16])
+            {
+                return None;
+            }
+        }
+    }
+    match command {
+        FixtureAction::Break => crate::sandbox_action::in_plot(hit.block).then_some(hit),
+        FixtureAction::Use => {
+            if hit.face != voxel_target::Face::Up || !scope.has_stone() { return None; }
+            let [x, y, z] = hit.block;
+            let destination = [x, y.checked_add(1)?, z];
+            if !crate::sandbox_action::in_plot(destination) || scope.raw_at(destination) != Some(AIR) {
+                return None;
+            }
+            let result = preflight_placement(
+                &world.cache, world.layout?,
+                BlockHit { position: BlockPosition { x, y, z }, face: BlockFace::Up,
+                    cursor: hit.cursor, inside_block: false, world_border: false },
+                Some(crate::inventory_wire::ItemStack { item_id: crate::fixture_placement::STONE_ITEM_ID, count: 1 }),
+                camera.position,
+            ).ok()?;
+            ([result.target.x, result.target.y, result.target.z] == destination).then_some(hit)
+        }
+    }
+}
+
 struct FixtureResources {
     canvas: HtmlCanvasElement,
     controls: Rc<RefCell<Controls>>,
+    sandbox: Option<(Rc<RefCell<LiveTerrain>>, Rc<RefCell<SandboxControls>>)>,
     mouse_look: Option<Rc<PreviewLook>>,
     preview_jump_diagnostics: Option<(&'static str, &'static str)>,
     audio: Option<(Element, Rc<RefCell<PreviewAudio>>)>,
@@ -1089,6 +1351,12 @@ fn retire_fixture(owner: &Rc<()>) {
     retired.listeners.clear();
     drop(retired.touch.take());
     let fixture = retired.fixture.take().unwrap();
+    if let Some((state, input)) = fixture.sandbox.as_ref() {
+        cancel_sandbox_input(&fixture.canvas, input, state);
+        let _ = fixture.canvas.set_attribute("data-sandbox-input-ready", "false");
+        let _ = fixture.canvas.set_attribute("data-sandbox-state", "retired");
+        let _ = fixture.canvas.set_attribute("data-sandbox-action-state", "retired");
+    }
     if let Some(panel) = fixture.presence.as_ref() { panel.borrow_mut().retire(); }
     if let Some(panel) = fixture.dimension_panel.as_ref() { panel.borrow_mut().set(None); }
     if let Some(panel) = fixture.vitals_panel.as_ref() { panel.borrow_mut().set(Vitals::default()); }
@@ -1176,6 +1444,7 @@ pub(crate) struct LiveTerrain {
     pub(crate) readonly_observer_drawn_at: Option<(u64, f64)>,
     pub(crate) craft_lifetime_drawn_scene: Option<(u64, SceneRevisions)>,
     pub(crate) creative_roundtrip: Option<creative_roundtrip::Surface>,
+    pub(crate) sandbox: Option<crate::sandbox_surface::SandboxSurface>,
 }
 
 #[path = "browser_roundtrip.rs"]
@@ -1781,15 +2050,30 @@ fn start(
         TerrainPreview::Live { state, .. } if state.borrow().creative_roundtrip.is_some() => Some(state.clone()),
         _ => None,
     });
-    if let Some(state) = roundtrip.as_ref() {
-        roundtrip_browser::attach(&window, &canvas, &controls, state, &mut listeners)?;
-    } else {
-        attach_controls(
-            &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
-            door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer,
-            desktop_preview_jump, scoped_survival_hotbar, scoped_survival_stone, scoped_survival_dirt, input_intent.clone(), &mut listeners,
-        )?;
+    let sandbox_state = preview.as_ref().and_then(|preview| match &preview.source {
+        TerrainPreview::Live { state, .. } if state.borrow().sandbox.is_some() => Some(state.clone()),
+        _ => None,
+    });
+    if sandbox_state.is_some() && (live_owner.is_none() || !jump_enabled || roundtrip.is_some()
+        || readonly_direct_observer || preview_look_kind.is_some() || touch_enabled || mining_enabled
+        || intent_enabled || aimed_use_only || creative_break_fixture || scoped_survival_stone)
+    {
+        return Err(err("Invalid local Sandbox input configuration."));
     }
+    let sandbox = if let Some(state) = sandbox_state {
+        Some((state.clone(), attach_sandbox_controls(&window, &document, &canvas, &state, &mut listeners)?))
+    } else {
+        if let Some(state) = roundtrip.as_ref() {
+            roundtrip_browser::attach(&window, &canvas, &controls, state, &mut listeners)?;
+        } else {
+            attach_controls(
+                &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
+                door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer,
+                desktop_preview_jump, scoped_survival_hotbar, scoped_survival_stone, scoped_survival_dirt, input_intent.clone(), &mut listeners,
+            )?;
+        }
+        None
+    };
 
     let touch_controls = if readonly_preview_touch {
         let parent = document.get_element_by_id("local-preview-touch")
@@ -1985,6 +2269,7 @@ fn start(
         vitals_panel: vitals_panel.clone(),
         canvas: canvas.clone(),
         controls: Rc::clone(&controls),
+        sandbox: sandbox.clone(),
         mouse_look: preview_look.as_ref().filter(|look| look.kind() == PreviewLookKind::Mouse).cloned(),
         preview_jump_diagnostics,
         audio: audio.clone(),
@@ -2053,6 +2338,7 @@ fn start(
                 let _ = canvas.remove_attribute("data-grounded");
             }
             if reset || !motion_ready || release_door_controls {
+                if let Some((state, input)) = &sandbox { cancel_sandbox_input(&canvas, input, state); }
                 if let Some(look) = &preview_look { look.clear(); }
                 let pointer = controls.borrow().pointer.map(|(id, _, _)| id);
                 let neutral = clear_fixture_controls(&controls);
@@ -2070,6 +2356,7 @@ fn start(
                 }
             }
             if let Some(corrected) = correction {
+                if let Some((state, input)) = &sandbox { cancel_sandbox_input(&canvas, input, state); }
                 if let Some(look) = &preview_look { look.clear(); }
                 if let Some(vertical) = vertical.as_mut() {
                     vertical.reset();
@@ -2122,6 +2409,19 @@ fn start(
             }
         }
         let observer_focused = readonly_direct_observer && fixture_canvas_active(&document, &canvas);
+        let sandbox_focused = sandbox.is_some() && fixture_canvas_active(&document, &canvas)
+            && sandbox_visible(&browser, &canvas);
+        let sandbox_motion_ready = sandbox.as_ref().is_some_and(|(state, _)| {
+            let world = state.borrow();
+            sandbox_focused && world.connected && world.motion_anchor_ready && !world.bundle_open
+                && world.correction.is_none()
+                && world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready())
+        });
+        if let Some((state,input)) = &sandbox {
+            if !sandbox_motion_ready {
+                cancel_sandbox_input(&canvas, input, state);
+            }
+        }
         let look_ready = if let Some(look) = &preview_look {
             let bounds = canvas.get_bounding_client_rect();
             let width = browser.inner_width().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
@@ -2341,9 +2641,14 @@ fn start(
                 refreshed = true;
             }
         }
-        let (side, forward) = if let Some(state) = roundtrip.as_ref() {
-            (0.0, roundtrip_browser::direction(state, fixture_canvas_active(&document, &canvas), motion_ready))
-        } else { (side, forward) };
+        let (dx, dy, side, forward) = if let Some((_, input)) = &sandbox {
+            let mut control = input.borrow_mut();
+            let [x, y] = std::mem::take(&mut control.delta);
+            let [s, f] = control.keys.movement();
+            if sandbox_motion_ready { (x, y, s, f) } else { (0.0, 0.0, 0.0, 0.0) }
+        } else if let Some(state) = roundtrip.as_ref() {
+            (dx, dy, 0.0, roundtrip_browser::direction(state, fixture_canvas_active(&document, &canvas), motion_ready))
+        } else { (dx, dy, side, forward) };
         let motion_held = side != 0.0 || forward != 0.0;
         if crouch_enabled && (sneak_held || stance == PlayerStance::Crouching || refreshed) {
             if let Some(TerrainPreview::Live { state, .. }) = &terrain {
@@ -2363,13 +2668,21 @@ fn start(
         let moved = motion_ready && ((dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0);
         let scoped_directional_focus = observer_focused
             || ((creative_place_fixture || scoped_survival_stone || roundtrip.is_some()) && fixture_canvas_active(&document, &canvas));
-        let trusted_directional_attempt = scoped_directional_focus && touch_ready && motion_ready && dt > 0.0 && motion_held;
+        let trusted_directional_attempt = if sandbox.is_some() {
+            sandbox_motion_ready && ((dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0)
+        } else {
+            scoped_directional_focus && touch_ready && motion_ready && dt > 0.0 && motion_held
+        };
         let mut stepped_up = false;
         if moved {
             camera.look(dx as f32, dy as f32);
             let mut target = camera;
             let speed = if stance == PlayerStance::Crouching { 1.5 } else { 5.0 };
             target.move_horizontal(side, forward, speed * dt);
+            if sandbox.is_some() {
+                target.position[0] = target.position[0].clamp(2.0, 14.0);
+                target.position[2] = target.position[2].clamp(2.0, 14.0);
+            }
             if roundtrip.is_some() && forward < 0.0 { target.position[2] = target.position[2].min(12.5); }
             if scoped_survival_dirt && forward > 0.0 {
                 // Keep the camera inside the final grounded proof window even
@@ -2396,7 +2709,7 @@ fn start(
                     let world = state.borrow();
                     if world.connected && world.motion_anchor_ready && world.cache.columns().len() != 0 {
                         if *touch_enabled || crouch_enabled || *half_step_enabled || *stair_ascent_enabled
-                            || roundtrip.is_some()
+                            || roundtrip.is_some() || sandbox.is_some()
                         {
                             // Don't try to step during an explicit or already queued
                             // jump, in the air, or after focus/readiness is lost.
@@ -2890,9 +3203,21 @@ fn start(
                 && world.correction.is_none() && applied_motion_epoch == world.motion_epoch
                 && applied_scene == Some(world.scene_stamp) && grounded == Some(true)
         });
+        let sandbox_draw = sandbox.as_ref().and_then(|(state, _)| {
+            let world = state.borrow();
+            (sandbox_focused && renderer.count() > 0 && world.connected && world.motion_anchor_ready
+                && !world.bundle_open && world.correction.is_none() && applied_motion_epoch == world.motion_epoch
+                && applied_scene == Some(world.scene_stamp) && grounded == Some(true)
+                && world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready()))
+                .then_some(SandboxDraw { camera: view, epoch: world.motion_epoch, scene: world.scene_stamp })
+        });
+        let sandbox_redraw = sandbox.as_ref().zip(sandbox_draw).is_some_and(|((_, input), draw)| {
+            let control = input.borrow();
+            control.click.is_some() || control.drawn.is_none_or(|last| !last.matches(draw))
+        });
         if width > 0 && height > 0
             && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some()
-                || creative_open_frame.is_some() || observer_draw.is_some() || craft_draw.is_some() || roundtrip_draw)
+                || creative_open_frame.is_some() || observer_draw.is_some() || craft_draw.is_some() || roundtrip_draw || sandbox_redraw)
         {
             if resized {
                 canvas.set_width(width);
@@ -2900,7 +3225,7 @@ fn start(
             }
             let drawn = renderer.draw(
                 &view, width, height, frame_index == 0 || needed_door_draw.is_some() || creative_open_frame.is_some()
-                    || observer_draw.is_some() || craft_draw.is_some() || roundtrip_draw,
+                    || observer_draw.is_some() || craft_draw.is_some() || roundtrip_draw || sandbox_redraw,
             );
             if !frame_is_current(&frame_owner) {
                 return;
@@ -2995,6 +3320,37 @@ fn start(
             }
             if roundtrip_draw {
                 if let Some(state) = roundtrip.as_ref() { roundtrip_browser::record_draw(state, camera, blocked); }
+            }
+            if let (Some((state, input)), Some(draw)) = (&sandbox, sandbox_draw) {
+                if sandbox_event_ready(&browser, &document, &canvas, state, draw) {
+                    if let Some(now) = browser.performance().map(|clock| clock.now())
+                        .filter(|now| now.is_finite() && *now >= 0.0).map(|now| now.floor() as u64)
+                    {
+                        {
+                            let mut control = input.borrow_mut();
+                            control.drawn = Some(draw);
+                        }
+                        let draft = input.borrow_mut().click.take();
+                        let claimed = {
+                            let mut world = state.borrow_mut();
+                            if let Some(surface) = world.sandbox.as_mut() {
+                                surface.note_draw(draw.camera, true, now);
+                            }
+                            draft.filter(|(_, pressed)| draw.matches(*pressed)).and_then(|(command, _)| {
+                                let hit = sandbox_hit(&world, command, draw.camera)?;
+                                world.sandbox.as_mut()?.queue_click(hit, command, draw.camera, now).then_some((hit, command))
+                            })
+                        };
+                        if let (Some((hit, command)), Some(TerrainPreview::Live { action, .. })) =
+                            (claimed, &mut terrain)
+                        {
+                            action(ActionTarget::Block(hit), command);
+                            if !frame_is_current(&frame_owner) { return; }
+                        }
+                    }
+                } else {
+                    cancel_sandbox_input(&canvas, input, state);
+                }
             }
             if frame_index == 0 {
                 let (backend, label) = renderer.label();
@@ -3145,6 +3501,26 @@ fn start(
             }).take(8).collect::<Vec<_>>();
             panel.borrow_mut().set(&document, &visible_names);
         }
+        if let Some((state, input)) = &sandbox {
+            let drawn = input.borrow().drawn;
+            let ready = drawn.is_some_and(|draw| sandbox_event_ready(&browser, &document, &canvas, state, draw));
+            let world = state.borrow();
+            if let Some(surface) = world.sandbox.as_ref() {
+                for (name, value) in [
+                    ("data-sandbox-input-ready", bool_attr(ready)),
+                    ("data-sandbox-state", surface.phase_label()),
+                    ("data-sandbox-action-state", surface.detail_label()),
+                ] {
+                    if canvas.get_attribute(name).as_deref() != Some(value) {
+                        let _ = canvas.set_attribute(name, value);
+                    }
+                }
+                let confirmed = surface.confirmed().to_string();
+                if canvas.get_attribute("data-sandbox-confirmed").as_deref() != Some(&confirmed) {
+                    let _ = canvas.set_attribute("data-sandbox-confirmed", &confirmed);
+                }
+            }
+        }
         if let Some(state) = roundtrip.as_ref() {
             let world = state.borrow();
             if let Some(stage) = world.creative_roundtrip.as_ref().and_then(creative_roundtrip::Surface::current_stage) {
@@ -3214,6 +3590,10 @@ fn start(
             "data-grounded",
             "data-collision",
             "data-placement-outline",
+            "data-sandbox-state",
+            "data-sandbox-action-state",
+            "data-sandbox-input-ready",
+            "data-sandbox-confirmed",
         ] {
             let _ = mounted_canvas.remove_attribute(attr);
         }
