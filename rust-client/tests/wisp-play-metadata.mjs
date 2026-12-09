@@ -13,6 +13,8 @@ export function wispMetadataBodies(malformed = false) {
     Buffer.from('640000012c00000000', 'hex'),
     // Standalone anonymous compound: validate, discard text and location.
     Buffer.from('06ffffffffffffefc0070a080001780002486900', 'hex'),
+    // One 26.2 advancement display, group/criterion and timestamp, inert on receipt.
+    Buffer.from('8201010101610001080001410800014201010000000000000102626700000000000000000101016b0001017201016101016b01000001941f297c0001', 'hex'),
     // Start waiting for level chunks (game event 13), then respawn marker.
     Buffer.from('260d00000000', 'hex'),
     // Local entity status code 24 (permission zero) and eight recipe book flags.
