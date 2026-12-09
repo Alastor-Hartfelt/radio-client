@@ -631,10 +631,22 @@ impl<'a> Input<'a> {
     }
 }
 
+/// Private authority for a passive interaction, not an inventory item.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReadonlyMainHand {
+    Unknown,
+    Empty,
+    Occupied,
+}
+
 #[derive(Default)]
 pub(crate) struct ReadonlyInventory {
     snapshot: Option<ReadonlySnapshot>,
     selected: Option<u8>,
+    // Keep the diagnostic view's rollback behavior after a bad receipt,
+    // but do not reuse a potentially stale input authorization.
+    hand_snapshot_current: bool,
+    hand_selection_current: bool,
 }
 
 struct ReadonlySnapshot {
@@ -647,6 +659,31 @@ struct ReadonlySnapshot {
 impl ReadonlyInventory {
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Current verified selected slot only. A nonempty cursor prevents
+    /// authorization even when the selected stack is otherwise empty.
+    pub(crate) fn selected_main_hand(&self) -> ReadonlyMainHand {
+        use ReadonlyMainHand::*;
+        if !self.hand_snapshot_current || !self.hand_selection_current {
+            return Unknown;
+        }
+        let (Some(snapshot), Some(index)) = (self.snapshot.as_ref(), self.selected) else {
+            return Unknown;
+        };
+        let index = usize::from(index);
+        if index >= READONLY_HOTBAR_SIZE {
+            return Unknown;
+        }
+        match snapshot.slots.get(PLAYER_MENU_HOTBAR_START + index) {
+            Some(Some(_)) => Occupied,
+            Some(None) if snapshot.cursor.is_none() => Empty,
+            _ => Unknown,
+        }
+    }
+
+    pub(crate) fn verified_selected_empty(&self) -> bool {
+        self.selected_main_hand() == ReadonlyMainHand::Empty
     }
 
     pub(crate) fn view(&self) -> Option<ReadonlyInventoryView> {
@@ -676,6 +713,15 @@ impl ReadonlyInventory {
     /// Parse the entire packet before touching the retained snapshot, then
     /// validate revision, indices and memory budget before any replacement.
     pub(crate) fn observe(&mut self, id: i32, fields: &[u8]) -> Result<(), ReadonlyInventoryError> {
+        let outcome = self.observe_validated(id, fields);
+        if outcome.is_err() {
+            self.hand_snapshot_current = false;
+            self.hand_selection_current = false;
+        }
+        outcome
+    }
+
+    fn observe_validated(&mut self, id: i32, fields: &[u8]) -> Result<(), ReadonlyInventoryError> {
         use ReadonlyInventoryError::*;
         match decode_readonly(id, fields)? {
             ReadonlyUpdate::Full {
@@ -707,6 +753,7 @@ impl ReadonlyInventory {
                     cursor: cursor.map(ReadonlyStack::owned),
                     bytes,
                 });
+                self.hand_snapshot_current = true;
             }
             ReadonlyUpdate::Slot {
                 menu,
@@ -737,7 +784,10 @@ impl ReadonlyInventory {
                     replace_readonly_stack(&mut snapshot.cursor, &mut snapshot.bytes, stack)?;
                 }
             }
-            ReadonlyUpdate::Selected(slot) => self.selected = Some(slot),
+            ReadonlyUpdate::Selected(slot) => {
+                self.selected = Some(slot);
+                self.hand_selection_current = true;
+            }
             ReadonlyUpdate::PlayerSlot(slot, stack) => {
                 if let Some(index) = player_inventory_menu_slot(slot)? {
                     if let Some(snapshot) = self.snapshot.as_mut() {
@@ -836,6 +886,55 @@ mod tests {
         fields.extend([0; 9]);
         fields.push(0);
         fields
+    }
+
+    #[test]
+    fn readonly_empty_hand_requires_current_full_snapshot_and_explicit_selection() {
+        use ReadonlyMainHand::*;
+        let mut inv = ReadonlyInventory::default();
+        assert_eq!(inv.selected_main_hand(), Unknown);
+        inv.observe(CLIENTBOUND_CONTAINER_SLOT, &[0, 5, 0, 44, 0]).unwrap();
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[8]).unwrap();
+        assert_eq!(inv.selected_main_hand(), Unknown); // a partial slot isn't whole authority
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(5)).unwrap();
+        assert!(inv.verified_selected_empty()); // Other slot 36 contains a component stack.
+        assert_eq!(inv.selected_main_hand(), Empty);
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[0]).unwrap();
+        assert_eq!(inv.selected_main_hand(), Occupied);
+        inv.observe(CLIENTBOUND_CONTAINER_SLOT, &[0, 6, 0, 36, 0]).unwrap();
+        assert!(inv.verified_selected_empty());
+        inv.observe(CLIENTBOUND_CURSOR_ITEM, COMPONENT_STACK).unwrap();
+        assert_eq!(inv.selected_main_hand(), Unknown);
+        inv.observe(CLIENTBOUND_CURSOR_ITEM, &[0]).unwrap();
+        assert!(inv.verified_selected_empty());
+        inv.observe(CLIENTBOUND_PLAYER_INVENTORY, &[0, 1, 1, 0, 0]).unwrap();
+        assert_eq!(inv.selected_main_hand(), Occupied);
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[8]).unwrap();
+        assert!(inv.verified_selected_empty());
+
+        let prior = inv.view();
+        assert!(inv.observe(CLIENTBOUND_HELD_SLOT, &[9]).is_err());
+        assert_eq!(inv.view(), prior); // Diagnostics still roll back atomically.
+        assert_eq!(inv.selected_main_hand(), Unknown);
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[8]).unwrap();
+        inv.observe(CLIENTBOUND_CONTAINER_SLOT, &[0, 7, 0, 44, 0]).unwrap();
+        assert_eq!(inv.selected_main_hand(), Unknown);
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(8)).unwrap();
+        assert!(inv.verified_selected_empty());
+
+        assert!(inv.observe(CLIENTBOUND_CONTAINER_SLOT, &[0, 7, 0, 44, 0]).is_err());
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(9)).unwrap();
+        assert_eq!(inv.selected_main_hand(), Unknown);
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[8]).unwrap();
+        assert!(inv.verified_selected_empty());
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &[2, 0, 1, 0, 0]).unwrap();
+        assert_eq!(inv.selected_main_hand(), Unknown);
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(10)).unwrap();
+        assert_eq!(inv.selected_main_hand(), Unknown); // Foreign menu clears both proofs.
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[8]).unwrap();
+        assert!(inv.verified_selected_empty());
+        inv.clear();
+        assert_eq!(inv.selected_main_hand(), Unknown);
     }
 
     #[test]
