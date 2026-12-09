@@ -17,3 +17,4 @@ mod status_web;
 
 
 pub mod login;
+pub mod configuration;
