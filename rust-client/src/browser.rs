@@ -15,13 +15,16 @@ use crate::{
     },
     entity_registry::{entity_type, EntityKind},
     entity_target::{self, EntityHit, TargetBounds},
+    entity_visual::EntityVisual,
     fixture_placement::preflight_placement,
     fixture_vertical::{FixtureVertical, VerticalInput},
     input::Input,
     interactions::{BlockFace, BlockHit, BlockPosition},
     light_cache::LightCache,
+    live_mesh_cache::{LiveMeshCache, MAX_LIVE_MESH_FLOATS},
     offline_session::{HotbarSnapshot, SoundCue, StatusSnapshot},
     scene,
+    scene_revisions::SceneRevisions,
     sound_preview::browser::{AudioState, PlayOutcome, PreviewAudio},
     terrain_cache::TerrainCache,
     voxel_collision::{self, EYE_HEIGHT},
@@ -438,6 +441,9 @@ pub(crate) struct LiveTerrain {
     pub connected: bool,
     pub bundle_open: bool,
     pub entities: Vec<EntitySnapshot>,
+    pub visual_entities: Option<EntityVisual>,
+    pub visual_update_ms: f64,
+    pub scene_stamp: SceneRevisions,
     pub revision: u64,
     pub correction: Option<Camera>,
 }
@@ -469,9 +475,12 @@ enum TerrainPreview {
     },
 }
 
+type BrowserMesh = LiveMeshCache<(u64, u64)>;
+
 struct NetworkPreview {
     source: TerrainPreview,
     vertices: Vec<f32>,
+    mesh_cache: Option<BrowserMesh>,
     camera: Camera,
 }
 
@@ -549,16 +558,6 @@ fn live_entity_vertices(entities: &[EntitySnapshot]) -> Result<Vec<f32>, JsValue
     entity_vertices(&proxies).map_err(|e| err(&format!("invalid entity projection: {e:?}")))
 }
 
-fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
-    let mut terrain = live_terrain_vertices(state)?;
-    let figures = live_entity_vertices(&state.entities)?;
-    if figures.len() > 65_536 * 54 - terrain.len() {
-        return Err(err("Combined mesh exceeds the display budget."));
-    }
-    terrain.extend(figures);
-    Ok(terrain)
-}
-
 fn aim_target(world: &LiveTerrain, camera: Camera) -> Option<ActionTarget> {
     let block = voxel_target::target(world.cache.world(), camera.position, camera.forward(), 5.0);
     let entity = entity_target::nearest(
@@ -625,13 +624,38 @@ fn placement_target(scene: &LiveTerrain, camera: Camera) -> Option<(Hit, [i32; 3
     ))
 }
 
-fn with_placement_outline(mut vertices: Vec<f32>, destination: Option<[i32; 3]>) -> Vec<f32> {
-    if vertices.len() <= 65_536 * 54 - scene::PLACEMENT_OUTLINE_FLOATS {
-        if let Some(outline) = destination.and_then(scene::placement_outline_vertices) {
-            vertices.extend(outline);
-        }
-    }
-    vertices
+fn compose_live_mesh<'a>(
+    cache: &'a mut BrowserMesh,
+    state: &LiveTerrain,
+    entities: &[EntitySnapshot],
+    desired_outline: Option<[i32; 3]>,
+) -> Result<&'a [f32], JsValue> {
+    let figures = live_entity_vertices(entities)?;
+    let outline = desired_outline
+        .and_then(scene::placement_outline_vertices)
+        .unwrap_or_default();
+    let stamp = state.scene_stamp;
+    let key = (stamp.terrain, stamp.light);
+    let new_terrain = if cache.terrain_revision() == Some(key) {
+        None
+    } else {
+        Some(live_terrain_vertices(state)?)
+    };
+    let terrain_len = new_terrain
+        .as_ref()
+        .map_or(cache.terrain_float_count(), Vec::len);
+    let outline = if terrain_len + figures.len() + outline.len() <= MAX_LIVE_MESH_FLOATS {
+        outline.as_slice()
+    } else {
+        &[]
+    };
+    cache
+        .compose(
+            key,
+            || new_terrain.ok_or_else(|| err("missing changed terrain mesh")),
+            &[figures.as_slice(), outline],
+        )
+        .map_err(|e| err(&format!("invalid live preview mesh: {e:?}")))
 }
 
 pub(crate) struct LiveGpuHooks {
@@ -655,14 +679,18 @@ pub(crate) fn start_live_fixture(
     if FRAME.with(|frame| frame.borrow().is_some()) {
         return Err(err("Terrain preview is already running."));
     }
-    let vertices = live_vertices(&state.borrow())?;
+    let mut mesh_cache = BrowserMesh::default();
+    {
+        let current = state.borrow();
+        compose_live_mesh(&mut mesh_cache, &current, &current.entities, None)?;
+    }
     let renderer = if let Some(LiveGpuHooks { draw, upload }) = gpu {
         let mut renderer = Renderer::WebGpu {
             draw,
             upload: Some(upload),
             count: 0,
         };
-        renderer.replace_mesh(&vertices)?;
+        renderer.replace_mesh(mesh_cache.vertices())?;
         Some(renderer)
     } else {
         None
@@ -679,7 +707,8 @@ pub(crate) fn start_live_fixture(
                 action,
                 select,
             },
-            vertices,
+            vertices: Vec::new(),
+            mesh_cache: Some(mesh_cache),
             camera,
         }),
     )
@@ -703,12 +732,13 @@ pub(crate) fn start_network_fixture(
         Some(NetworkPreview {
             source: TerrainPreview::Captured(world),
             vertices,
+            mesh_cache: None,
             camera,
         }),
     )
 }
 
-fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<(), JsValue> {
+fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Result<(), JsValue> {
     if FRAME.with(|frame| frame.borrow().is_some()) {
         return Err(err("Terrain preview is already running."));
     }
@@ -728,7 +758,9 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         None => {
             let owned;
             let vertices = if let Some(data) = preview.as_ref() {
-                &data.vertices
+                data.mesh_cache
+                    .as_ref()
+                    .map_or(data.vertices.as_slice(), |cache| cache.vertices())
             } else {
                 owned = scene::demo_vertices();
                 &owned
@@ -768,6 +800,8 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         None
     };
     let touch_input = touch_controls.as_ref().map(TouchControls::handle);
+    let mut live_mesh_cache = preview.as_mut().and_then(|p| p.mesh_cache.take());
+    let mut terrain_mesh_builds = u64::from(live_mesh_cache.is_some());
     let (mut terrain, mut camera) = match preview {
         Some(preview) => (Some(preview.source), preview.camera),
         None => (
@@ -832,6 +866,11 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     let mut blocked = false;
     let mut grounded = None;
     let mut past_destination = None;
+    let mut applied_scene = match &terrain {
+        Some(TerrainPreview::Live { state, .. }) => Some(state.borrow().scene_stamp),
+        _ => None,
+    };
+    let mut rendered_lead_x = None;
     let mut motion_was_held = false;
     let mut revision = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => state.borrow().revision,
@@ -873,12 +912,8 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
             select(slot);
         }
         let mut refreshed = false;
-        let mut scene_changed = false;
         if let Some(TerrainPreview::Live {
-            state,
-            vertical,
-            placement_enabled,
-            ..
+            state, vertical, ..
         }) = &mut terrain
         {
             let mut world = state.borrow_mut();
@@ -988,15 +1023,6 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 refreshed = true;
             }
             if revision != world.revision {
-                scene_changed = true;
-                if !*placement_enabled {
-                    let updated =
-                        live_vertices(&world).and_then(|data| renderer.replace_mesh(&data));
-                    if let Err(error) = updated {
-                        set_failed(&status, &error.as_string().unwrap_or_default());
-                        return;
-                    }
-                }
                 revision = world.revision;
                 refreshed = true;
             }
@@ -1123,21 +1149,16 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 let scene = state.borrow();
                 let placement = placement_target(&scene, camera);
                 let destination = placement.map(|(_, dest)| dest);
-                if scene_changed || past_destination != destination {
-                    let updated = live_vertices(&scene)
-                        .map(|vertices| with_placement_outline(vertices, destination))
-                        .and_then(|vertices| renderer.replace_mesh(&vertices));
-                    if let Err(error) = updated {
-                        set_failed(&status, &error.as_string().unwrap_or_default());
-                        return;
-                    }
-                    past_destination = destination;
+                drop(scene);
+                if state
+                    .borrow_mut()
+                    .scene_stamp
+                    .update_preview_marker(&mut past_destination, destination)
+                {
                     let label =
                         destination.map_or_else(String::new, |[x, y, z]| format!("{x},{y},{z}"));
                     let _ = canvas.set_attribute("data-placement-outline", &label);
-                    refreshed = true;
                 }
-                drop(scene);
                 if let (Some((hit, _)), Some(FixtureAction::Use)) = (placement, requested_action) {
                     action(ActionTarget::Block(hit), FixtureAction::Use);
                 }
@@ -1146,6 +1167,42 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
                 if let Some(target) = target {
                     action(target, command);
                 }
+            }
+        }
+        if let (Some(cache), Some(TerrainPreview::Live { state, .. })) =
+            (&mut live_mesh_cache, &terrain)
+        {
+            let mut world = state.borrow_mut();
+            let stamp = world.scene_stamp;
+            let work = stamp.plan_since(applied_scene);
+            let sample_at = timestamp.max(world.visual_update_ms);
+            let animating = world
+                .visual_entities
+                .as_ref()
+                .is_some_and(|visual| visual.is_animating(sample_at));
+            if work.needs_upload() || animating {
+                let visual = match world.visual_entities.as_mut() {
+                    Some(visual) => visual
+                        .sample(sample_at)
+                        .map_err(|e| err(&format!("could not sample entity view: {e:?}"))),
+                    None => Ok(world.entities.clone()),
+                };
+                let updated = visual.and_then(|entities| {
+                    rendered_lead_x = entities.first().map(|entity| entity.position[0]);
+                    compose_live_mesh(cache, &world, &entities, past_destination)
+                        .and_then(|vertices| renderer.replace_mesh(vertices))
+                });
+                if let Err(error) = updated {
+                    set_failed(&status, &error.as_string().unwrap_or_default());
+                    return;
+                }
+                if work.rebuild_terrain {
+                    terrain_mesh_builds = terrain_mesh_builds.wrapping_add(1);
+                }
+                applied_scene = Some(stamp);
+                refreshed = true;
+            } else if frame_index == 0 {
+                rendered_lead_x = world.entities.first().map(|entity| entity.position[0]);
             }
         }
         let ratio = browser.device_pixel_ratio().clamp(1.0, 2.0);
@@ -1187,6 +1244,12 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
             let _ = canvas.set_attribute("data-terrain-revision", &revision.to_string());
             if let Some(TerrainPreview::Live { state, .. }) = &terrain {
                 let scene = state.borrow();
+                let _ = canvas
+                    .set_attribute("data-terrain-mesh-builds", &terrain_mesh_builds.to_string());
+                let _ = canvas.set_attribute(
+                    "data-entity-render-x",
+                    &rendered_lead_x.map_or_else(String::new, |value| format!("{value:.5}")),
+                );
                 let _ = canvas.set_attribute("data-entities", &scene.entities.len().to_string());
                 let _ = canvas.set_attribute(
                     "data-entity-lead-x",

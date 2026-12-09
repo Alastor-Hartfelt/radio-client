@@ -127,3 +127,8 @@ pub mod direct_play;
 
 pub mod crafting_wire;
 pub mod fixture_craft;
+
+pub mod entity_visual;
+pub mod scene_revisions;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod live_mesh_cache;

@@ -15,6 +15,7 @@ use crate::{
     camera::Camera,
     direct_play::DirectPlay,
     direct_transport,
+    entity_visual::EntityVisual,
     fixture_craft::FixtureCraftStatus,
     interactions::{BlockFace, BlockHit, BlockPosition},
     inventory_swap::InventorySwapError,
@@ -23,6 +24,7 @@ use crate::{
     offline_session::{OfflineSession, Phase, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     protocol::MAX_FRAME_BYTES,
+    scene_revisions::{SceneLayer, SceneRevisions},
     terrain_cache::TerrainCache,
     terrain_view::ProjectionPolicy,
     voxel_collision::EYE_HEIGHT,
@@ -108,6 +110,7 @@ struct LiveProbe {
     touch_probe: bool,
     placement_probe: bool,
     craft_probe: bool,
+    entity_visual_probe: bool,
     projection_policy: ProjectionPolicy,
     inventory_armed: bool,
     swap_control: Option<InventorySwapControl>,
@@ -130,6 +133,7 @@ impl LiveProbe {
             touch_probe: false,
             placement_probe: false,
             craft_probe: false,
+            entity_visual_probe: false,
             projection_policy: ProjectionPolicy::VerifiedOnly,
             inventory_armed: false,
             swap_control: None,
@@ -146,6 +150,9 @@ impl LiveProbe {
                 connected: true,
                 bundle_open: false,
                 entities: Vec::new(),
+                visual_entities: None,
+                visual_update_ms: 0.0,
+                scene_stamp: SceneRevisions::default(),
                 correction: None,
             })),
             started: false,
@@ -475,7 +482,29 @@ impl Probe {
             display.sounds.extend(sounds);
             let entity_revision = self.engine.session().entity_revision();
             if live.entities_revision != entity_revision {
-                display.entities = self.engine.session().entities().iter().copied().collect();
+                let snap = self.engine.session_mut().take_entity_snaps();
+                let entities = self.engine.session().entities();
+                if let Some(visual) = &mut display.visual_entities {
+                    let now = self
+                        .window
+                        .performance()
+                        .ok_or_else(|| {
+                            JsValue::from_str(
+                                "browser performance clock required for entity interpolation",
+                            )
+                        })?
+                        .now();
+                    visual
+                        .sync_authoritative_with(entities, now, |id| snap.contains(&id))
+                        .map_err(|e| {
+                            JsValue::from_str(&format!(
+                                "invalid authoritative visual entity update: {e:?}"
+                            ))
+                        })?;
+                    display.visual_update_ms = now;
+                }
+                display.entities = entities.iter().copied().collect();
+                display.scene_stamp.bump(SceneLayer::Entities);
                 display.revision = display.revision.wrapping_add(1);
                 live.entities_revision = entity_revision;
             }
@@ -486,12 +515,14 @@ impl Probe {
             for update in updates {
                 let delta = match update {
                     SceneUpdate::Reset => {
+                        state.scene_stamp.bump(SceneLayer::Terrain);
                         state.cache = TerrainCache::new(4)
                             .map_err(|_| JsValue::from_str("invalid terrain cache"))?;
                         state.lighting = None;
                         None
                     }
                     SceneUpdate::Column(chunk, lighting) => {
+                        state.scene_stamp.bump(SceneLayer::Terrain);
                         let evicted = state
                             .cache
                             .insert_with_policy(chunk, live.projection_policy)
@@ -504,7 +535,9 @@ impl Probe {
                         Some(lighting)
                     }
                     SceneUpdate::Unload(column) => {
-                        state.cache.unload(column);
+                        if state.cache.unload(column) {
+                            state.scene_stamp.bump(SceneLayer::Terrain);
+                        }
                         if let Some(light) = state.lighting.as_mut() {
                             light.unload(column);
                         }
@@ -516,12 +549,15 @@ impl Probe {
                             .into_iter()
                             .map(|b| ([b.x, b.y, b.z], b.state_id))
                             .collect();
-                        state
+                        let report = state
                             .cache
                             .apply_blocks_with_policy(&updates, live.projection_policy)
                             .map_err(|e| {
                                 JsValue::from_str(&format!("invalid block updates: {e:?}"))
                             })?;
+                        if report.changed > 0 {
+                            state.scene_stamp.bump(SceneLayer::Terrain);
+                        }
                         None
                     }
                 };
@@ -542,6 +578,7 @@ impl Probe {
                         .ok_or_else(|| JsValue::from_str("light cache missing"))?
                         .apply(delta.column, &values)
                         .map_err(|e| JsValue::from_str(&format!("light update failed: {e:?}")))?;
+                    state.scene_stamp.bump(SceneLayer::Light);
                 }
                 state.revision = state.revision.wrapping_add(1);
             }
@@ -983,6 +1020,20 @@ pub fn probe_eagler_local_craft(url: &str, username: &str) -> Result<Promise, Js
     )
 }
 
+/// Exercise presentation-only entity interpolation on an isolated loopback
+/// connection. Targeting and gameplay still use the authoritative snapshots.
+#[wasm_bindgen]
+pub fn probe_eagler_local_entities(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            entity_visual_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]
@@ -1008,6 +1059,7 @@ struct DirectFixtureOptions {
     touch_probe: bool,
     placement_probe: bool,
     craft_probe: bool,
+    entity_visual_probe: bool,
     projection_policy: ProjectionPolicy,
 }
 
@@ -1040,6 +1092,10 @@ fn local_direct_live(
     live.touch_probe = options.touch_probe;
     live.placement_probe = options.placement_probe;
     live.craft_probe = options.craft_probe;
+    live.entity_visual_probe = options.entity_visual_probe;
+    if live.entity_visual_probe {
+        live.terrain.borrow_mut().visual_entities = Some(EntityVisual::default());
+    }
     live.projection_policy = options.projection_policy;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
     let socket = WebSocket::new(url)?;
