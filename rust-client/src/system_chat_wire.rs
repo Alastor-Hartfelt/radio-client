@@ -205,6 +205,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_only_the_exact_native_text_type_and_ignores_unknown_semantics() {
+        let notice = b"\x0a\x08\x00\x04type\x00\x04text\x08\x00\x04text\x00\x13[Local] Ready <tag>\x00\x00";
+        let observed = decode_fixture_literal_chat(SYSTEM_CHAT_ID, notice).unwrap().unwrap();
+        assert_eq!(observed.surface, ChatSurface::Chat);
+        assert_eq!(observed.text, "[Local] Ready <tag>");
+
+        let clear = b"\x0a\x08\x00\x04type\x00\x04text\x08\x00\x04text\x00\x00\x00";
+        let bar = decode_fixture_literal_chat(ACTION_BAR_ID, clear).unwrap().unwrap();
+        assert_eq!(bar.surface, ChatSurface::ActionBar);
+        assert!(bar.text.is_empty());
+
+        for denied in [
+            &b"\x0a\x08\x00\x04type\x00\x04item\x08\x00\x04text\x00\x01X\x00\x00"[..],
+            &b"\x0a\x08\x00\x04type\x00\x04text\x08\x00\x04type\x00\x04text\x08\x00\x04text\x00\x01X\x00\x00"[..],
+            &b"\x0a\x08\x00\x04type\x00\x04text\x08\x00\x04text\x00\x01X\x08\x00\x05color\x00\x03red\x00\x00"[..],
+        ] {
+            assert_eq!(decode_fixture_literal_chat(SYSTEM_CHAT_ID, denied), Ok(None));
+        }
+    }
+
+    #[test]
     fn structurally_valid_components_are_discarded() {
         assert_eq!(SYSTEM_CHAT_ID, 0x79);
         assert_eq!(discard_system_chat(b"\x08\x00\x07Welcome\x00"), Ok(()));
