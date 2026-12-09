@@ -570,3 +570,30 @@ the absence of a touch pad on either single capability, and layout,
 read-only transport, and reconnect behavior. These tests are not physical
 Android or Chromebook results. They do not certify authentication,
 general gameplay, or the upstream proxy's normal close behavior.
+
+## One native Direct Creative stone placement
+
+The separate exact loopback operator loaded a prepared Creative lane and
+waited for the server's full player menu and selected slot zero containing
+one stone. The only permitted mutation was one trusted secondary mouse
+click on the [8,0,8] stone support's upper face. The normal server
+placement path was allowed to run. Its next-tick census checked all 98,304
+cells of the bounded prepared chunk and found exactly one AIR → STONE at
+[8,1,8]. The fixture did not write the placed block on the server's behalf.
+
+Packaged Chromium observed one main-hand placement request, one swing, the
+matching action acknowledgement, and the exact raw stone update on the same
+socket. The obstruction changed 7,580 pixels at the unchanged camera,
+and a new trusted forward hold produced a grounded collision with the
+filled opening. The synthetic test separately proved that an inventory
+snapshot without explicit selection, a synthetic click, the wrong button,
+and an acknowledgement without the authority update never count as
+placement. This does not verify general block placement, Survival,
+editable multiplayer preview, authenticated access, or physical devices.
+
+The native Direct socket again did not close normally. A separate
+two-leg test on the same owned proxy found normal browser-to-local-adapter
+close events in both sessions, but the upstream leg ended twice without a
+normal close frame before the adapter's own timeout. A synthetic control
+distinguished a proper upstream 1000 response from an ending without a
+close frame. The local Leave result must not certify upstream shutdown.
