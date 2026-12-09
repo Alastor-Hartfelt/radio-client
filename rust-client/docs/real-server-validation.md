@@ -63,6 +63,8 @@ passing through the wall in the synthetic test. Do not use this option on a
 normal spawn, and do not call it proof of server-side position agreement,
 block interactions, or full playability.
 
+The relay waits for FIN in both directions before a fresh observation. Missing upstream FIN and a reset are failures, not clean reconnects.
+
 The long synthetic regression is separate from ordinary CI. To use the
 already-packaged browser artifacts against its own disposable synthetic peer,
 run:
