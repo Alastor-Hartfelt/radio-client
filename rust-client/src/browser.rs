@@ -446,6 +446,7 @@ fn attach_controls(
     creative_place_fixture: bool,
     readonly_direct_observer: bool,
     scoped_survival_hotbar: bool,
+    scoped_survival_stone: bool,
     input_intent: Option<SharedInputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
@@ -486,7 +487,7 @@ fn attach_controls(
                 event.prevent_default();
                 return;
             }
-            if (aimed_use_only || creative_break_fixture) && !event.is_trusted() {
+            if (aimed_use_only || creative_break_fixture || scoped_survival_stone) && !event.is_trusted() {
                 return;
             }
             let code = event.code();
@@ -521,7 +522,7 @@ fn attach_controls(
             } else if jump_enabled && code == "Space" {
                 control.borrow_mut().jump_held = pressed;
                 event.prevent_default();
-            } else if interactive && !aimed_use_only && !creative_break_fixture && pressed && !event.repeat() {
+            } else if interactive && !aimed_use_only && !creative_break_fixture && !scoped_survival_stone && pressed && !event.repeat() {
                 if let [b'D', b'i', b'g', b'i', b't', digit @ b'1'..=b'9'] = code.as_bytes() {
                     control.borrow_mut().selection = Some(*digit - b'1');
                     event.prevent_default();
@@ -677,6 +678,12 @@ fn attach_controls(
                         return;
                     }
                     let (new_x, new_y) = (event.client_x(), event.client_y());
+                    if scoped_survival_stone {
+                        if x.abs_diff(new_x) >= 5 || y.abs_diff(new_y) >= 5 {
+                            state.mining_contact = None;
+                        }
+                        return;
+                    }
                     if aimed_use_only || creative_break_fixture {
                         if (creative_break_fixture && (event.buttons() != creative_mask || !target.has_pointer_capture(id)))
                             || (!creative_break_fixture && !matches!(event.buttons(), 1 | 2)) {
@@ -1046,6 +1053,7 @@ enum TerrainPreview {
         readonly_direct_observer: bool,
         readonly_preview_touch: bool,
         scoped_survival_hotbar: bool,
+        scoped_survival_stone: bool,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -1392,6 +1400,7 @@ pub(crate) fn start_live_fixture(
     readonly_direct_observer: bool,
     readonly_preview_touch: bool,
     scoped_survival_hotbar: bool,
+    scoped_survival_stone: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1447,6 +1456,7 @@ pub(crate) fn start_live_fixture(
                 readonly_direct_observer,
                 readonly_preview_touch,
                 scoped_survival_hotbar,
+                scoped_survival_stone,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1566,7 +1576,10 @@ fn start(
         matches!(&p.source, TerrainPreview::Live { readonly_preview_touch: true, .. }));
     let scoped_survival_hotbar = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { scoped_survival_hotbar: true, .. }));
-    if ((readonly_preview_touch || scoped_survival_hotbar) && !readonly_direct_observer)
+    let scoped_survival_stone = preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { scoped_survival_stone: true, .. }));
+    if (scoped_survival_stone && (!mining_enabled || readonly_direct_observer || creative_break_fixture))
+        || ((readonly_preview_touch || scoped_survival_hotbar) && !readonly_direct_observer)
         || (readonly_preview_touch && scoped_survival_hotbar) || (creative_place_fixture && !creative_break_fixture)
         || (readonly_direct_observer && (touch_enabled || intent_enabled || mining_enabled
             || aimed_use_only || creative_break_fixture))
@@ -1575,7 +1588,7 @@ fn start(
     }
     attach_controls(
         &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
-        door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer, scoped_survival_hotbar, input_intent.clone(), &mut listeners,
+        door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer, scoped_survival_hotbar, scoped_survival_stone, input_intent.clone(), &mut listeners,
     )?;
 
     let touch_controls = if readonly_preview_touch {
@@ -1830,7 +1843,8 @@ fn start(
             }
         }
         let mut creative_open_frame = None;
-        if let Some(TerrainPreview::Live { state, creative_break_fixture: true, .. }) = &terrain {
+        if let Some(TerrainPreview::Live { state, .. }) = terrain.as_ref()
+            .filter(|_| creative_break_fixture || scoped_survival_stone) {
             let mut live = state.borrow_mut();
             if !live.creative_break_open_ready || !live.connected || !live.motion_anchor_ready {
                 live.creative_break_open_drawn = false;
@@ -1878,7 +1892,10 @@ fn start(
                 scene.hotbar_travel_ready && !scene.bundle_open
                     && scene.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == scene.motion_epoch)
             });
-        let discard_old_hotbar_motion = scoped_survival_hotbar && (!hotbar_motion_ready || !hotbar_motion_armed);
+        let stone_motion_ready = scoped_survival_stone && motion_ready && matches!(&terrain,
+            Some(TerrainPreview::Live { state, .. }) if state.borrow().creative_break_open_drawn);
+        let discard_scoped_motion = (scoped_survival_hotbar && (!hotbar_motion_ready || !hotbar_motion_armed))
+            || (scoped_survival_stone && !stone_motion_ready);
         hotbar_motion_armed = hotbar_motion_ready;
         let dt = (elapsed_ms * 0.001).clamp(0.0, 0.05) as f32;
         let (dx, dy, side, forward, requested_action, selection, jump_held, sneak_held) = {
@@ -1890,7 +1907,7 @@ fn start(
                 publish_changed(&canvas, "data-touch-active", &mut last_touch_active,
                     touch.is_some_and(|sample| sample.active), bool_attr);
             }
-            let [side, forward] = if discard_old_hotbar_motion {
+            let [side, forward] = if discard_scoped_motion {
                 controls.input.clear();
                 [0.0, 0.0]
             } else {
@@ -2034,7 +2051,7 @@ fn start(
         motion_was_held = motion_held;
         let moved = motion_ready && ((dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0);
         let scoped_directional_focus = observer_focused
-            || (creative_place_fixture && fixture_canvas_active(&document, &canvas));
+            || ((creative_place_fixture || scoped_survival_stone) && fixture_canvas_active(&document, &canvas));
         let trusted_directional_attempt = scoped_directional_focus && touch_ready && motion_ready && dt > 0.0 && motion_held;
         let mut stepped_up = false;
         if moved {
@@ -2195,6 +2212,18 @@ fn start(
                     PlayerStance::Standing => "standing",
                     PlayerStance::Crouching => "crouching",
                 }.to_owned());
+        }
+        if scoped_survival_stone {
+            let has_floor = matches!(&terrain, Some(TerrainPreview::Live { state, .. }) if {
+                let world = state.borrow();
+                world.connected && world.motion_anchor_ready && !world.bundle_open &&
+                    voxel_collision::move_vertical_stance(world.cache.world(), camera.position, -0.001, stance,
+                        |cell| resident_cell(&world.cache, cell)).contact == voxel_collision::VerticalContact::Floor
+            });
+            if grounded != Some(has_floor) {
+                grounded = Some(has_floor);
+                let _ = canvas.set_attribute("data-grounded", if has_floor { "true" } else { "false" });
+            }
         }
         if let Some(TerrainPreview::Live { state, mining: Some(mine), .. }) = &mut terrain {
             let contact = controls.borrow().mining_contact;
@@ -2461,7 +2490,7 @@ fn start(
         let width = (f64::from(canvas.client_width()) * ratio).min(2048.0) as u32;
         let height = (f64::from(canvas.client_height()) * ratio).min(1536.0) as u32;
         let resized = width != canvas.width() || height != canvas.height();
-        let observer_draw = if (readonly_direct_observer || creative_place_fixture) && renderer.count() > 0 {
+        let observer_draw = if (readonly_direct_observer || creative_place_fixture || scoped_survival_stone) && renderer.count() > 0 {
             match &terrain {
                 Some(TerrainPreview::Live { state, .. }) => {
                     let scene = state.borrow();
@@ -2495,7 +2524,7 @@ fn start(
                     if door_use_enabled {
                         state.borrow_mut().door_rendered_open = None;
                     }
-                    if creative_break_fixture {
+                    if creative_break_fixture || scoped_survival_stone {
                         state.borrow_mut().creative_break_open_drawn = false;
                     }
                     if readonly_direct_observer {

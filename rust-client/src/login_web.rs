@@ -1852,6 +1852,7 @@ impl Probe {
                     && self.window.match_media("(any-pointer: coarse)").ok().flatten()
                         .is_some_and(|query| query.matches()),
                 live.survival_hotbar_trial.is_some(),
+                false, // scoped stone operator not yet enabled
             )?;
             live.renderer = Some(renderer);
             live.started = true;
