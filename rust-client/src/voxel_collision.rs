@@ -8,6 +8,15 @@ use crate::{
 
 const BODY_RADIUS: f32 = 0.30;
 pub const EYE_HEIGHT: f32 = 1.62;
+
+impl PlayerStance {
+    fn anchor_to_head(self) -> f32 {
+        match self {
+            Self::Standing => HEAD_ABOVE_EYES,
+            Self::Crouching => self.body_height() - EYE_HEIGHT,
+        }
+    }
+}
 const HEAD_ABOVE_EYES: f32 = 0.18;
 const MAX_AXIS_STEP: f32 = 0.20;
 const MAX_MOVE: f32 = 4.0;
@@ -161,6 +170,18 @@ pub fn move_horizontal_loaded(
     world: &World,
     eye: [f32; 3],
     delta: [f32; 2],
+    loaded: impl FnMut([i32; 3]) -> bool,
+) -> HorizontalMove {
+    move_horizontal_stance(world, eye, delta, PlayerStance::Standing, loaded)
+}
+
+/// Positions retain the standing-equivalent eye anchor even while the body
+/// is shorter. They are not the crouched viewing position.
+pub fn move_horizontal_stance(
+    world: &World,
+    eye: [f32; 3],
+    delta: [f32; 2],
+    stance: PlayerStance,
     mut loaded: impl FnMut([i32; 3]) -> bool,
 ) -> HorizontalMove {
     let mut out = HorizontalMove {
@@ -188,7 +209,7 @@ pub fn move_horizontal_loaded(
             if amount == 0.0 {
                 continue;
             }
-            let body = horizontal_body(out.eye);
+            let body = horizontal_body(out.eye, stance);
             let min = body.min();
             let max = body.max();
             let current = f64::from(out.eye[axis]);
@@ -284,13 +305,13 @@ enum HorizontalBlocker {
     Unknown,
 }
 
-fn horizontal_body([x, y, z]: [f32; 3]) -> Aabb {
+fn horizontal_body([x, y, z]: [f32; 3], stance: PlayerStance) -> Aabb {
     let [x, y, z] = [x, y, z].map(f64::from);
     let radius = f64::from(BODY_RADIUS);
     let epsilon = f64::from(EDGE_EPSILON);
     Aabb::new(
         [x - radius, y - f64::from(EYE_HEIGHT) + epsilon, z - radius],
-        [x + radius - epsilon, y + f64::from(HEAD_ABOVE_EYES) - epsilon, z + radius - epsilon],
+        [x + radius - epsilon, y + f64::from(stance.anchor_to_head()) - epsilon, z + radius - epsilon],
     )
     .expect("bounded, finite horizontal player body")
 }
@@ -497,6 +518,28 @@ pub fn move_vertical(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crouch_sweep_enters_low_gap_without_changing_the_motion_anchor() {
+        let mut world = World::default();
+        // A full cube at y=2 leaves 1.5 blocks above feet on a half slab.
+        world.set_block(1, 2, 0, 1);
+        let anchor = [0.5, 0.5 + EYE_HEIGHT, 0.5];
+        let stand = move_horizontal_loaded(&world, anchor, [1.0, 0.0], |_| true);
+        assert!(stand.horizontal_collision);
+        assert!((stand.eye[0] - 0.7).abs() < 0.002);
+        let crouch = move_horizontal_stance(
+            &world, anchor, [1.0, 0.0], PlayerStance::Crouching, |_| true,
+        );
+        assert!((crouch.eye[0] - 1.5).abs() < 0.00001);
+        assert_eq!(crouch.eye[1..], anchor[1..]);
+        assert!(!crouch.horizontal_collision);
+        let unknown = move_horizontal_stance(
+            &world, anchor, [1.0, 0.0], PlayerStance::Crouching, |[x, _, _]| x == 0,
+        );
+        assert!(unknown.blocked_by_unknown);
+        assert!(!unknown.horizontal_collision);
+    }
 
     #[test]
     fn exact_low_ceiling_prevents_standing_but_crouch_fits_without_moving_feet() {
