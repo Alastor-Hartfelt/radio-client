@@ -123,7 +123,7 @@ try {
   await hit('one', 0); // At 1/16, layer 1 is selectable.
   await hit('one', 1); // At 3/16, the same beam hits backing stone.
   await hit('eight', 2); // At 15.5/16, layer 8 still targets to the full block top.
-  assert.deepEqual(ray.peer.rays, [[8, 2, 7], [8, 2, 6], [10, 2, 7]]);
+  assert.deepEqual(ray.peer.rays, [[8, 3, 7], [8, 3, 6], [10, 3, 7]]);
 
   await aim(ray, snowPose('one', 2), true);
   const before = PNG.sync.read(await ray.canvas.screenshot());
@@ -139,7 +139,7 @@ try {
   const full = centerSnowPixels(PNG.sync.read(await ray.canvas.screenshot()));
   assert.ok(full > shallow * 3, `authoritative layer 8 must visibly deepen the center surface, got ${shallow}/${full}`);
   await hit('one', 1);
-  assert.deepEqual(ray.peer.rays.at(-1), [8, 2, 7], 'authoritative depth also changes the ray target');
+  assert.deepEqual(ray.peer.rays.at(-1), [8, 3, 7], 'authoritative depth also changes the ray target');
   await ray.canvas.focus();
   await ray.page.keyboard.down('w');
   try { await until(() => ray.peer.movement.length > 0, 'ray session did not produce Play movement'); }

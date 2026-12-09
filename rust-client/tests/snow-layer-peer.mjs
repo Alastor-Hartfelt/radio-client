@@ -11,6 +11,7 @@ const one = 6919;
 const eight = 6926;
 const bands = { one: 8, eight: 10 };
 const eye = 1.62;
+const wallY = 3; // Keep even the lowest beam's player body above the underlying grass.
 const fractions = [1 / 16, 3 / 16, 15.5 / 16];
 
 function varint(value) {
@@ -26,12 +27,12 @@ function hitPosition(x, y, z) {
 }
 
 function depthUpdate() {
-  return Buffer.concat([Buffer.from([8]), hitPosition(8, 2, 7), varint(eight)]);
+  return Buffer.concat([Buffer.from([8]), hitPosition(8, wallY, 7), varint(eight)]);
 }
 
 export function snowPose(lane, heightIndex) {
   assert.ok(Object.hasOwn(bands, lane) && Object.hasOwn(fractions, heightIndex));
-  return { position: [bands[lane] + 0.5, 2 + fractions[heightIndex] - eye, 11.5], yaw: 180, pitch: 0 };
+  return { position: [bands[lane] + 0.5, wallY + fractions[heightIndex] - eye, 11.5], yaw: 180, pitch: 0 };
 }
 
 export function fixtureSnowColumn() {
@@ -46,7 +47,7 @@ export function fixtureSnowColumn() {
         if (y === 1 && (z === 11 || z === 12)) {
           index = x === 7 || x === 8 ? 3 : x === 10 || x === 11 ? 4 : x === 4 ? 2 : 0;
         }
-        if (y === 2 && (z === 6 || z === 7) && (x === 8 || x === 10)) {
+        if (y === wallY && (z === 6 || z === 7) && (x === 8 || x === 10)) {
           index = z === 6 ? 2 : x === 8 ? 3 : 4;
         }
         if (index) ++occupied;
@@ -70,7 +71,7 @@ export function createSnowLayerPeer({ send, gravity = false }) {
   const peer = createDirectInteractivePeer({
     send, column: fixtureSnowColumn,
     validateMovement({ x, y, z, onGround }) {
-      if (!gravity) return x >= 8.4 && x <= 10.6 && y >= 0.4 && y <= 1.5 && z > 8.5 && z <= 11.6;
+      if (!gravity) return x >= 8.4 && x <= 10.6 && y >= 1.4 && y <= 2.5 && z > 8.5 && z <= 11.6;
       const support = x >= 10.3 ? 1.875 : x < 5 ? 2 : 1;
       return z >= 11.35 && z <= 12.65 && y >= 0.997 && y <= 3 &&
         (!onGround || Math.abs(y - support) < 0.003);
@@ -82,13 +83,13 @@ export function createSnowLayerPeer({ send, gravity = false }) {
         const z = lane === 'eight' || deepened || height === 0 ? 7 : 6;
         assert.equal(message.length, 26);
         assert.equal(message[1], 0);
-        assert.deepEqual(message.subarray(2, 10), hitPosition(bands[lane], 2, z),
+        assert.deepEqual(message.subarray(2, 10), hitPosition(bands[lane], wallY, z),
           'snow target height must choose front layer or stone backing exactly');
         assert.equal(message[10], 3, 'south face');
         assert.ok([11, 15, 19].every((offset, i) =>
           Math.abs(message.readFloatBE(offset) - [0.5, fractions[height], 1][i]) < 0.003));
         assert.deepEqual(message.subarray(23), Buffer.from([0, 0, results.length + 1]));
-        pending.hit = [bands[lane], 2, z];
+        pending.hit = [bands[lane], wallY, z];
         return true;
       }
       if (message[0] === 0x3f) {
@@ -125,8 +126,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     assert.deepEqual([...body.subarray(start - 7, start)], [0, 9, 1, 0x87, 0x36, 0x8e, 0x36]);
     assert.equal(body.readInt16BE(start - 13), 270);
     const index = (x, y, z) => Number((body.readBigUInt64BE(start + (16 * y + z) * 8) >> BigInt(x * 4)) & 15n);
-    assert.deepEqual([index(8, 2, 7), index(10, 2, 7), index(8, 2, 6)], [3, 4, 2]);
+    assert.deepEqual([index(8, 3, 7), index(10, 3, 7), index(8, 3, 6)], [3, 4, 2]);
     assert.deepEqual([index(8, 1, 12), index(10, 1, 12), index(4, 1, 12), index(8, 0, 12)], [3, 4, 2, 1]);
-    assert.deepEqual(depthUpdate(), Buffer.from('0800000200000070028e36', 'hex'));
+    assert.deepEqual(depthUpdate(), Buffer.from('0800000200000070038e36', 'hex'));
   });
 }
