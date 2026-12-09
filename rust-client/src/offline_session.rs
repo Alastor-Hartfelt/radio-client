@@ -26,7 +26,7 @@ use crate::{
     interaction_ack::{AckError, InteractionAck, BLOCK_CHANGED_ACK_ID},
     interactions::{self, BlockHit, DigAction, Hand, InteractionError},
     inventory_swap::{InventorySwap, InventorySwapError},
-    inventory_wire::{self, InventoryError, InventoryPacket, ItemStack},
+    inventory_wire::{self, InventoryError, InventoryPacket, ItemStack, ReadonlyInventory, ReadonlyInventoryError},
     login::{self, ClientboundLogin, LoginError, WireUuid},
     network_chunk::{NetworkChunk, NetworkChunkError, NetworkLight},
     play::{self, Movement, MovementChange, PlayError, PlayPacket, PlayerPosition},
@@ -68,6 +68,8 @@ pub enum SessionError {
     InventoryState(ClientInventoryError),
     InventorySwap(InventorySwapError),
     FixtureMenuUnsafe,
+    ReadonlyInventory(ReadonlyInventoryError),
+    FixtureInventoryReadonly,
     CraftingWire(CraftingWireError),
     FixtureCraft(FixtureCraftError),
     ConfigSafety(ConfigSafetyError),
@@ -214,6 +216,7 @@ pub struct OfflineSession {
     chunk_pacer: Option<ChunkPacer>,
     play_bundle: PlayBundle,
     inventory: ClientInventory,
+    readonly_inventory: Option<ReadonlyInventory>,
     inventory_swap: InventorySwap,
     fixture_craft: FixtureCraft,
     fixture_sidebar: Option<FixtureSidebar>,
@@ -231,6 +234,40 @@ pub struct OfflineSession {
 }
 
 impl OfflineSession {
+    /// Dedicated synthetic Direct fixture. It never enables editable stacks.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_readonly_inventory(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh {
+            return Err(SessionError::WrongPhase);
+        }
+        if self.readonly_inventory.is_some() || self.fixture_craft.status() != FixtureCraftStatus::Disarmed {
+            return Err(SessionError::FixtureInventoryReadonly);
+        }
+        self.readonly_inventory = Some(ReadonlyInventory::default());
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn readonly_inventory_view(&self) -> Option<inventory_wire::ReadonlyInventoryView> {
+        self.readonly_inventory.as_ref()?.view()
+    }
+
+    pub(crate) fn disconnect_fixture_readonly_inventory(&mut self) {
+        if let Some(inventory) = &mut self.readonly_inventory {
+            inventory.clear();
+        }
+        // Never switch an already-armed session to a mutable inventory after
+        // clearing data, even if a stale caller still owns a session handle.
+    }
+
+    fn require_editable_inventory(&self) -> Result<(), SessionError> {
+        if self.readonly_inventory.is_some() {
+            Err(SessionError::FixtureInventoryReadonly)
+        } else {
+            Ok(())
+        }
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn arm_fixture_pickup(&mut self) -> Result<(), SessionError> {
         if self.phase != Phase::Fresh || self.fixture_pickup {
@@ -484,6 +521,9 @@ impl OfflineSession {
         relative_hit: [f64; 3],
         attack: bool,
     ) -> Result<Vec<u8>, SessionError> {
+        if self.readonly_inventory.is_some() {
+            return Ok(Vec::new());
+        }
         if self.phase != Phase::Play || self.entities.get(id).is_none() {
             return Ok(Vec::new());
         }
@@ -559,6 +599,7 @@ impl OfflineSession {
     /// Only the explicitly authorized synthetic crafting preview enables
     /// its one recipe. Standard Java and direct sessions remain disarmed.
     pub fn arm_fixture_craft(&mut self) -> Result<(), SessionError> {
+        self.require_editable_inventory()?;
         if self.phase != Phase::Fresh {
             return Err(SessionError::WrongPhase);
         }
@@ -576,6 +617,7 @@ impl OfflineSession {
     }
 
     pub fn fill_fixture_recipe(&mut self) -> Result<Vec<u8>, SessionError> {
+        self.require_editable_inventory()?;
         if self.phase != Phase::Play {
             return Err(SessionError::WrongPhase);
         }
@@ -596,6 +638,7 @@ impl OfflineSession {
     /// Browser transports do not call this. The pickup remains unconfirmed
     /// until a newer authoritative fixture snapshot; never force a resync.
     pub fn pickup_fixture_craft_output(&mut self) -> Result<Vec<u8>, SessionError> {
+        self.require_editable_inventory()?;
         if self.phase != Phase::Play {
             return Err(SessionError::WrongPhase);
         }
@@ -616,6 +659,7 @@ impl OfflineSession {
     /// the player menu. Never called implicitly by login or a menu-0 packet.
     /// Call after initial spawn and before the fixture's full menu snapshot.
     pub fn enable_fixture_inventory_swaps(&mut self) -> Result<(), SessionError> {
+        self.require_editable_inventory()?;
         if self.phase != Phase::Play || self.play_entry().and_then(|entry| entry.position).is_none()
         {
             return Err(SessionError::WrongPhase);
@@ -644,6 +688,7 @@ impl OfflineSession {
         source_menu_slot: i16,
         hotbar_button: u8,
     ) -> Result<(), SessionError> {
+        self.require_editable_inventory()?;
         if self.phase != Phase::Play {
             return Err(SessionError::WrongPhase);
         }
@@ -665,6 +710,7 @@ impl OfflineSession {
         source_menu_slot: i16,
         hotbar_button: u8,
     ) -> Result<Vec<u8>, SessionError> {
+        self.require_editable_inventory()?;
         if self.phase != Phase::Play {
             return Err(SessionError::WrongPhase);
         }
@@ -688,6 +734,9 @@ impl OfflineSession {
     }
 
     pub fn select_hotbar(&mut self, slot: u8) -> Result<Vec<u8>, SessionError> {
+        if self.readonly_inventory.is_some() {
+            return Ok(Vec::new());
+        }
         if self.phase != Phase::Play {
             return Err(SessionError::WrongPhase);
         }
@@ -706,6 +755,9 @@ impl OfflineSession {
     }
 
     fn apply_inventory_packet(&mut self, id: i32, bytes: &[u8]) -> Result<(), SessionError> {
+        if let Some(inventory) = self.readonly_inventory.as_mut() {
+            return inventory.observe(id, bytes).map_err(SessionError::ReadonlyInventory);
+        }
         let packet = inventory_wire::decode_clientbound(id, bytes).map_err(|error| {
             self.disable_fixture_inventory_swaps();
             self.fixture_craft.invalidate();
@@ -766,6 +818,9 @@ impl OfflineSession {
         hit: BlockHit,
         break_block: bool,
     ) -> Result<Vec<u8>, SessionError> {
+        if self.readonly_inventory.is_some() {
+            return Ok(Vec::new());
+        }
         if self.phase != Phase::Play || self.play_entry().and_then(|entry| entry.position).is_none()
         {
             return Err(SessionError::WrongPhase);
@@ -820,6 +875,7 @@ impl OfflineSession {
         }
         let mut bytes = encode_login_handshake(host, port).map_err(SessionError::Handshake)?;
         bytes.extend(login::encode_login_start(name, uuid).map_err(SessionError::Login)?);
+        self.readonly_inventory = None;
         self.disconnect_fixture_sidebar();
         self.disconnect_fixture_pickup();
         self.disconnect_fixture_head_yaw();
@@ -926,6 +982,7 @@ impl OfflineSession {
     }
 
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
+        self.disconnect_fixture_readonly_inventory();
         self.discard_combat_observations();
         self.disconnect_fixture_sidebar();
         self.disconnect_fixture_pickup();
@@ -1210,6 +1267,22 @@ impl OfflineSession {
             | CLIENTBOUND_OPEN_SIGN_EDITOR
                 if self.phase == Phase::Play =>
             {
+                if let Some(inventory) = self.readonly_inventory.as_mut() {
+                    let clears = match packet.id {
+                        CLIENTBOUND_OPEN_SCREEN => {
+                            crafting_wire::decode_open_screen(&packet.payload)
+                                .map_err(SessionError::CraftingWire)?;
+                            true
+                        }
+                        CLIENTBOUND_CONTAINER_CLOSE => decode_varint(&packet.payload)
+                            .is_ok_and(|(id, width)| id >= 0 && width == packet.payload.len()),
+                        _ => false,
+                    };
+                    if clears {
+                        inventory.clear();
+                    }
+                    return Ok(Vec::new());
+                }
                 // These screens are not implemented. Even an unrecognized
                 // payload makes the fixture's menu-0 assumption unsafe.
                 self.disable_fixture_inventory_swaps();
@@ -1446,6 +1519,7 @@ impl OfflineSession {
                 let layout = self
                     .dimension_layout(login.spawn.dimension_type)
                     .ok_or(SessionError::UnknownDimension(login.spawn.dimension_type))?;
+                self.disconnect_fixture_readonly_inventory();
                 self.player_status.mode = spawn_game_mode(login.spawn.game_mode);
                 self.play_entry = Some(PlayEntry {
                     player_id: login.player_id,
@@ -1471,6 +1545,7 @@ impl OfflineSession {
                 entry.dimension = respawn.spawn.dimension.to_owned();
                 entry.layout = layout;
                 entry.position = None;
+                self.disconnect_fixture_readonly_inventory();
                 self.fixture_craft.invalidate();
                 self.queue_scene(SceneUpdate::Reset)?;
                 self.entities.clear();
@@ -2442,6 +2517,49 @@ mod tests {
         assert!(direct(&mut session, TAKE_ITEM_ENTITY_ID, &[42, 43, 1, 0]).is_err());
         assert_eq!(session.phase, Phase::Stopped);
         assert!(session.take_fixture_pickup().is_none());
+    }
+
+    #[test]
+    fn direct_readonly_inventory_receives_without_writes_and_rolls_back_invalid_snapshot() {
+        fn direct(s: &mut OfflineSession, id: i32, payload: &[u8]) -> Result<Vec<u8>, SessionError> {
+            s.step_direct_packet(Packet { id, payload: payload.to_vec() })
+        }
+        let mut state = OfflineSession::default();
+        state.arm_fixture_readonly_inventory().unwrap();
+        assert_eq!(state.arm_fixture_craft(), Err(SessionError::FixtureInventoryReadonly));
+        state.begin_direct_configuration().unwrap();
+        let dimension = b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        direct(&mut state, 7, dimension).unwrap();
+        direct(&mut state, 3, &[]).unwrap();
+        state.enter_play().unwrap();
+        let login = b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00";
+        direct(&mut state, play::CLIENTBOUND_LOGIN, login).unwrap();
+        let mut full = vec![0, 1, 46];
+        full.extend([0; 36]);
+        full.extend([1, 1, 1, 0, 3, 7]);
+        full.extend([0; 10]);
+        let hotbar = state.hotbar();
+        assert!(direct(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT, &full).unwrap().is_empty());
+        assert!(direct(&mut state, inventory_wire::CLIENTBOUND_HELD_SLOT, &[2]).unwrap().is_empty());
+        let observed = state.readonly_inventory_view();
+        assert_eq!(observed.unwrap().component_slots, 1);
+        assert_eq!(observed.unwrap().selected_hotbar, Some(2));
+        assert!(state.select_hotbar(0).unwrap().is_empty());
+        assert_eq!(state.enable_fixture_inventory_swaps(), Err(SessionError::FixtureInventoryReadonly));
+        assert_eq!(state.swap_fixture_hotbar(9, 0), Err(SessionError::FixtureInventoryReadonly));
+        assert_eq!(state.fill_fixture_recipe(), Err(SessionError::FixtureInventoryReadonly));
+        assert_eq!(state.hotbar(), hotbar);
+        assert_eq!(state.readonly_inventory_view(), observed);
+        let mut malformed = full.clone();
+        malformed[1] = 2;
+        malformed.pop();
+        malformed.extend([1, 1, 1, 0, 1]);
+        assert!(direct(&mut state, inventory_wire::CLIENTBOUND_CONTAINER_CONTENT, &malformed).is_err());
+        assert_eq!(state.phase, Phase::Stopped);
+        assert_eq!(state.readonly_inventory_view(), observed);
+        state.disconnect_fixture_readonly_inventory();
+        assert!(state.readonly_inventory_view().is_none());
+        assert_eq!(state.swap_fixture_hotbar(9, 0), Err(SessionError::FixtureInventoryReadonly));
     }
 
     #[test]
