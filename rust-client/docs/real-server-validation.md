@@ -124,6 +124,15 @@ and carried stack. Slot updates and cursor updates alone lack a common
 transaction identifier and cannot prove acceptance. The test does not send
 a Close Container packet to try to recover from a replaced menu.
 
+When the current owner’s matching server Close Container (`0x11`) is
+committed, the page removes the old menu and its cursor/result controls
+without sending a Close packet. It drops held input and returns focus to
+the existing canvas only if the old menu had focus. Fresh horizontal
+movement on the same connection after a previously visible, authoritative
+pickup completes the close-and-return check. A prior move, stale key
+repeat, or late menu content is not evidence. The browser does not infer
+that the old cursor became a hotbar stack.
+
 This is a desktop WebGL2 synthetic fixture, not proof of compatibility with
 a live world, arbitrary menu types, other recipes, or touch interactions.
 The ordinary Rust preview and the separate read-only Local Play page are
