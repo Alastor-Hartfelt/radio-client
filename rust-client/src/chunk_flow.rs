@@ -207,3 +207,154 @@ fn varint(data: &mut &[u8]) -> Result<i32, ChunkFlowError> {
     *data = &data[len..];
     Ok(value)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_776_clientbound_wire_vectors() {
+        assert_eq!(decode_chunk_flow(12, &[]), Ok(ChunkFlowPacket::Start));
+        assert_eq!(
+            decode_chunk_flow(11, &[0x80, 0x02]),
+            Ok(ChunkFlowPacket::Finish { count: 256 })
+        );
+        assert_eq!(
+            decode_chunk_flow(94, &[0xef, 0xff, 0xff, 0xff, 0x0f, 0xac, 0x02]),
+            Ok(ChunkFlowPacket::CacheCenter { x: -17, z: 300 })
+        );
+        assert_eq!(
+            decode_chunk_flow(95, &[32]),
+            Ok(ChunkFlowPacket::CacheRadius { radius: 32 })
+        );
+        assert_eq!(
+            decode_chunk_flow(111, &[8]),
+            Ok(ChunkFlowPacket::SimulationDistance { distance: 8 })
+        );
+        assert_eq!(
+            decode_chunk_flow(13, &[]),
+            Err(ChunkFlowError::UnsupportedPacket(13))
+        );
+    }
+
+    #[test]
+    fn malformed_control_packets_are_rejected() {
+        let negative = [255, 255, 255, 255, 15];
+        for (id, data, error) in [
+            (12, &[0][..], ChunkFlowError::TrailingBytes),
+            (11, &[0, 0], ChunkFlowError::TrailingBytes),
+            (11, &[0x81, 0x02], ChunkFlowError::InvalidBatchCount(257)),
+            (11, &negative, ChunkFlowError::InvalidBatchCount(-1)),
+            (
+                11,
+                &[128, 128, 128, 128, 128],
+                ChunkFlowError::InvalidVarInt,
+            ),
+            (94, &[0], ChunkFlowError::Truncated),
+            (95, &[128], ChunkFlowError::Truncated),
+            (95, &[65], ChunkFlowError::InvalidCacheDistance(65)),
+            (111, &negative, ChunkFlowError::InvalidCacheDistance(-1)),
+        ] {
+            assert_eq!(decode_chunk_flow(id, data), Err(error));
+        }
+    }
+
+    #[test]
+    fn ack_float_is_big_endian_and_only_finite_supported_rates_are_encoded() {
+        assert_eq!(encode_chunk_batch_ack(2.5), Ok([11, 0x40, 0x20, 0, 0]));
+        assert_eq!(encode_chunk_batch_ack(64.0), Ok([11, 0x42, 0x80, 0, 0]));
+        assert!(encode_chunk_batch_ack(0.01).is_ok());
+        for rate in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -2.0,
+            0.0,
+            0.009,
+            64.01,
+        ] {
+            assert_eq!(
+                encode_chunk_batch_ack(rate),
+                Err(ChunkFlowError::InvalidRate)
+            );
+        }
+    }
+
+    #[test]
+    fn only_matching_batch_finishes_acknowledge_and_allow_next_batch() {
+        let mut pacer = ChunkPacer::new(2.5).unwrap();
+        assert_eq!(pacer.accepted_chunk(), Err(ChunkFlowError::NoOpenBatch));
+        assert_eq!(
+            pacer.handle_control(ChunkFlowPacket::Finish { count: 0 }),
+            Err(ChunkFlowError::NoOpenBatch)
+        );
+        assert_eq!(pacer.handle_control(ChunkFlowPacket::Start), Ok(None));
+        assert_eq!(
+            pacer.handle_control(ChunkFlowPacket::Start),
+            Err(ChunkFlowError::AlreadyInBatch)
+        );
+        pacer.accepted_chunk().unwrap();
+        assert_eq!(
+            pacer.handle_control(ChunkFlowPacket::Finish { count: 2 }),
+            Err(ChunkFlowError::BatchCountMismatch {
+                advertised: 2,
+                accepted: 1
+            })
+        );
+        assert_eq!(pacer.pending_chunks(), Some(1));
+        assert_eq!(pacer.set_rate(f32::NAN), Err(ChunkFlowError::InvalidRate));
+        assert_eq!(
+            pacer.handle_control(ChunkFlowPacket::Finish { count: 1 }),
+            Ok(Some([11, 0x40, 0x20, 0, 0]))
+        );
+        assert_eq!(pacer.pending_chunks(), None);
+
+        pacer.handle_control(ChunkFlowPacket::Start).unwrap();
+        pacer.set_rate(64.0).unwrap();
+        assert_eq!(
+            pacer.handle_control(ChunkFlowPacket::Finish { count: 0 }),
+            Ok(Some([11, 0x42, 0x80, 0, 0]))
+        );
+    }
+
+    #[test]
+    fn count_limit_and_independent_cache_updates_remain_bounded() {
+        let mut pacer = ChunkPacer::new(1.0).unwrap();
+        pacer.handle_control(ChunkFlowPacket::Start).unwrap();
+        for _ in 0..MAX_BATCH_CHUNKS {
+            pacer.accepted_chunk().unwrap();
+        }
+        assert_eq!(pacer.accepted_chunk(), Err(ChunkFlowError::BatchLimit(256)));
+        assert_eq!(
+            pacer.handle_control(ChunkFlowPacket::Finish { count: 257 }),
+            Err(ChunkFlowError::InvalidBatchCount(257))
+        );
+        assert_eq!(
+            pacer.handle_control(ChunkFlowPacket::CacheRadius { radius: 64 }),
+            Ok(None)
+        );
+        assert_eq!(
+            pacer.handle_control(ChunkFlowPacket::CacheRadius { radius: u32::MAX }),
+            Err(ChunkFlowError::InvalidCacheDistance(u32::MAX as i64))
+        );
+        pacer
+            .handle_control(ChunkFlowPacket::CacheCenter { x: -123, z: 456 })
+            .unwrap();
+        pacer
+            .handle_control(ChunkFlowPacket::SimulationDistance { distance: 8 })
+            .unwrap();
+        assert_eq!(
+            pacer.cache_hints(),
+            ChunkCacheHints {
+                center: Some((-123, 456)),
+                radius: Some(64),
+                simulation_distance: Some(8),
+            }
+        );
+        assert_eq!(pacer.pending_chunks(), Some(256));
+        assert!(pacer
+            .handle_control(ChunkFlowPacket::Finish { count: 256 })
+            .unwrap()
+            .is_some());
+    }
+}
