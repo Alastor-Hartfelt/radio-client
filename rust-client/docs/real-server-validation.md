@@ -698,3 +698,23 @@ component after fresh Join, unchanged camera and focus, and no stale
 history. Only a root literal or a bounded plain text compound is shown.
 The exact native indication type=text is recognized once; other types,
 styles, event properties and rich chat semantics stay unprojected.
+
+## Read-only touch camera look
+
+On the exact read-only Local Preview page, a trusted touch drag on the
+active rendered canvas turns the local camera. Only one canvas contact
+owns look at a time, separately from the D-pad. The input is bounded at
+96 CSS pixels per axis per displayed frame. Other pointer types, scripts,
+canceled contacts and a contact from an old viewport or world cannot
+own look or replay a motion. Leave and corrections retire captured input.
+
+In the packaged private EaglerX/Velocity test, Chromium emulated a
+390-pixel mobile viewport. A native swipe changed yaw and pitch with
+unchanged feet, no movement packets and a matching heartbeat, then a
+fresh D-pad press moved along the new heading through the same socket.
+There were no gameplay action writes. The portable Chromium test also
+checks exact look diagnostics, script and mouse inactivity, blur
+retirement, fresh rejoin with original view, and the scoped pad wire
+movement. This is emulated touch, not physical Android or Chromebook
+verification. The local Leave acknowledgment does not prove a normal
+upstream close.
