@@ -70,6 +70,7 @@ const DIRECT_CLOSE_GRACE_MS: i32 = 5_000;
 const DIRECT_DOOR: &str = "Synthetic direct EaglerX door passage completed";
 const DIRECT_COMBINED: &str = "Synthetic direct EaglerX combined local play completed";
 const DIRECT_SUSTAINED: &str = "Synthetic direct EaglerX interactive session completed";
+const DIRECT_SURVIVAL_STONE: &str = "Direct loopback one-shot survival stone completed";
 const DIRECT_SURVIVAL_HOTBAR: &str = "Direct loopback one-shot survival hotbar completed";
 const DIRECT_CREATIVE_PLACEMENT: &str = "Direct loopback one-shot creative placement completed";
 const DIRECT_CREATIVE_PASSAGE: &str = "Direct loopback one-shot creative passage completed";
@@ -208,7 +209,27 @@ struct SurvivalHotbarTrial {
     finished: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ScopedStonePhase {
+    #[default] Ready,
+    FirstStart,
+    Aborted,
+    SecondStart,
+    Finished,
+}
+
+#[derive(Default)]
+struct SurvivalStoneTrial {
+    phase: ScopedStonePhase,
+    revision: Option<u64>,
+    exact_air: bool,
+    invalid: bool,
+    passed: bool,
+    passage: Option<DoorPassage>,
+}
+
 struct LiveProbe {
+    survival_stone_trial: Option<SurvivalStoneTrial>,
     survival_hotbar_trial: Option<SurvivalHotbarTrial>,
     creative_trial: Option<CreativeTrial>,
     gpu: Option<LiveGpuHooks>,
@@ -269,6 +290,7 @@ impl LiveProbe {
         Ok(Self {
             creative_trial: None,
             survival_hotbar_trial: None,
+            survival_stone_trial: None,
             gpu: None,
             inventory_probe: false,
             jump_probe: false,
@@ -490,6 +512,8 @@ impl Probe {
                         OBSERVATION_COMPLETE
                     } else if let Some(trial) = self.live.as_ref().and_then(|live| live.creative_trial.as_ref()).filter(|trial| trial.finished) {
                         if trial.placement { DIRECT_CREATIVE_PLACEMENT } else if trial.direct_only { DIRECT_CREATIVE_PASSAGE } else { WISP_CREATIVE_PASSAGE }
+                    } else if self.live.as_ref().and_then(|live| live.survival_stone_trial.as_ref()).is_some_and(|trial| trial.passed) {
+                        DIRECT_SURVIVAL_STONE
                     } else if self.live.as_ref().and_then(|live| live.survival_hotbar_trial.as_ref()).is_some_and(|trial| trial.finished) {
                         DIRECT_SURVIVAL_HOTBAR
                     } else if self.live.as_ref().is_some_and(|live| live.door_probe) {
@@ -679,6 +703,8 @@ impl Probe {
         if self.done
             || !live.started
             || live.creative_trial.as_ref().is_some_and(|trial| trial.finished)
+            || live.survival_stone_trial.as_ref().is_some_and(|trial|
+                trial.invalid || trial.passed || !trusted_directional_attempt || !live.terrain.borrow().creative_break_open_drawn)
             || live.survival_hotbar_trial.as_ref().is_some_and(|trial|
                 !trial.readback || trial.invalid || trial.finished || !trusted_directional_attempt)
             || !live.terrain.borrow().motion_anchor_ready
@@ -800,7 +826,19 @@ impl Probe {
                 trial.finished
             } else { false }
         } else { false };
-        if creative_finished || hotbar_finished {
+        let stone_finished = if on_ground && trusted_directional_attempt && sent_or_queued_motion {
+            if let Some(trial) = self.live.as_mut().and_then(|live| live.survival_stone_trial.as_mut()) {
+                if trial.invalid || !trial.exact_air || trial.phase != ScopedStonePhase::Finished {
+                    false
+                } else {
+                    let passage = trial.passage.get_or_insert_with(|| DoorPassage::new(WISP_CREATIVE_BLOCK));
+                    passage.observe(camera, on_ground, collided);
+                    trial.passed = passage.crossed && passage.from_north == Some(false) && camera.position[2] < 7.76;
+                    trial.passed
+                }
+            } else { false }
+        } else { false };
+        if creative_finished || hotbar_finished || stone_finished {
             self.engine.session_mut().finish_play_input()
                 .map_err(|error| JsValue::from_str(&format!("incomplete creative fixture input: {error:?}")))?;
             if self.finish_when_writes_drain() {
@@ -1098,7 +1136,68 @@ impl Probe {
         }
     }
 
+    fn send_scoped_survival_stone(&mut self, hit: Hit, action: DigAction) -> Result<bool, JsValue> {
+        let session = self.engine.session();
+        let revision = session.position_revision();
+        if self.done || !matches!(&self.transport, Transport::Direct)
+            || hit.block != [8, 1, 8] || hit.face != Face::South || !hit.distance.is_finite()
+            || hit.distance > 3.0 || session.status_snapshot().mode != Some(GameMode::Survival)
+            || session.bundle_open() || !session.scoped_stone_mining_hand()
+        {
+            return Ok(false);
+        }
+        let Some(pose) = session.play_entry().and_then(|entry| entry.position) else { return Ok(false); };
+        let [x, y, z] = pose.position;
+        if (x - 8.5).abs() > 0.04 || (y - 1.0).abs() > 0.02 || (z - 11.5).abs() > 0.04
+            || ((pose.rotation.yaw - 180.0 + 180.0).rem_euclid(360.0) - 180.0).abs() > 0.3
+            || (pose.rotation.pitch - 22.0).abs() > 0.3
+        {
+            return Ok(false);
+        }
+        let Some(live) = &mut self.live else { return Ok(false); };
+        {
+            let terrain = live.terrain.borrow();
+            if !live.started || !terrain.connected || !terrain.motion_anchor_ready || terrain.bundle_open
+                || terrain.readonly_observer_drawn_at.is_none_or(|(epoch, _)| epoch != terrain.motion_epoch)
+                || terrain.cache.column([0, 0]).is_none()
+                || terrain.cache.world().block(8, 1, 8) != crate::terrain_view::PreviewMaterial::Stone as u32
+            {
+                return Ok(false);
+            }
+        }
+        let Some(trial) = live.survival_stone_trial.as_mut() else { return Ok(false); };
+        if trial.invalid || trial.revision.is_some_and(|before| before != revision) {
+            return Ok(false);
+        }
+        let next = match (trial.phase, action) {
+            (ScopedStonePhase::Ready, DigAction::Start) => ScopedStonePhase::FirstStart,
+            (ScopedStonePhase::FirstStart, DigAction::Abort) => ScopedStonePhase::Aborted,
+            (ScopedStonePhase::Aborted, DigAction::Start) if session.fixture_block_action_acknowledged()
+                => ScopedStonePhase::SecondStart,
+            (ScopedStonePhase::SecondStart, DigAction::Finish) if session.fixture_mining_continuation()
+                => ScopedStonePhase::Finished,
+            (ScopedStonePhase::SecondStart, DigAction::Abort) => {
+                trial.invalid = true;
+                ScopedStonePhase::SecondStart
+            }
+            _ => return Ok(false),
+        };
+        let bytes = self.engine.session_mut().encode_fixture_mining(Self::block_action_hit(hit), action)
+            .map_err(|_| JsValue::from_str("native Survival stone action failed"))?;
+        if bytes.is_empty() { return Ok(false); }
+        trial.revision = Some(revision);
+        trial.phase = next;
+        self.send_session_frames(&bytes)?;
+        if let Some(live) = &self.live {
+            Self::sync_mining(self.engine.session(), &mut live.terrain.borrow_mut());
+        }
+        Ok(true)
+    }
+
     fn send_mining(&mut self, hit: Hit, action: DigAction) -> Result<bool, JsValue> {
+        if self.live.as_ref().is_some_and(|live| live.survival_stone_trial.is_some()) {
+            return self.send_scoped_survival_stone(hit, action);
+        }
         if self.done
             || self.observation_minimum_ms.is_some()
             || !matches!(&self.transport, Transport::Direct)
@@ -1426,6 +1525,10 @@ impl Probe {
             matches!(update, SceneUpdate::Blocks(changes) if (!trial.placement || changes.len() == 1)
                 && changes.iter().any(|change| [change.x, change.y, change.z] == [8, 1, 8] && change.state_id == state))
         }));
+        let stone_air = live.survival_stone_trial.is_some() && updates.iter().any(|update| {
+            matches!(update, SceneUpdate::Blocks(changes) if changes.len() == 1 && changes.iter().any(|change|
+                [change.x, change.y, change.z] == [8, 1, 8] && change.state_id == crate::world::AIR))
+        });
         if reset_scene {
             if let Some(trial) = live.creative_trial.as_mut() {
                 trial.invalidate();
@@ -1713,6 +1816,24 @@ impl Probe {
                     trial.passage = None;
                 }
             }
+            if let Some(trial) = live.survival_stone_trial.as_mut() {
+                if reset_scene || trial.revision.is_some_and(|revision| revision != session.position_revision())
+                    || (stone_air && trial.phase != ScopedStonePhase::Finished)
+                    || (trial.phase != ScopedStonePhase::Ready && !session.scoped_stone_mining_hand())
+                {
+                    trial.invalid = true;
+                }
+                let air = terrain.cache.column([0, 0]).is_some()
+                    && terrain.cache.world().block(8, 1, 8) == crate::world::AIR;
+                trial.exact_air |= !trial.invalid && trial.phase == ScopedStonePhase::Finished && stone_air;
+                if trial.exact_air && !air { trial.invalid = true; }
+                terrain.creative_break_open_ready = !trial.invalid && trial.exact_air && air
+                    && session.fixture_block_action_acknowledged();
+                if !terrain.creative_break_open_ready {
+                    terrain.creative_break_open_drawn = false;
+                    trial.passage = None;
+                }
+            }
             if live.door_probe {
                 let proof = session.fixture_door_open_proof();
                 if terrain.door_open_proof != proof {
@@ -1852,7 +1973,7 @@ impl Probe {
                     && self.window.match_media("(any-pointer: coarse)").ok().flatten()
                         .is_some_and(|query| query.matches()),
                 live.survival_hotbar_trial.is_some(),
-                false, // scoped stone operator not yet enabled
+                live.survival_stone_trial.is_some(),
             )?;
             live.renderer = Some(renderer);
             live.started = true;
@@ -2836,6 +2957,7 @@ struct DirectFixtureOptions {
     creative_trial: bool,
     creative_place: bool,
     survival_hotbar: bool,
+    survival_stone: bool,
     gpu: Option<LiveGpuHooks>,
     abort_signal: Option<AbortSignal>,
     inventory_probe: bool,
@@ -2932,6 +3054,15 @@ fn local_direct_live_impl(
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
     let mut live = LiveProbe::new()?;
+    if options.survival_stone {
+        if options.creative_trial || options.creative_place || options.survival_hotbar
+            || !options.mining_probe || !options.durability_mining_probe || options.jump_probe
+            || options.door_probe || options.craft_table_probe || observation.is_some() || preview.is_some()
+        {
+            return Err(JsValue::from_str("Direct Survival stone scope cannot overlap another fixture"));
+        }
+        live.survival_stone_trial = Some(SurvivalStoneTrial::default());
+    }
     if options.survival_hotbar {
         if options.creative_trial || options.creative_place || !options.readonly_inventory_probe
             || options.door_probe || options.craft_table_probe || observation.is_some() || preview.is_some()
@@ -3276,6 +3407,8 @@ fn start_probe(
                     live.system_chat_observed
                 } else if live.sidebar_probe {
                     live.sidebar_observed
+                } else if let Some(trial) = &live.survival_stone_trial {
+                    trial.passed && !trial.invalid
                 } else if let Some(trial) = &live.survival_hotbar_trial {
                     trial.finished && !trial.invalid
                 } else if live.readonly_inventory_probe {
