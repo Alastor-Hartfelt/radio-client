@@ -7,6 +7,12 @@ use web_sys::{
 
 use crate::{
     camera::Camera,
+    entity_cache::EntitySnapshot,
+    entity_mesh::{
+        entity_vertices, EntityProxy, ProxyKind, MAX_ENTITY_PROXIES, MAX_PROXY_COORDINATE,
+    },
+    entity_registry::{entity_type, EntityKind},
+    entity_target::{self, EntityHit, TargetBounds},
     input::Input,
     light_cache::LightCache,
     offline_session::HotbarSnapshot,
@@ -380,6 +386,7 @@ pub(crate) struct LiveTerrain {
     pub cache: TerrainCache,
     pub lighting: Option<LightCache>,
     pub hotbar: HotbarSnapshot,
+    pub entities: Vec<EntitySnapshot>,
     pub revision: u64,
     pub correction: Option<Camera>,
 }
@@ -391,7 +398,11 @@ pub(crate) enum FixtureAction {
 }
 
 type SelectionHook = Box<dyn FnMut(u8)>;
-type ActionHook = Box<dyn FnMut(Hit, FixtureAction)>;
+pub(crate) enum ActionTarget {
+    Block(Hit),
+    Entity(EntityHit),
+}
+type ActionHook = Box<dyn FnMut(ActionTarget, FixtureAction)>;
 type MotionHook = Box<dyn FnMut(f64, Camera, bool)>;
 
 enum TerrainPreview {
@@ -446,6 +457,34 @@ fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
         }
         all.extend(next);
     }
+    let proxies: Vec<_> = state
+        .entities
+        .iter()
+        .filter(|entity| {
+            entity
+                .position
+                .iter()
+                .all(|p| p.abs() <= MAX_PROXY_COORDINATE)
+        })
+        .take(MAX_ENTITY_PROXIES)
+        .map(|entity| EntityProxy {
+            kind: match entity_type(entity.kind) {
+                Some(EntityKind::Player) => ProxyKind::Player,
+                Some(EntityKind::Pig | EntityKind::Cow) => ProxyKind::Pig,
+                Some(EntityKind::Item) => ProxyKind::Item,
+                _ => ProxyKind::Other,
+            },
+            position: entity.position,
+            yaw: entity.yaw,
+            pitch: entity.pitch,
+        })
+        .collect();
+    let figures =
+        entity_vertices(&proxies).map_err(|e| err(&format!("invalid entity projection: {e:?}")))?;
+    if figures.len() > 65_536 * 54 - all.len() {
+        return Err(err("Combined mesh exceeds the display budget."));
+    }
+    all.extend(figures);
     Ok(all)
 }
 
@@ -662,14 +701,30 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         if let (Some(command), Some(TerrainPreview::Live { state, action, .. })) =
             (requested_action, &mut terrain)
         {
-            let hit = voxel_target::target(
-                state.borrow().cache.world(),
+            let scene = state.borrow();
+            let block =
+                voxel_target::target(scene.cache.world(), camera.position, camera.forward(), 5.0);
+            let entity = entity_target::nearest(
                 camera.position,
                 camera.forward(),
-                5.0,
+                block.map_or(5.0, |hit| hit.distance),
+                scene.entities.iter().filter_map(|entity| {
+                    let bounds = entity_type(entity.kind)?.default_dimensions()?;
+                    Some(TargetBounds {
+                        id: entity.id,
+                        origin: entity.position,
+                        width: f64::from(bounds.width),
+                        height: f64::from(bounds.height),
+                    })
+                }),
             );
-            if let Some(hit) = hit {
-                action(hit, command);
+            drop(scene);
+            if let Some(hit) = entity
+                .filter(|hit| block.is_none_or(|block| hit.distance < f64::from(block.distance)))
+            {
+                action(ActionTarget::Entity(hit), command);
+            } else if let Some(hit) = block {
+                action(ActionTarget::Block(hit), command);
             }
         }
         let ratio = browser.device_pixel_ratio().clamp(1.0, 2.0);
@@ -709,6 +764,17 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
             frame_index += 1;
             let _ = canvas.set_attribute("data-frame", &frame_index.to_string());
             let _ = canvas.set_attribute("data-terrain-revision", &revision.to_string());
+            if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+                let scene = state.borrow();
+                let _ = canvas.set_attribute("data-entities", &scene.entities.len().to_string());
+                let _ = canvas.set_attribute(
+                    "data-entity-lead-x",
+                    &scene
+                        .entities
+                        .first()
+                        .map_or_else(String::new, |entity| format!("{:.3}", entity.position[0])),
+                );
+            }
             let _ = canvas.set_attribute("data-vertices", &renderer.count().to_string());
             let _ =
                 canvas.set_attribute("data-collision", if blocked { "blocked" } else { "clear" });

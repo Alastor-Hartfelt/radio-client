@@ -9,7 +9,7 @@ use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{BinaryType, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
-    browser::{self, FixtureAction, LiveTerrain},
+    browser::{self, ActionTarget, FixtureAction, LiveTerrain},
     camera::Camera,
     interactions::{BlockFace, BlockHit, BlockPosition},
     light_cache::LightCache,
@@ -19,7 +19,7 @@ use crate::{
     protocol::MAX_FRAME_BYTES,
     terrain_cache::TerrainCache,
     voxel_collision::EYE_HEIGHT,
-    voxel_target::{Face, Hit},
+    voxel_target::Face,
     wisp_outbox::WispOutbox,
     wisp_v1::{WispClientClose, WispError, WispEvent, WispServerClose, WispState, WispTcpStream},
 };
@@ -83,6 +83,8 @@ struct LiveProbe {
     started: bool,
     last_motion: Option<f64>,
     correction_revision: u64,
+    entities_revision: u64,
+    last_entity_action: Option<f64>,
 }
 
 struct Probe {
@@ -201,10 +203,40 @@ impl Probe {
         self.send_tcp(&bytes)
     }
 
-    fn send_action(&mut self, hit: Hit, command: FixtureAction) -> Result<(), JsValue> {
+    fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
         if self.done || !self.live.as_ref().is_some_and(|live| live.started) {
             return Ok(());
         }
+        let hit = match target {
+            ActionTarget::Block(hit) => hit,
+            ActionTarget::Entity(hit) => {
+                let Some(live) = self.live.as_mut() else {
+                    return Ok(());
+                };
+                let now = js_sys::Date::now();
+                if live
+                    .last_entity_action
+                    .is_some_and(|last| now - last < 200.0 && now >= last)
+                {
+                    return Ok(());
+                }
+                live.last_entity_action = Some(now);
+                let packet = self
+                    .session
+                    .encode_entity_action(
+                        hit.id,
+                        hit.relative_hit,
+                        matches!(command, FixtureAction::Break),
+                    )
+                    .map_err(|e| {
+                        JsValue::from_str(&format!("fixture entity action failed: {e:?}"))
+                    })?;
+                if !packet.is_empty() {
+                    self.send_tcp(&packet)?;
+                }
+                return Ok(());
+            }
+        };
         let [x, y, z] = hit.block;
         let face = match hit.face {
             Face::Down => BlockFace::Down,
@@ -252,7 +284,16 @@ impl Probe {
         let Some(live) = self.live.as_mut() else {
             return Ok(());
         };
-        live.terrain.borrow_mut().hotbar = self.session.hotbar();
+        {
+            let mut display = live.terrain.borrow_mut();
+            display.hotbar = self.session.hotbar();
+            let entity_revision = self.session.entity_revision();
+            if live.entities_revision != entity_revision {
+                display.entities = self.session.entities().iter().copied().collect();
+                display.revision = display.revision.wrapping_add(1);
+                live.entities_revision = entity_revision;
+            }
+        }
         let next = self.session.take_terrain();
         let lighting = self.session.take_lighting();
         let forget = self.session.take_unloaded_column();
@@ -569,11 +610,14 @@ fn local_login(
                 revision: 0,
                 lighting: None,
                 hotbar: Default::default(),
+                entities: Vec::new(),
                 correction: None,
             })),
             started: false,
             last_motion: None,
             correction_revision: 0,
+            entities_revision: 0,
+            last_entity_action: None,
         })
     } else {
         None
