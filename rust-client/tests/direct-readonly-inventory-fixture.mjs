@@ -50,8 +50,9 @@ relay.on('connection', (socket, route) => {
 
 const sword = Buffer.from('01bf07040103070406080001580b010800014c00', 'hex');
 const invalid = Buffer.from('01bf070100000a00', 'hex');
-const full = (state, slot) => Buffer.concat([
-  Buffer.from([0x12, 0, state, 46]), Buffer.alloc(36), slot, Buffer.alloc(9), Buffer.from([0]),
+const empty = Buffer.from([0]);
+const full = (state, first, second = empty, carried = empty) => Buffer.concat([
+  Buffer.from([0x12, 0, state, 46]), Buffer.alloc(36), first, second, Buffer.alloc(8), carried,
 ]);
 const slot = (state, value) => Buffer.concat([Buffer.from([0x14, 0, state, 0, 36]), value]);
 const cursor = value => Buffer.concat([Buffer.from([0x60]), value]);
@@ -113,6 +114,13 @@ try {
     assert.match(await panel.textContent(),
       /revision 1 · 1 occupied slots · 1 with components · 1 items · cursor 0 · selected 1/);
     assert.equal(await panel.locator('button,a,input,select').count(), 0, 'this report cannot submit a write');
+    const hotbar = panel.getByRole('list', { name: 'Hotbar slots' });
+    const rows = hotbar.getByRole('listitem');
+    const row = position => rows.filter({ hasText: new RegExp(`^Slot ${position}:`) });
+    assert.equal(await rows.count(), 9);
+    assert.equal(await row(1).textContent(), 'Slot 1: 1 item, with components');
+    assert.equal(await row(9).textContent(), 'Slot 9: empty');
+    assert.equal(await row(1).getAttribute('aria-current'), 'true');
 
     if (route === routes[1]) {
       const beforeInvalid = received.length;
@@ -134,6 +142,29 @@ try {
       assert.match(await panel.textContent(),
         /revision 2 · 1 occupied slots · 1 with components · 2 items · cursor 1 \(with components\) · selected 1/);
       assert.ok(!(await panel.textContent()).includes('X'), 'wire component text is not put in the DOM');
+      assert.equal(await row(1).textContent(), 'Slot 1: 2 items, with components');
+      assert.equal(await row(2).textContent(), 'Slot 2: empty', 'cursor item is separate from hotbar');
+      assert.equal(await row(1).getAttribute('aria-current'), 'true');
+      assert.equal(await row(2).getAttribute('aria-current'), null, 'trusted Digit2 cannot replace server selection');
+
+      const threePlain = Buffer.from([3, 1, 0, 0]);
+      peer.sendPlay(full(3, two, threePlain, sword));
+      peer.keepAlive();
+      await until(() => peer.keepAliveReplies === 4, 'two-slot snapshot did not reach heartbeat');
+      assert.equal(await row(1).textContent(), 'Slot 1: 2 items, with components');
+      assert.equal(await row(2).textContent(), 'Slot 2: 3 items');
+      const aggregate = await panel.locator('output').textContent();
+
+      // Same state ID, cursor and aggregate counts, but authoritative positions reversed.
+      peer.sendPlay(full(3, threePlain, two, sword));
+      peer.keepAlive();
+      await until(() => peer.keepAliveReplies === 5, 'reordered snapshot did not reach heartbeat');
+      assert.equal(await row(1).textContent(), 'Slot 1: 3 items');
+      assert.equal(await row(2).textContent(), 'Slot 2: 2 items, with components');
+      assert.equal(await row(1).getAttribute('aria-current'), 'true');
+      assert.equal(await panel.locator('output').textContent(), aggregate);
+      assert.deepEqual(received.slice(known).map(body => body[0]), [0x1c, 0x1c, 0x1c, 0x1c]);
+      assert.doesNotMatch(await panel.textContent(), /X|959/, 'wire names and item IDs never surface in the report');
       await page.keyboard.down('w');
       try { await until(() => peer.movement.length, 'read-only mode must preserve movement'); }
       finally { await page.keyboard.up('w'); }
@@ -144,7 +175,7 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('Chromium: exact component-bearing inventory receipts updated the numeric report without outgoing inventory actions; bad snapshots failed closed.');
+  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, and rejects malformed snapshots.');
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
