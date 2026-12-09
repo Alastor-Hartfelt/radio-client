@@ -118,6 +118,19 @@ pub(crate) fn is_verified_projected_state(world_state: BlockState) -> bool {
             .is_some_and(|voxel| voxel.world_state() == world_state)
 }
 
+/// Physical blockers in projected storage, not visibility or retention.
+/// Unverified fallback cubes remain conservative blockers as before.
+pub(crate) fn projected_state_blocks_motion(state: BlockState) -> bool {
+    if state <= PreviewMaterial::Stone as u32 {
+        return state != AIR;
+    }
+    match lookup_block_shape(state) {
+        ShapeLookup::Empty => false,
+        ShapeLookup::Solid(shape) => shape.collision_bounds().is_some(),
+        ShapeLookup::Unverified | ShapeLookup::InvalidState => true,
+    }
+}
+
 /// Resolve only the test-fixture namespace. Do not use for a live registry.
 #[cfg(test)]
 fn fixture_material(source_id: u32) -> Option<PreviewMaterial> {
@@ -143,6 +156,8 @@ pub enum TerrainViewError {
 pub struct ProjectedColumn {
     pub first_section_y: i32,
     pub section_count: usize,
+    /// Number of cells with blocking bounds, including conservative fallback
+    /// cubes. Zero does not mean the column is invisible or empty.
     pub solid_blocks: usize,
 }
 
@@ -198,7 +213,7 @@ pub fn project_column<M: Into<PreviewVoxel>>(
                         position: [base_x + x, y, base_z + z],
                     })?
                     .into();
-                solid_blocks += usize::from(preview.world_state() != AIR);
+                solid_blocks += usize::from(projected_state_blocks_motion(preview.world_state()));
                 mapped.push(preview);
             }
         }
@@ -272,8 +287,9 @@ mod tests {
             assert!(is_verified_projected_state(state));
             assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | state), None);
         }
-        // Snow layers, ice, glass, and adjacent nonterrain states stay unverified.
-        for state in (6_919..=6_927).chain([562, 5_318, 5_327, 14_814, 14_816]) {
+        // Glass, ice, full snow block, and neighboring non-shapes remain
+        // outside this narrow strict slice.
+        for state in [562, 5_318, 5_327, 6_927, 6_928, 14_814, 14_816] {
             assert_eq!(network_preview_voxel(state), None);
             assert!(!is_verified_projected_state(state));
             let tagged =

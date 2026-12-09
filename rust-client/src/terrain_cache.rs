@@ -5,8 +5,9 @@ use crate::{
     block_registry::is_valid_state_id,
     network_chunk::NetworkChunk,
     terrain_view::{
-        is_verified_projected_state, network_preview_voxel_with_policy, unverified_raw_state,
-        ProjectedColumn, ProjectionPolicy, MAX_PREVIEW_SECTIONS_PER_COLUMN,
+        is_verified_projected_state, network_preview_voxel_with_policy,
+        projected_state_blocks_motion, unverified_raw_state, ProjectedColumn, ProjectionPolicy,
+        MAX_PREVIEW_SECTIONS_PER_COLUMN,
     },
     world::{World, AIR},
 };
@@ -170,9 +171,12 @@ impl TerrainCache {
                 continue;
             }
             self.world.set_block(x, y, z, material);
-            match (old == AIR, material == AIR) {
-                (true, false) => self.columns[index].1.solid_blocks += 1,
-                (false, true) => self.columns[index].1.solid_blocks -= 1,
+            match (
+                projected_state_blocks_motion(old),
+                projected_state_blocks_motion(material),
+            ) {
+                (false, true) => self.columns[index].1.solid_blocks += 1,
+                (true, false) => self.columns[index].1.solid_blocks -= 1,
                 _ => {}
             }
             report.changed += 1;
@@ -233,7 +237,7 @@ fn validate(chunk: &NetworkChunk, policy: ProjectionPolicy) -> Result<(), Terrai
                     return Err(TerrainCacheError::UnverifiedProjectionDisabled { section, state });
                 }
             }
-            actual += 1;
+            actual += usize::from(projected_state_blocks_motion(state));
         }
     }
     if solid_blocks != actual {

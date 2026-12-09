@@ -406,7 +406,7 @@ mod tests {
             );
             assert_eq!(cache.world().block(3, 4, 5), raw);
         }
-        for raw in (6_919..=6_927).chain([562, 5_318, 5_327, 14_814, 14_816]) {
+        for raw in [562, 5_318, 5_327, 6_927, 6_928, 14_814, 14_816] {
             assert!(matches!(
                 NetworkChunk::decode(&column(raw), layout, 1),
                 Err(NetworkChunkError::Projection(TerrainViewError::UnknownState { state, .. })) if state == raw
@@ -421,6 +421,110 @@ mod tests {
             );
             assert_eq!(cache.world().block(3, 4, 5), 14_815);
         }
+    }
+
+    #[test]
+    fn visible_snow_only_first_column_has_no_physical_support() {
+        use crate::{
+            block_updates::{decode_block_update, BlockUpdateError},
+            mesh::mesh_section,
+            terrain_cache::{TerrainCache, TerrainCacheError},
+            terrain_view::{unverified_raw_state, UNVERIFIED_STATE_TAG},
+            voxel_collision::{move_vertical, VerticalContact},
+            voxel_target::target,
+        };
+        let nbt = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(nbt).unwrap().0).unwrap();
+        let column = |first_varint_byte: u8| {
+            let mut payload = vec![0; 9];
+            payload.extend([9, 0x10, 0, 0, 0, 0, first_varint_byte, 0x36, 0, 0]);
+            payload.extend([0; 7]);
+            payload
+        };
+        let wire_update = |first_varint_byte: u8| {
+            // Packed block position [3, 5, 5] and exact VarInt suffix.
+            [0, 0, 0, 0xc0, 0, 0, 0x50, 5, first_varint_byte, 0x36]
+        };
+        let initial = NetworkChunk::decode(&column(0x87), layout, 1).unwrap();
+        assert_eq!(initial.projected.solid_blocks, 0);
+        assert_eq!(initial.world.block(3, 5, 5), 6_919);
+        let mut cache = TerrainCache::new(1).unwrap();
+        cache.insert(initial).unwrap();
+        assert_eq!(cache.columns().len(), 1);
+        assert!(mesh_section(cache.world(), [0, 0, 0])
+            .iter()
+            .any(|mesh| mesh.face.state == 6_919));
+        let hit = target(cache.world(), [3.5, 5.7, 5.5], [0.0, -1.0, 0.0], 2.0).unwrap();
+        assert_eq!(hit.block, [3, 5, 5]);
+        assert_eq!(hit.cursor[1], 0.125);
+
+        let loaded = |point: [i32; 3]| point.into_iter().all(|coord| (0..16).contains(&coord));
+        let eye = [3.5, 6.82, 5.5];
+        assert_eq!(
+            move_vertical(cache.world(), eye, -0.35, loaded).contact,
+            VerticalContact::Clear
+        );
+        let mut forged_count = NetworkChunk::decode(&column(0x87), layout, 1).unwrap();
+        forged_count.projected.solid_blocks = 4096;
+        assert_eq!(
+            cache.insert(forged_count),
+            Err(TerrainCacheError::SolidBlockCountMismatch {
+                declared: 4096,
+                actual: 0
+            })
+        );
+        assert_eq!(cache.world().block(3, 5, 5), 6_919);
+
+        for (byte, raw) in (0x88..=0x8e).zip(6_920..=6_926) {
+            let full = NetworkChunk::decode(&column(byte), layout, 1).unwrap();
+            assert_eq!(full.projected.solid_blocks, 4096);
+            assert_eq!(full.world.block(3, 5, 5), raw);
+            let mutation = decode_block_update(&wire_update(byte)).unwrap();
+            assert_eq!([mutation.x, mutation.y, mutation.z], [3, 5, 5]);
+            assert_eq!(mutation.state_id, raw);
+            assert_eq!(
+                cache
+                    .apply_blocks(&[([3, 5, 5], mutation.state_id)])
+                    .unwrap()
+                    .changed,
+                1
+            );
+            assert_eq!(cache.world().block(3, 5, 5), raw);
+            assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 1);
+            assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | raw), None);
+            if raw == 6_920 {
+                assert_eq!(
+                    move_vertical(cache.world(), eye, -0.35, loaded).contact,
+                    VerticalContact::Floor
+                );
+            }
+        }
+        let mutation = decode_block_update(&wire_update(0x87)).unwrap();
+        assert_eq!(
+            cache
+                .apply_blocks(&[([3, 5, 5], mutation.state_id)])
+                .unwrap()
+                .changed,
+            1
+        );
+        assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 0);
+        assert_eq!(cache.world().block(3, 5, 5), 6_919);
+
+        let spoof = UNVERIFIED_STATE_TAG | 6_919;
+        assert_eq!(
+            decode_block_update(&[0, 0, 0, 0xc0, 0, 0, 0x50, 5, 0x87, 0xb6, 2]),
+            Err(BlockUpdateError::InvalidBlockState(u64::from(spoof)))
+        );
+        let mut forged_tag = NetworkChunk::decode(&column(0x87), layout, 1).unwrap();
+        forged_tag.world.set_block(3, 5, 5, spoof);
+        assert_eq!(
+            cache.insert_with_policy(forged_tag, ProjectionPolicy::IncludeUnverified),
+            Err(TerrainCacheError::InvalidProjectedBlockState {
+                section: [0, 0, 0],
+                state: spoof
+            })
+        );
+        assert_eq!(cache.world().block(3, 5, 5), 6_919);
     }
 
     #[test]
