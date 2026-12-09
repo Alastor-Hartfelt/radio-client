@@ -63,6 +63,10 @@ pub(crate) fn direct_creative_target_from_href(href: &str, proxy_port: u16) -> O
     fixed_direct_operator_target(href, "/local-direct-creative.html", proxy_port)
 }
 
+pub(crate) fn direct_creative_place_target_from_href(href: &str, proxy_port: u16) -> Option<String> {
+    fixed_direct_operator_target(href, "/local-direct-creative-place.html", proxy_port)
+}
+
 fn fixed_direct_operator_target(href: &str, page: &str, proxy_port: u16) -> Option<String> {
     if proxy_port == 0 {
         return None;
@@ -114,6 +118,28 @@ mod tests {
             "http://localhost:43000/local-direct-creative.html",
         ] {
             assert!(direct_creative_target_from_href(bad, 30267).is_none());
+        }
+    }
+
+    #[test]
+    fn direct_placement_admits_only_its_own_operator_page() {
+        let href = "http://127.0.0.1:43000/local-direct-creative-place.html";
+        assert_eq!(direct_creative_place_target_from_href(href, 30267).as_deref(),
+            Some("ws://127.0.0.1:30267/"));
+        assert!(direct_creative_target_from_href(href, 30267).is_none());
+        assert!(direct_observer_target_from_href(href, 30267).is_none());
+        for invalid in [0, 43000] {
+            assert!(direct_creative_place_target_from_href(href, invalid).is_none());
+        }
+        for invalid in [
+            "http://127.0.0.1:43000/local-direct-creative.html",
+            "http://127.0.0.1:43000/local-preview.html",
+            "http://localhost:43000/local-direct-creative-place.html",
+            "http://127.0.0.1:43000/local-direct-creative-place.html?",
+            "http://127.0.0.1:43000/local-direct-creative-place.html#play",
+            "http://127.0.0.1:043000/local-direct-creative-place.html",
+        ] {
+            assert!(direct_creative_place_target_from_href(invalid, 30267).is_none());
         }
     }
 
