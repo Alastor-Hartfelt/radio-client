@@ -10,6 +10,7 @@ use web_sys::{AbortSignal, BinaryType, CloseEvent, Event, MessageEvent, WebSocke
 
 use crate::{
     block_registry::{oak_door_state, OakDoorHalf},
+    block_shapes::dry_straight_oak_stair,
     browser::{self, ActionTarget, FixtureAction, LiveFixtureHandle, LiveGpuHooks, LiveTerrain},
     browser_craft::{CraftChoice, CraftPanel, CraftPanelState},
     browser_inventory::{InventorySwapControl, InventorySwapView},
@@ -654,7 +655,7 @@ impl Probe {
         };
         if self.live.as_ref().is_some_and(|live| {
             let terrain = live.terrain.borrow();
-            Self::passive_door_blocks_action(&terrain, hit, command)
+            Self::passive_architecture_blocks_action(&terrain, hit, command)
         }) {
             return Ok(());
         }
@@ -689,10 +690,11 @@ impl Probe {
         Ok(())
     }
 
-    fn passive_door_blocks_action(terrain: &LiveTerrain, hit: Hit, command: FixtureAction) -> bool {
+    fn passive_architecture_blocks_action(terrain: &LiveTerrain, hit: Hit, command: FixtureAction) -> bool {
         let [x, y, z] = hit.block;
         let world = terrain.cache.world();
-        if oak_door_state(world.block(x, y, z)).is_some() {
+        let state = world.block(x, y, z);
+        if oak_door_state(state).is_some() || dry_straight_oak_stair(state).is_some() {
             return true;
         }
         if matches!(command, FixtureAction::Break) {
@@ -717,7 +719,8 @@ impl Probe {
         };
         destination[axis] = coordinate;
         let [x, y, z] = destination;
-        oak_door_state(world.block(x, y, z)).is_some()
+        let destination = world.block(x, y, z);
+        oak_door_state(destination).is_some() || dry_straight_oak_stair(destination).is_some()
     }
 
     fn send_fixture_table_use(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
