@@ -488,6 +488,7 @@ mod tests {
             );
             assert_eq!(cache.world().block(3, 4, 5), raw);
         }
+        let prior_verified_block = cache.world().block(3, 4, 5);
         for raw in [86, 5_318, 5_327, 6_927, 8_300, 11_460, 14_814, 14_816] {
             assert!(matches!(
                 NetworkChunk::decode(&column(raw), layout, 1),
@@ -501,7 +502,7 @@ mod tests {
                     state: raw
                 })
             );
-            assert_eq!(cache.world().block(3, 4, 5), 14_815);
+            assert_eq!(cache.world().block(3, 4, 5), prior_verified_block);
         }
     }
 
