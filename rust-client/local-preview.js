@@ -94,6 +94,8 @@ function inspectFrame(current) {
   if (touchPanel?.querySelector('[data-mode="readonly-preview"]')) {
     touchPanel.hidden = false;
     if (controlHint) controlHint.textContent = "Drag on the game to look around, and hold a direction on the touch pad to move. This preview is read-only.";
+  } else if (controlHint) {
+    controlHint.append(" Hold the left mouse button and drag inside the game to look around.");
   }
   if (document.activeElement === document.body || document.activeElement === join) {
     canvas.focus({preventScroll: true});
