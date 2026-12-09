@@ -521,3 +521,34 @@ recorded both backend connections and their departure. This verifies a
 fresh join after the observed failure. It does not make the first close
 normal or count as two passing sustained observations. An immediate
 rejoin in a separate short trial was rejected before login was allowed.
+
+## User-driven local Direct preview
+
+The separate packaged page offers Join and Leave. It starts no socket on
+page load, accepts only the local adapter's fixed path, and waits for an
+actual nonempty WebGL2 draw before showing the session as active. This is
+the dedicated demo profile and a read-only prepared world. The tested
+controls are desktop WASD. A narrow Chromium viewport kept both controls
+available; touch movement and physical phones were not tested.
+
+On a machine that already owns the disposable proxy and backend, keep
+both inside the same private no-egress loopback environment, then run:
+
+```sh
+node tests/serve-local-direct-preview.mjs --authorize-disposable-preview --proxy-port=25565
+```
+
+Open its printed local page. The adapter does not start Minecraft or
+accept public routes. It permits only one active socket with bounded
+resources and a two-minute session cap. The preview waits five seconds after retirement before a
+new trusted Join. It never reconnects for the player automatically.
+
+In packaged Chromium the real EaglerXServer/Velocity and Minestom stack
+rendered on two separate trusted joins. The first accepted real WASD and
+reported grounded contact with the wall. After Leave and the cooldown,
+a fresh trusted Join rendered again; both backend connections retired.
+A browser acknowledgement from the **local adapter** does not certify an
+upstream normal close. The separate strict Direct observer still keeps
+the actual proxy's previously observed abnormal close visible.
+This is not a hosted release, general server picker, account flow,
+editable Creative/Survival UI, or full rewrite.
