@@ -372,6 +372,64 @@ mod tests {
     use crate::geometry::triangles;
 
     #[test]
+    fn exact_stair_exterior_has_ten_wound_quads_and_no_internal_caps() {
+        for (raw, axis, upper_half, high_side) in [
+            (3908, 2usize, true, false), (3918, 2, false, false),
+            (3928, 2, true, true), (3938, 2, false, true),
+            (3948, 0, true, false), (3958, 0, false, false),
+            (3968, 0, true, true), (3978, 0, false, true),
+        ] {
+            let mut world = World::default();
+            world.set_block(0, 0, 0, raw);
+            let faces = mesh_section(&world, [0; 3]);
+            assert_eq!(faces.len(), 10, "raw {raw}");
+            let vertices = triangles(&faces);
+            assert_eq!(vertices.len(), 60);
+            let step_normal = if upper_half { -1.0 } else { 1.0 };
+            let mut tread_area = 0.0;
+            let mut total_area = 0.0;
+            let mut interior_riser = false;
+            for triangle in vertices.chunks_exact(3) {
+                let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
+                let ab = std::array::from_fn::<_, 3, _>(|i| b.position[i] - a.position[i]);
+                let ac = std::array::from_fn::<_, 3, _>(|i| c.position[i] - a.position[i]);
+                let cross = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2],
+                    ab[0] * ac[1] - ab[1] * ac[0]];
+                let dot = (0..3).map(|i| cross[i] * a.normal[i]).sum::<f32>();
+                assert!(dot > 0.0 && triangle.iter().all(|v| v.normal == a.normal));
+                total_area += dot * 0.5;
+                if a.normal[1] == step_normal && triangle.iter().all(|v| v.position[1] == 0.5) {
+                    tread_area += dot * 0.5;
+                    assert!(triangle.iter().all(|v| if high_side { v.position[axis] <= 0.5 }
+                        else { v.position[axis] >= 0.5 }));
+                }
+                if triangle.iter().all(|v| v.position[axis] == 0.5) {
+                    assert_eq!(a.normal[axis], if high_side { -1.0 } else { 1.0 });
+                    assert!(triangle.iter().all(|v| if upper_half { v.position[1] <= 0.5 }
+                        else { v.position[1] >= 0.5 }));
+                    interior_riser = true;
+                }
+            }
+            assert_eq!(total_area, 5.5);
+            assert_eq!(tread_area, 0.5);
+            assert!(interior_riser);
+            assert!(faces.iter().filter(|f| f.y == [8, 8]).all(|f| f.light_position() == [0; 3]));
+        }
+    }
+
+    #[test]
+    fn stair_cannot_hide_an_opaque_neighbor_or_enable_an_unverified_state() {
+        let mut world = World::default();
+        world.set_block(15, -1, 0, 3958); // west bottom straight oak
+        world.set_block(16, -1, 0, 5); // local stone material across the section seam
+        world.set_block(14, -1, 0, 3907); // not one of the supported dry straight states
+        let stair = mesh_section(&world, [0, -1, 0]);
+        assert_eq!(stair.len(), 10);
+        assert!(stair.iter().all(|q| q.face.state == 3958));
+        assert!(mesh_section(&world, [1, -1, 0]).iter().any(|q| q.face.direction == 1));
+    }
+
+    #[test]
     fn strict_oak_door_quads_follow_exact_local_footprint_and_light_planes() {
         use crate::block_registry::{OAK_DOOR_LOWER_CLOSED, OAK_DOOR_LOWER_OPEN,
             OAK_DOOR_UPPER_CLOSED, OAK_DOOR_UPPER_OPEN};
