@@ -1,14 +1,19 @@
 //! Numeric-only, read-only report for an explicitly selected Direct fixture.
-use crate::inventory_wire::{ReadonlyInventoryView, READONLY_HOTBAR_SIZE};
+use crate::inventory_wire::{
+    ReadonlyInventoryView, ReadonlySlot, READONLY_EQUIPMENT_SIZE, READONLY_HOTBAR_SIZE,
+};
 use wasm_bindgen::JsValue;
 use web_sys::{Document, Element};
 
 const PANEL_ID: &str = "fixture-readonly-inventory";
+const EQUIPMENT_LABELS: [&str; READONLY_EQUIPMENT_SIZE] =
+    ["Head", "Chest", "Legs", "Feet", "Offhand"];
 
 pub(crate) struct ReadonlyInventoryPanel {
     root: Element,
     summary: Element,
     slots: Vec<Element>,
+    equipment: Vec<Element>,
 }
 
 impl ReadonlyInventoryPanel {
@@ -43,11 +48,25 @@ impl ReadonlyInventoryPanel {
             slots.push(slot);
         }
         root.append_child(&hotbar)?;
+
+        let gear = document.create_element("ul")?;
+        gear.set_id("fixture-readonly-equipment");
+        gear.set_attribute("aria-label", "Armor and offhand")?;
+        gear.set_attribute("role", "list")?;
+        gear.set_attribute("style", "display:grid;grid-template-columns:repeat(auto-fit,minmax(min(9rem,100%),1fr));gap:.375rem;list-style:none;padding:0;margin:.5rem 0")?;
+        let mut equipment = Vec::with_capacity(READONLY_EQUIPMENT_SIZE);
+        for _ in EQUIPMENT_LABELS {
+            let slot = document.create_element("li")?;
+            gear.append_child(&slot)?;
+            equipment.push(slot);
+        }
+        root.append_child(&gear)?;
         parent.append_child(&root)?;
         Ok(Self {
             root,
             summary,
             slots,
+            equipment,
         })
     }
 
@@ -66,17 +85,7 @@ impl ReadonlyInventoryPanel {
             view.cursor_count, cursor, selected
         )));
         for (index, (element, slot)) in self.slots.iter().zip(view.hotbar).enumerate() {
-            let details = match slot.count {
-                0 => "empty".to_owned(),
-                1 => "1 item".to_owned(),
-                count => format!("{count} items"),
-            };
-            let components = if slot.has_components {
-                ", with components"
-            } else {
-                ""
-            };
-            element.set_text_content(Some(&format!("Slot {}: {details}{components}", index + 1)));
+            set_slot_label(element, &format!("Slot {}", index + 1), slot);
             if view.selected_hotbar == Some(index as u8) {
                 let _ = element.set_attribute("aria-current", "true");
                 let _ = element.set_attribute("style", "font-weight:600");
@@ -85,7 +94,29 @@ impl ReadonlyInventoryPanel {
                 let _ = element.remove_attribute("style");
             }
         }
+        for ((element, label), slot) in self
+            .equipment
+            .iter()
+            .zip(EQUIPMENT_LABELS)
+            .zip(view.equipment)
+        {
+            set_slot_label(element, label, slot);
+        }
     }
+}
+
+fn set_slot_label(element: &Element, label: &str, slot: ReadonlySlot) {
+    let details = match slot.count {
+        0 => "empty".to_owned(),
+        1 => "1 item".to_owned(),
+        count => format!("{count} items"),
+    };
+    let components = if slot.has_components {
+        ", with components"
+    } else {
+        ""
+    };
+    element.set_text_content(Some(&format!("{label}: {details}{components}")));
 }
 
 impl Drop for ReadonlyInventoryPanel {

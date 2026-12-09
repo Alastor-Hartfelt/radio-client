@@ -332,10 +332,12 @@ impl ReceiptInput<'_> {
 
 const PLAYER_MENU_HOTBAR_START: usize = 36;
 pub(crate) const READONLY_HOTBAR_SIZE: usize = crate::client_inventory::HOTBAR_SLOTS;
+const PLAYER_MENU_EQUIPMENT_SLOTS: [usize; 5] = [5, 6, 7, 8, 45];
+pub(crate) const READONLY_EQUIPMENT_SIZE: usize = PLAYER_MENU_EQUIPMENT_SLOTS.len();
 
-/// Position is the index in the fixed hotbar array (slot zero is key 1).
+/// Numeric slot contents without an item ID, custom name, or writable stack.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ReadonlyHotbarSlot {
+pub(crate) struct ReadonlySlot {
     pub count: u32,
     pub has_components: bool,
 }
@@ -349,7 +351,10 @@ pub(crate) struct ReadonlyInventoryView {
     pub component_slots: usize,
     pub total_items: u32,
     pub selected_hotbar: Option<u8>,
-    pub hotbar: [ReadonlyHotbarSlot; READONLY_HOTBAR_SIZE],
+    /// Ordered by hotbar key, starting at key 1.
+    pub hotbar: [ReadonlySlot; READONLY_HOTBAR_SIZE],
+    /// Ordered head, chest, legs, feet, offhand, matching the player menu.
+    pub equipment: [ReadonlySlot; READONLY_EQUIPMENT_SIZE],
     pub cursor_count: u32,
     pub cursor_has_components: bool,
 }
@@ -505,13 +510,10 @@ impl ReadonlyInventory {
             total_items: 0,
             selected_hotbar: self.selected,
             hotbar: std::array::from_fn(|index| {
-                snapshot.slots[PLAYER_MENU_HOTBAR_START + index]
-                    .as_ref()
-                    .map_or_else(ReadonlyHotbarSlot::default, |stack| ReadonlyHotbarSlot {
-                        count: stack.count,
-                        has_components: stack.has_components,
-                    })
+                readonly_slot_summary(&snapshot.slots[PLAYER_MENU_HOTBAR_START + index])
             }),
+            equipment: PLAYER_MENU_EQUIPMENT_SLOTS
+                .map(|index| readonly_slot_summary(&snapshot.slots[index])),
             cursor_count: snapshot.cursor.as_ref().map_or(0, |s| s.count),
             cursor_has_components: snapshot.cursor.as_ref().is_some_and(|s| s.has_components),
         };
@@ -589,25 +591,51 @@ impl ReadonlyInventory {
             }
             ReadonlyUpdate::Selected(slot) => self.selected = Some(slot),
             ReadonlyUpdate::PlayerSlot(slot, stack) => {
-                // The existing native model only verifies dedicated hotbar
-                // indices. Do not guess the mapping of a more general update:
-                // hide this snapshot until another authoritative full packet.
-                if !((0..=40).contains(&slot)) {
-                    return Err(Inventory(InventoryError::InvalidSlotCount));
-                }
-                if slot >= 9 {
-                    self.clear();
-                } else if let Some(snapshot) = self.snapshot.as_mut() {
-                    replace_readonly_stack(
-                        &mut snapshot.slots[PLAYER_MENU_HOTBAR_START + slot as usize],
-                        &mut snapshot.bytes,
-                        stack,
-                    )?;
+                if let Some(index) = player_inventory_menu_slot(slot)? {
+                    if let Some(snapshot) = self.snapshot.as_mut() {
+                        // This packet has no menu revision. Apply to the
+                        // existing authoritative snapshot in receive order.
+                        replace_readonly_stack(
+                            &mut snapshot.slots[index],
+                            &mut snapshot.bytes,
+                            stack,
+                        )?;
+                    }
                 }
             }
         }
         Ok(())
     }
+}
+
+fn readonly_slot_summary(stack: &Option<StoredStack>) -> ReadonlySlot {
+    stack
+        .as_ref()
+        .map_or_else(ReadonlySlot::default, |stack| ReadonlySlot {
+            count: stack.count,
+            has_components: stack.has_components,
+        })
+}
+
+/// Minecraft 26.2 / protocol 776: ClientPacketListener.handleSetPlayerInventory
+/// writes the raw index into Inventory.setItem. Inventory.EQUIPMENT_SLOT_MAPPING,
+/// InventoryMenu and AbstractContainerMenu.addStandardInventorySlots establish
+/// these two index spaces. Verified in Mojang client SHA-1
+/// 2dc72797acbc1b63fc16a11c4ac393605f453754, not the EquipmentSlot wire ordinal.
+fn player_inventory_menu_slot(index: i32) -> Result<Option<usize>, ReadonlyInventoryError> {
+    let menu = match index {
+        0..=8 => PLAYER_MENU_HOTBAR_START + index as usize,
+        9..=35 => index as usize,
+        36..=39 => (44 - index) as usize, // feet, legs, chest, head => 8, 7, 6, 5
+        40 => 45,                         // offhand
+        41 | 42 => return Ok(None),       // body and saddle are not slots of menu 0
+        _ => {
+            return Err(ReadonlyInventoryError::Inventory(
+                InventoryError::InvalidSlotCount,
+            ))
+        }
+    };
+    Ok(Some(menu))
 }
 
 fn validate_readonly_revision(
@@ -678,13 +706,14 @@ mod tests {
                 total_items: 1,
                 selected_hotbar: Some(8),
                 hotbar: std::array::from_fn(|slot| if slot == 0 {
-                    ReadonlyHotbarSlot {
+                    ReadonlySlot {
                         count: 1,
                         has_components: true,
                     }
                 } else {
-                    ReadonlyHotbarSlot::default()
+                    ReadonlySlot::default()
                 }),
+                equipment: [ReadonlySlot::default(); READONLY_EQUIPMENT_SIZE],
                 cursor_count: 0,
                 cursor_has_components: false,
             })
@@ -725,19 +754,19 @@ mod tests {
         assert_eq!(first.selected_hotbar, Some(8));
         assert_eq!(
             first.hotbar[0],
-            ReadonlyHotbarSlot {
+            ReadonlySlot {
                 count: 1,
                 has_components: true
             }
         );
         assert_eq!(
             first.hotbar[1],
-            ReadonlyHotbarSlot {
+            ReadonlySlot {
                 count: 3,
                 has_components: false
             }
         );
-        assert_eq!(first.hotbar[8], ReadonlyHotbarSlot::default());
+        assert_eq!(first.hotbar[8], ReadonlySlot::default());
         assert_eq!(first.occupied_slots, 4);
         assert_eq!(first.total_items, 14);
 
@@ -763,7 +792,7 @@ mod tests {
         assert_eq!(next.revision, 7);
         assert_eq!(
             next.hotbar[8],
-            ReadonlyHotbarSlot {
+            ReadonlySlot {
                 count: 4,
                 has_components: false
             }
@@ -775,6 +804,64 @@ mod tests {
                 .wire,
             COMPONENT_STACK
         );
+    }
+
+    #[test]
+    fn readonly_dedicated_slots_follow_776_player_menu_layout_without_advancing_revision() {
+        let ids = [
+            (0, 36),
+            (8, 44),
+            (9, 9),
+            (35, 35),
+            (36, 8),
+            (37, 7),
+            (38, 6),
+            (39, 5),
+            (40, 45),
+        ];
+        let mut inv = ReadonlyInventory::default();
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[2]).unwrap();
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(21))
+            .unwrap();
+        for (index, menu) in ids {
+            let mut update = vec![index];
+            let mut stack = COMPONENT_STACK.to_vec();
+            stack[0] = index + 1;
+            update.extend(&stack);
+            inv.observe(CLIENTBOUND_PLAYER_INVENTORY, &update).unwrap();
+            let stored = inv.snapshot.as_ref().unwrap().slots[menu].as_ref().unwrap();
+            assert_eq!(&*stored.wire, &stack);
+        }
+        let view = inv.view().unwrap();
+        assert_eq!(view.revision, 21);
+        assert_eq!(view.selected_hotbar, Some(2));
+        assert_eq!(view.occupied_slots, 9);
+        assert_eq!(view.hotbar[0].count, 1);
+        assert_eq!(view.hotbar[8].count, 9);
+        assert_eq!(view.equipment.map(|s| s.count), [40, 39, 38, 37, 41]);
+        assert!(view.equipment.iter().all(|s| s.has_components));
+        for index in [41, 42] {
+            inv.observe(CLIENTBOUND_PLAYER_INVENTORY, &[index, 1, 1, 0, 0])
+                .unwrap();
+        }
+        assert_eq!(inv.view(), Some(view), "no menu slots for body or saddle");
+        assert_eq!(
+            inv.observe(CLIENTBOUND_PLAYER_INVENTORY, &[43, 0]),
+            Err(ReadonlyInventoryError::Inventory(
+                InventoryError::InvalidSlotCount
+            ))
+        );
+        assert!(inv
+            .observe(CLIENTBOUND_PLAYER_INVENTORY, &[40, 1, 1, 1, 0, 1])
+            .is_err());
+        assert_eq!(
+            inv.view(),
+            Some(view),
+            "invalid slot or unknown patch cannot change the snapshot"
+        );
+        inv.observe(CLIENTBOUND_PLAYER_INVENTORY, &[40, 0]).unwrap();
+        assert_eq!(inv.view().unwrap().equipment[4], ReadonlySlot::default());
+        assert_eq!(inv.view().unwrap().revision, 21);
     }
 
     #[test]
