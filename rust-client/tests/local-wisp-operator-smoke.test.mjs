@@ -107,54 +107,61 @@ test('synthetic backend closing before login makes CLI exit 1 with a bounded fai
     assert.equal(accepted, 1);
   });
 
+async function liveSyntheticTcp(t, { closeEarly = false } = {}) {
+  const connections = [];
+  const errors = [];
+  // This peer actively sends heartbeats during stationary Play, independently
+  // of browser movement or the 1.5-second synthetic observation clock.
+  const body = Buffer.alloc(9);
+  body[0] = 0x2c;
+  body.writeBigInt64BE(-0x4312ab1098765432n, 1);
+  const compressed = deflateSync(body);
+  const heartbeat = Buffer.concat([Buffer.from([compressed.length + 1, body.length]), compressed]);
+  const peerServer = createServer(socket => {
+    if (socket.remoteAddress !== '127.0.0.1' || connections.length >= 2) return socket.destroy();
+    socket.setNoDelay(true);
+    let total = 0;
+    let heartbeats = 0;
+    const write = bytes => { if (!socket.destroyed && !socket.writableEnded) socket.write(bytes); };
+    const peer = createLoginPeer('/compression-mixed', 25565, write, 'radio-fixture.invalid', true, true, true);
+    const closed = once(socket, 'close');
+    connections.push({ socket, peer, closed, get heartbeats() { return heartbeats; } });
+    const interval = setInterval(() => {
+      if (peer.trace.at(-1) === 'play-spawn-position') { ++heartbeats; write(heartbeat); }
+    }, 220);
+    socket.setTimeout(11_000, () => socket.destroy());
+    socket.once('close', () => clearInterval(interval));
+    socket.on('error', error => errors.push(error.message));
+    socket.on('data', bytes => {
+      try {
+        total += bytes.length;
+        assert.ok(total <= 16 * 1024, 'test TCP input cap');
+        peer.receive(bytes, true);
+        if (closeEarly && peer.movement.length >= 1 && peer.playPongs >= 2 && !socket.writableEnded) socket.end();
+      } catch (error) {
+        errors.push(error.message);
+        socket.destroy();
+      }
+    });
+  });
+  peerServer.listen(0, '127.0.0.1');
+  await once(peerServer, 'listening');
+  t.after(() => new Promise(resolve => {
+    for (const { socket } of connections) socket.destroy();
+    peerServer.close(resolve);
+  }));
+  return { port: peerServer.address().port, connections, errors };
+}
+
 test('read-only observation proves trusted W and independent Play heartbeats on both actual synthetic TCP joins',
   { skip: !packaged, timeout: 35_000 }, async t => {
-    const connections = [];
-    const errors = [];
-    // This peer actively sends heartbeats during stationary Play, independently
-    // of browser movement or the 1.5-second synthetic observation clock.
-    const body = Buffer.alloc(9);
-    body[0] = 0x2c;
-    body.writeBigInt64BE(-0x4312ab1098765432n, 1);
-    const compressed = deflateSync(body);
-    const heartbeat = Buffer.concat([Buffer.from([compressed.length + 1, body.length]), compressed]);
-    const peerServer = createServer(socket => {
-      if (socket.remoteAddress !== '127.0.0.1' || connections.length >= 2) return socket.destroy();
-      socket.setNoDelay(true);
-      let total = 0;
-      let heartbeats = 0;
-      const write = bytes => { if (!socket.destroyed) socket.write(bytes); };
-      const peer = createLoginPeer('/compression-mixed', 25565, write, 'radio-fixture.invalid', true, true, true);
-      const closed = once(socket, 'close');
-      connections.push({ socket, peer, closed, get heartbeats() { return heartbeats; } });
-      const interval = setInterval(() => {
-        if (peer.trace.at(-1) === 'play-spawn-position') { ++heartbeats; write(heartbeat); }
-      }, 220);
-      socket.setTimeout(11_000, () => socket.destroy());
-      socket.once('close', () => clearInterval(interval));
-      socket.on('error', error => errors.push(error.message));
-      socket.on('data', bytes => {
-        try {
-          total += bytes.length;
-          assert.ok(total <= 16 * 1024, 'test TCP input cap');
-          peer.receive(bytes, true);
-        } catch (error) {
-          errors.push(error.message);
-          socket.destroy();
-        }
-      });
-    });
-    peerServer.listen(0, '127.0.0.1');
-    await once(peerServer, 'listening');
-    t.after(() => new Promise(resolve => {
-      for (const { socket } of connections) socket.destroy();
-      peerServer.close(resolve);
-    }));
+    const { port, connections, errors } = await liveSyntheticTcp(t);
     const report = await runOperatorSmoke({
-      backendPort: peerServer.address().port, authorized: true, mode: 'observe', syntheticObservationMs: 1600,
+      backendPort: port, authorized: true, mode: 'observe', syntheticObservationMs: 1600,
     });
     assert.equal(report.ok, true, JSON.stringify({report, errors}));
     assert.equal(report.stage, 'observe-reconnect');
+    assert.equal(report.requestedObservationMs, 1600);
     assert.match(report.result, /synthetic.*no real server tested/);
     assert.equal(report.observations.length, 2);
     assert.equal(connections.length, 2);
@@ -172,5 +179,23 @@ test('read-only observation proves trusted W and independent Play heartbeats on 
       assert.deepEqual(peer.selections, []);
       assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0);
     }
+    assert.deepEqual(errors, []);
+  });
+
+
+test('upstream EOF after actual movement and heartbeats cannot complete a requested observation',
+  { skip: !packaged, timeout: 10_000 }, async t => {
+    const { port, connections, errors } = await liveSyntheticTcp(t, { closeEarly: true });
+    const report = await runOperatorSmoke({
+      backendPort: port, authorized: true, mode: 'observe', syntheticObservationMs: 3000,
+    });
+    assert.equal(report.ok, false, JSON.stringify(report));
+    assert.equal(report.stage, 'java-exchange');
+    assert.equal(report.reason, 'backend closed before probe completion');
+    assert.deepEqual(report.observations, []);
+    assert.equal(connections.length, 1, 'premature close cannot reach reconnect');
+    const { peer, closed } = connections[0];
+    await closed;
+    assert.ok(peer.movement.length >= 1 && peer.playPongs >= 2, 'drop must occur during real synthetic Play');
     assert.deepEqual(errors, []);
   });

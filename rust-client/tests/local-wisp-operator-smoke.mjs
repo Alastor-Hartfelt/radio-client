@@ -287,17 +287,29 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
           state.error = String(error instanceof Error ? error.message : error).slice(0, 256);
         });
       }, { endpoint: relay.url, username: USERNAME, duration: ms }), 5000);
-      await page.waitForFunction(() => {
-        if (globalThis.radioObserve?.state.settled) return true;
-        const canvas = document.querySelector('#game');
-        return canvas?.dataset.terrainSource === 'synthetic-network' && canvas?.dataset.fixtureRenderActive === 'true' &&
-          Number(canvas.dataset.frame) > 0 && Number(canvas.dataset.vertices) > 0 &&
-          document.querySelector('#status')?.dataset.renderer === 'webgl2';
-      }, null, { timeout: 8000, polling: 30 });
-      const initial = await page.evaluate(() => globalThis.radioObserve.state);
-      if (initial.settled) return { ok: false, ...classifier(initial.error, transportEvidence), observations };
-      if (!renderProof(PNG.sync.read(await page.locator('#game').screenshot({ timeout: 3000 })))) throw new Error(reason);
-      if (socketCount !== 1 || wrongSocket || unexpected()) throw new Error('out-of-scope browser activity');
+      // Poll from Node rather than using browser-side string evaluation;
+      // Chromium's restrictive CSP deliberately denies unsafe-eval.
+      let firstFrame = false;
+      const renderDeadline = performance.now() + 8000;
+      while (!firstFrame && performance.now() < renderDeadline) {
+        const status = await page.evaluate(() => {
+          const canvas = document.querySelector('#game');
+          const ready = canvas?.dataset.terrainSource === 'synthetic-network' &&
+            canvas?.dataset.fixtureRenderActive === 'true' && Number(canvas.dataset.frame) > 0 &&
+            Number(canvas.dataset.vertices) > 0 && document.querySelector('#status')?.dataset.renderer === 'webgl2';
+          return { ...globalThis.radioObserve.state, ready };
+        });
+        if (status.settled) return { ok: false, ...classifier(status.error, transportEvidence), observations };
+        if (status.ready)
+          firstFrame = renderProof(PNG.sync.read(await page.locator('#game').screenshot({ timeout: 1500 })));
+        if (!firstFrame) await timeout();
+      }
+      if (!firstFrame) throw new Error(reason);
+      stage = 'observe-transport-scope';
+      reason = 'unexpected browser routing or socket count';
+      if (socketCount !== 1 || wrongSocket || unexpected()) throw new Error(reason);
+      stage = 'observe-spawn';
+      reason = 'could not establish a finite rendered position baseline';
       wire.arm(await page.locator('#game').evaluate(canvas =>
         canvas.dataset.camera?.split(';')[0].split(',').map(Number)));
 
@@ -385,6 +397,7 @@ export async function runOperatorSmoke(options) {
     mode, route: 'loopback Wisp v1 → Java TCP', attemptedProtocol: 776,
     greeting: false, backendConnected: false, browser: null, artifacts: null,
   };
+  if (mode === 'observe') evidence.requestedObservationMs = duration;
   let browser;
   let relay;
   let server;
