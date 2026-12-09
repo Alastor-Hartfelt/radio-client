@@ -76,6 +76,19 @@ the tint. Damage events and unknown or local victims do not trigger it.
 This checks server-driven visual feedback, not combat, health prediction, or
 parity with a live server. The shipped preview does not enable this probe.
 
+## Play startup metadata
+
+The 26.2 Play client can receive and discard bounded command trees, player
+info updates/removals, and supported recipe synchronization forms. The
+synthetic startup fixture delivers them before the first chunk and verifies
+that neither commands, profiles, nor recipe contents become actions or extra
+outgoing packets. Malformed known packets still stop the strict session.
+
+A command parser outside the pinned registry and a recipe display requiring
+an unsupported component value or trim decoder remain explicit errors.
+This does not populate chat keys, player lists or recipe books, execute
+commands, or prove a real 26.2 server join.
+
 ## Evidence to collect
 
 Record the exact Rust commit, test account type (never credentials), transport and verified protocol number. Use a disposable world. Restrict logs to packet type, size, and actionable errors, not chat, cookies or credentials.
