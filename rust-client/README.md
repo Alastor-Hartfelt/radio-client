@@ -119,6 +119,9 @@ a WebGPU lifecycle mock driven by actual Rust mesh uploads. Its separate
 `--webgpu` mode tests the actual production renderer when supported or
 verifies fallback when the browser cannot submit a WebGPU frame. A
 fallback pass is not a WebGPU pixel pass or a hardware performance result.
+On a capable machine, use `node tests/combined-local-play-fixture.mjs --require-real-webgpu`
+to require an actual rendered WebGPU frame, reject fallback as a pass, and
+exercise device loss and manual WebGL2 recovery.
 
 ### Reading build-size and startup measurements
 

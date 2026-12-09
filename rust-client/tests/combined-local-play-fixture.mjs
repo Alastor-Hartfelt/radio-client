@@ -11,9 +11,10 @@ import { createDirectInteractivePeer, expectedDirectInteractiveTrace } from './d
 const host = '127.0.0.1';
 const rendererModes = process.argv.slice(2);
 assert.ok(rendererModes.length <= 1 && rendererModes.every(mode =>
-  ['--webgpu', '--webgpu-mock', '--webgpu-rejected'].includes(mode)), 'invalid renderer witness mode');
+  ['--webgpu', '--webgpu-mock', '--webgpu-rejected', '--require-real-webgpu'].includes(mode)), 'invalid renderer witness mode');
 const mode = rendererModes[0] ?? 'no-gpu';
-const realGpu = mode === '--webgpu';
+const requireRealGpu = mode === '--require-real-webgpu';
+const realGpu = requireRealGpu || mode === '--webgpu';
 const mockGpu = mode === '--webgpu-mock' || mode === '--webgpu-rejected';
 const mockReject = mode === '--webgpu-rejected';
 const injectedGpuModule = `
@@ -126,8 +127,11 @@ const endpoint = origin.replace(/^http:/, 'ws:') + socketPath;
 let browser;
 try {
   browser = await chromium.launch({
-    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist',
-      ...(realGpu ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader'] : [])],
+    args: requireRealGpu
+      // Let Chromium use the local device/driver instead of forcing the CI software adapter.
+      ? ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist']
+      : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist',
+        ...(realGpu ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader'] : [])],
   });
   const context = await browser.newContext({ viewport: { width: 1060, height: 850 } });
   if (!realGpu) await context.addInitScript(({ mockGpu, mockReject }) => {
@@ -207,6 +211,7 @@ try {
     console.log('Actual Chromium WebGPU pipeline/submission:', facts);
     await preflight.close();
     assert.deepEqual(sockets, [], 'GPU calibration must not dial');
+    if (requireRealGpu) assert.equal(gpuRenderable, true, `actual WebGPU pipeline unavailable: ${facts.reason}`);
   }
   const beforeCanonical = canonicalDocuments;
   const gpuRequestsBeforeJoin = requests.filter(url => url === '/webgpu.js').length;
