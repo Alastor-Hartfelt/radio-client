@@ -987,6 +987,12 @@ fn retire_fixture(owner: &Rc<()>) {
         let _ = button.set_attribute("disabled", "");
         let _ = button.set_attribute("data-state", "disabled");
         button.set_text_content(Some("Enable preview sound"));
+        if button.has_attribute("aria-pressed") {
+            let _ = button.set_attribute("aria-pressed", "false");
+            if let Some(parent) = button.parent_node() {
+                let _ = parent.remove_child(&button);
+            }
+        }
     }
     RETIRED_DEBUG.with(|debug| {
         *debug.borrow_mut() = Some(std::mem::take(&mut retired.diagnostics));
