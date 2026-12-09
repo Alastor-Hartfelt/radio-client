@@ -26,6 +26,10 @@
     #local-door-hud:not(:empty) { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(17rem,100%),1fr)); gap:.75rem; padding:.75rem; border:1px solid #30465f; border-radius:.65rem; }
     kbd { padding:.04em .26em; border:1px solid #536987; border-radius:.24rem; font-size:.85em; }
     @media (max-width:26rem) { #local-join { inline-size:100%; } }
+    @media (any-pointer:coarse) and (min-width:38rem) and (max-height:54rem) {
+      #game { inline-size:min(100%, 72svh); margin-inline:auto; }
+      #local-door-touch #fixture-touch-controls { max-inline-size:72svh; margin-inline:auto; }
+    }
   </style>
   <script type="module" src="./local-door.js"></script>
 </head>
