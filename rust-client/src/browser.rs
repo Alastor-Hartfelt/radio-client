@@ -505,7 +505,7 @@ fn resident_cell(cache: &TerrainCache, [x, y, z]: [i32; 3]) -> bool {
         })
 }
 
-fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
+fn live_terrain_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
     let mut all = Vec::new();
     for (coords, column) in state.cache.columns() {
         let next = scene::network_vertices(
@@ -521,8 +521,11 @@ fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
         }
         all.extend(next);
     }
-    let proxies: Vec<_> = state
-        .entities
+    Ok(all)
+}
+
+fn live_entity_vertices(entities: &[EntitySnapshot]) -> Result<Vec<f32>, JsValue> {
+    let proxies: Vec<_> = entities
         .iter()
         .filter(|entity| {
             entity
@@ -543,13 +546,17 @@ fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
             pitch: entity.pitch,
         })
         .collect();
-    let figures =
-        entity_vertices(&proxies).map_err(|e| err(&format!("invalid entity projection: {e:?}")))?;
-    if figures.len() > 65_536 * 54 - all.len() {
+    entity_vertices(&proxies).map_err(|e| err(&format!("invalid entity projection: {e:?}")))
+}
+
+fn live_vertices(state: &LiveTerrain) -> Result<Vec<f32>, JsValue> {
+    let mut terrain = live_terrain_vertices(state)?;
+    let figures = live_entity_vertices(&state.entities)?;
+    if figures.len() > 65_536 * 54 - terrain.len() {
         return Err(err("Combined mesh exceeds the display budget."));
     }
-    all.extend(figures);
-    Ok(all)
+    terrain.extend(figures);
+    Ok(terrain)
 }
 
 fn aim_target(world: &LiveTerrain, camera: Camera) -> Option<ActionTarget> {
