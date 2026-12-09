@@ -460,6 +460,24 @@ fn attach_controls(
     Ok(())
 }
 
+// Frame diagnostics are single-writer values. Cache the typed fact before
+// encoding so stationary samples do not allocate strings or touch the DOM.
+fn publish_changed<T: Copy + PartialEq, V: AsRef<str>>(
+    canvas: &HtmlCanvasElement,
+    name: &str,
+    last: &mut Option<T>,
+    next: T,
+    encode: impl FnOnce(T) -> V,
+) {
+    if *last != Some(next) && canvas.set_attribute(name, encode(next).as_ref()).is_ok() {
+        *last = Some(next);
+    }
+}
+
+fn bool_attr(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
 fn set_failed(status: &Element, message: &str) {
     let _ = status.set_attribute("data-state", "error");
     status.set_text_content(Some(message));
@@ -1070,6 +1088,15 @@ fn start(
     };
     let mut last_time = None::<f64>;
     let mut frame_index = 0_u64;
+    let mut last_touch_active = None;
+    let mut last_bundle_open = None;
+    let mut last_diagnostic_revision = None;
+    let mut last_diagnostic_mesh_builds = None;
+    let mut last_authoritative_lead_x = None;
+    let mut last_diagnostic_rendered_x = None;
+    let mut last_diagnostic_entity_count = None;
+    let mut last_diagnostic_vertex_count = None;
+    let mut last_diagnostic_collision = None;
     let mounted_canvas = canvas.clone();
     let fixture = live_owner.as_ref().map(|_| FixtureResources {
         canvas: canvas.clone(),
@@ -1099,10 +1126,8 @@ fn start(
             let [dx, dy] = controls.input.take_mouse();
             let touch = touch_input.as_ref().map(|input| input.sample());
             if let Some(sample) = &touch {
-                let active = if sample.active { "true" } else { "false" };
-                if canvas.get_attribute("data-touch-active").as_deref() != Some(active) {
-                    let _ = canvas.set_attribute("data-touch-active", active);
-                }
+                publish_changed(&canvas, "data-touch-active", &mut last_touch_active,
+                    sample.active, bool_attr);
             }
             let [side, forward] = controls
                 .input
@@ -1134,10 +1159,8 @@ fn start(
                     input.disconnect();
                 }
             }
-            let bundle = if world.bundle_open { "true" } else { "false" };
-            if canvas.get_attribute("data-bundle-open").as_deref() != Some(bundle) {
-                let _ = canvas.set_attribute("data-bundle-open", bundle);
-            }
+            publish_changed(&canvas, "data-bundle-open", &mut last_bundle_open,
+                world.bundle_open, bool_attr);
             if let Some((button, sink)) = &audio {
                 let mut sink = sink.borrow_mut();
                 if !world.connected && sink.state() != AudioState::Disabled {
@@ -1486,7 +1509,7 @@ fn start(
             }
             if frame_index == 0 {
                 let (backend, label) = renderer.label();
-                let _ = canvas.set_attribute("data-vertices", &renderer.count().to_string());
+
                 let _ = status.set_attribute("data-renderer", backend);
                 let _ = status.set_attribute("data-state", "ready");
                 let source = if terrain.is_some() {
@@ -1501,7 +1524,8 @@ fn start(
             }
             frame_index += 1;
             let _ = canvas.set_attribute("data-frame", &frame_index.to_string());
-            let _ = canvas.set_attribute("data-terrain-revision", &revision.to_string());
+            publish_changed(&canvas, "data-terrain-revision", &mut last_diagnostic_revision,
+                revision, |n| n.to_string());
             if let Some((_, columns)) = &live_mesh_cache {
                 // Only update potentially allocating diagnostics when a base
                 // refresh actually ran (not during camera or entity animation).
@@ -1532,12 +1556,11 @@ fn start(
             }
             if let Some(TerrainPreview::Live { state, .. }) = &terrain {
                 let mut scene = state.borrow_mut();
-                let _ = canvas
-                    .set_attribute("data-terrain-mesh-builds", &terrain_mesh_builds.to_string());
-                let _ = canvas.set_attribute(
-                    "data-entity-render-x",
-                    &rendered_lead_x.map_or_else(String::new, |value| format!("{value:.5}")),
-                );
+                publish_changed(&canvas, "data-terrain-mesh-builds", &mut last_diagnostic_mesh_builds,
+                    terrain_mesh_builds, |n| n.to_string());
+                publish_changed(&canvas, "data-entity-render-x", &mut last_diagnostic_rendered_x,
+                    rendered_lead_x.map(f64::to_bits),
+                    |x| x.map_or_else(String::new, |v| format!("{:.5}", f64::from_bits(v))));
                 if scene.hurt_flash.is_some() || canvas.has_attribute("data-entity-hurt-id") {
                     let value = rendered_hurt_id.map_or_else(String::new, |id| id.to_string());
                     if canvas.get_attribute("data-entity-hurt-id").as_deref()
@@ -1553,18 +1576,16 @@ fn start(
                         let _ = canvas.set_attribute("data-entity-pickup-id", &value);
                     }
                 }
-                let _ = canvas.set_attribute("data-entities", &scene.entities.len().to_string());
-                let _ = canvas.set_attribute(
-                    "data-entity-lead-x",
-                    &scene
-                        .entities
-                        .first()
-                        .map_or_else(String::new, |entity| format!("{:.3}", entity.position[0])),
-                );
+                publish_changed(&canvas, "data-entities", &mut last_diagnostic_entity_count,
+                    scene.entities.len(), |n| n.to_string());
+                publish_changed(&canvas, "data-entity-lead-x", &mut last_authoritative_lead_x,
+                    scene.entities.first().map(|entity| entity.position[0].to_bits()),
+                    |x| x.map_or_else(String::new, |v| format!("{:.3}", f64::from_bits(v))));
             }
-            let _ = canvas.set_attribute("data-vertices", &renderer.count().to_string());
-            let _ =
-                canvas.set_attribute("data-collision", if blocked { "blocked" } else { "clear" });
+            publish_changed(&canvas, "data-vertices", &mut last_diagnostic_vertex_count,
+                renderer.count(), |n| n.to_string());
+            publish_changed(&canvas, "data-collision", &mut last_diagnostic_collision,
+                blocked, |value| if value { "blocked" } else { "clear" });
             let _ = canvas.set_attribute(
                 "data-camera",
                 &format!(
