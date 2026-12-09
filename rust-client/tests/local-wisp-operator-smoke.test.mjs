@@ -4,8 +4,10 @@ import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runOperatorSmoke } from './local-wisp-operator-smoke.mjs';
+import { deflateSync } from 'node:zlib';
+import { parseOperatorArgs, runOperatorSmoke } from './local-wisp-operator-smoke.mjs';
 import { startLocalWispTcpPeer } from './local-wisp-tcp-peer.mjs';
+import { createLoginPeer, expectedTrace } from './login-relay-peer.mjs';
 
 const command = fileURLToPath(new URL('./local-wisp-operator-smoke.mjs', import.meta.url));
 
@@ -25,6 +27,10 @@ test('operator CLI requires explicit consent and a single numeric port before an
     ['--authorized-disposable-backend', '--backend-port', '0'],
     ['--authorized-disposable-backend', '--backend-port', '65536'],
     ['--authorized-disposable-backend', '--backend-port', '25565', '--mode', 'interactive'],
+    ['--authorized-disposable-backend', '--backend-port', '25565', '--mode', 'observe', '--observe-ms', '1200'],
+    ['--authorized-disposable-backend', '--backend-port', '25565', '--mode', 'observe', '--observe-ms', '299999'],
+    ['--authorized-disposable-backend', '--backend-port', '25565', '--mode', 'observe', '--observe-ms', '600001'],
+    ['--authorized-disposable-backend', '--backend-port', '25565', '--mode', 'terrain', '--observe-ms', '300000'],
     ['--authorized-disposable-backend', '--backend-port', '25565', '--backend-host', 'localhost'],
     ['--authorized-disposable-backend', '--backend-port', '25565', '--backend-port', '25566'],
   ]) {
@@ -37,6 +43,13 @@ test('operator CLI requires explicit consent and a single numeric port before an
   assert.equal(help.status, 0);
   assert.match(help.stdout, /--authorized-disposable-backend/);
   await assert.rejects(runOperatorSmoke({ backendPort: 25565 }), /Explicit authorization/);
+  const parse = (...rest) => parseOperatorArgs(['--authorized-disposable-backend', '--backend-port', '25565',
+    '--mode', 'observe', ...rest]);
+  assert.deepEqual(parse(), { mode: 'observe', authorized: true, backendPort: 25565 });
+  assert.equal(parse('--observe-ms', '300000').observationMs, 300000);
+  await assert.rejects(runOperatorSmoke({
+    backendPort: 25565, authorized: true, mode: 'observe', syntheticObservationMs: 8000,
+  }), /Short synthetic observations/);
 });
 
 // Opt-in only for the automated browser suite/verification. Even then this
@@ -92,4 +105,72 @@ test('synthetic backend closing before login makes CLI exit 1 with a bounded fai
     assert.equal(report.stage, 'java-exchange', result.stdout);
     assert.equal(report.backendConnected, true);
     assert.equal(accepted, 1);
+  });
+
+test('read-only observation proves trusted W and independent Play heartbeats on both actual synthetic TCP joins',
+  { skip: !packaged, timeout: 35_000 }, async t => {
+    const connections = [];
+    const errors = [];
+    // This peer actively sends heartbeats during stationary Play, independently
+    // of browser movement or the 1.5-second synthetic observation clock.
+    const body = Buffer.alloc(9);
+    body[0] = 0x2c;
+    body.writeBigInt64BE(-0x4312ab1098765432n, 1);
+    const compressed = deflateSync(body);
+    const heartbeat = Buffer.concat([Buffer.from([compressed.length + 1, body.length]), compressed]);
+    const peerServer = createServer(socket => {
+      if (socket.remoteAddress !== '127.0.0.1' || connections.length >= 2) return socket.destroy();
+      socket.setNoDelay(true);
+      let total = 0;
+      let heartbeats = 0;
+      const write = bytes => { if (!socket.destroyed) socket.write(bytes); };
+      const peer = createLoginPeer('/compression-mixed', 25565, write, 'radio-fixture.invalid', true, true, true);
+      const closed = once(socket, 'close');
+      connections.push({ socket, peer, closed, get heartbeats() { return heartbeats; } });
+      const interval = setInterval(() => {
+        if (peer.trace.at(-1) === 'play-spawn-position') { ++heartbeats; write(heartbeat); }
+      }, 220);
+      socket.setTimeout(11_000, () => socket.destroy());
+      socket.once('close', () => clearInterval(interval));
+      socket.on('error', error => errors.push(error.message));
+      socket.on('data', bytes => {
+        try {
+          total += bytes.length;
+          assert.ok(total <= 16 * 1024, 'test TCP input cap');
+          peer.receive(bytes, true);
+        } catch (error) {
+          errors.push(error.message);
+          socket.destroy();
+        }
+      });
+    });
+    peerServer.listen(0, '127.0.0.1');
+    await once(peerServer, 'listening');
+    t.after(() => new Promise(resolve => {
+      for (const { socket } of connections) socket.destroy();
+      peerServer.close(resolve);
+    }));
+    const report = await runOperatorSmoke({
+      backendPort: peerServer.address().port, authorized: true, mode: 'observe', syntheticObservationMs: 1600,
+    });
+    assert.equal(report.ok, true, JSON.stringify({report, errors}));
+    assert.equal(report.stage, 'observe-reconnect');
+    assert.match(report.result, /synthetic.*no real server tested/);
+    assert.equal(report.observations.length, 2);
+    assert.equal(connections.length, 2);
+    for (const [i, { peer, closed, heartbeats }] of connections.entries()) {
+      await closed;
+      const evidence = report.observations[i];
+      assert.equal(evidence.stage, i ? 'fresh-reconnect' : 'sustained-play');
+      assert.ok(evidence.observedMs >= (i ? 1500 : 1600));
+      assert.ok(evidence.movementReports >= 2 && peer.movement.length >= 2, 'wire movement is required on each TCP peer');
+      assert.ok(peer.movement.at(-1).z < peer.movement[0].z, 'trusted W must advance actual positions');
+      assert.ok(evidence.heartbeatReplies > 0 && heartbeats >= 2 && peer.playPongs >= 2);
+      assert.ok(evidence.voluntaryClose);
+      assert.deepEqual(peer.trace, expectedTrace('/compression-mixed', true));
+      assert.deepEqual(peer.actions, []);
+      assert.deepEqual(peer.selections, []);
+      assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0);
+    }
+    assert.deepEqual(errors, []);
   });

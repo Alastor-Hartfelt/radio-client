@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
+import { inflateSync } from 'node:zlib';
 
 const LOCAL = '127.0.0.1';
 const USERNAME = 'RadioFixture';
@@ -13,14 +14,22 @@ const BUILD_DIR = new URL('../site/pkg/', import.meta.url);
 const MAX_JS = 1024 * 1024;
 const MAX_WASM = 16 * 1024 * 1024;
 const PAGE = '<!doctype html><meta charset="utf-8"><title>Radio local Wisp smoke</title><p id="status"></p><canvas id="game" tabindex="0" style="width:480px;height:320px"></canvas>';
-export const USAGE = 'Usage: node tests/local-wisp-operator-smoke.mjs --backend-port PORT --authorized-disposable-backend [--mode configuration|terrain]';
+const OBSERVE_MIN_MS = 300_000;
+const OBSERVE_MAX_MS = 600_000;
+const RECONNECT_MS = 1500;
+const OBSERVE_OK = 'Synthetic read-only Wisp observation completed';
+export const USAGE = 'Usage: node tests/local-wisp-operator-smoke.mjs --backend-port PORT --authorized-disposable-backend [--mode configuration|terrain|observe] [--observe-ms 300000..600000]';
 
-function validate({ backendPort, authorized, mode }) {
+function validate({ backendPort, authorized, mode, observationMs }) {
   if (authorized !== true) throw new Error('Explicit authorization for an already-running disposable loopback backend is required.');
   if (!Number.isSafeInteger(backendPort) || backendPort < 1 || backendPort > 65535) {
     throw new Error('Supply the numeric --backend-port of that exact loopback backend.');
   }
-  if (mode !== 'configuration' && mode !== 'terrain') throw new Error('Mode must be configuration or terrain.');
+  if (!['configuration', 'terrain', 'observe'].includes(mode)) throw new Error('Mode must be configuration, terrain or observe.');
+  if (observationMs !== undefined && (mode !== 'observe' || !Number.isSafeInteger(observationMs) ||
+      observationMs < OBSERVE_MIN_MS || observationMs > OBSERVE_MAX_MS)) {
+    throw new Error('Observation duration must be 300000..600000 milliseconds and requires observe mode.');
+  }
 }
 
 export function parseOperatorArgs(argv) {
@@ -41,6 +50,10 @@ export function parseOperatorArgs(argv) {
         break;
       case '--mode':
         result.mode = argv[++i];
+        break;
+      case '--observe-ms':
+        if (!/^\d{6}$/.test(argv[++i] ?? '')) throw new Error('The observation duration must be numeric milliseconds.');
+        result.observationMs = Number(argv[i]);
         break;
       default:
         throw new Error('Unrecognized operator option.');
@@ -128,9 +141,246 @@ function renderProof(png) {
   return png.width * png.height - top > 16;
 }
 
+// Bounded read-only observation of the browser's actual Wisp stream. Never
+// export ports, packet contents, position, server title, player data, or URL.
+const FRAME_LIMIT = 16 * 1024;
+function readVarInt(bytes, start = 0) {
+  let value = 0;
+  for (let i = 0; i < 5; ++i) {
+    if (start + i >= bytes.length) return null;
+    const byte = bytes[start + i];
+    if (i === 4 && byte > 0x0f) throw new Error('invalid Java VarInt');
+    value |= (byte & 0x7f) << (i * 7);
+    if (!(byte & 0x80)) return [value, start + i + 1];
+  }
+  throw new Error('invalid Java VarInt');
+}
+function feedFrames(pending, bytes, accept) {
+  if (pending.length + bytes.length > FRAME_LIMIT) throw new Error('Java observation frame cap');
+  pending = Buffer.concat([pending, bytes]);
+  for (;;) {
+    const header = readVarInt(pending);
+    if (!header) return pending;
+    const [length, prefix] = header;
+    if (length <= 0 || length > FRAME_LIMIT) throw new Error('invalid Java frame length');
+    if (pending.length < prefix + length) return pending;
+    if (accept(pending.subarray(prefix, prefix + length)) === false) return Buffer.alloc(0);
+    pending = pending.subarray(prefix + length);
+  }
+}
+
+function observationWire(evidence) {
+  let loginPending = Buffer.alloc(0);
+  let clientPending = Buffer.alloc(0);
+  let loginSeen = false;
+  let compression = false;
+  let armed = false;
+  let lastPosition;
+  const counts = { movement: 0, keepAlive: 0, teleports: 0, voluntaryClose: 0, writePending: false, anomaly: false };
+  function handle(body) {
+    if (!armed) return;
+    if (compression) {
+      const expanded = readVarInt(body);
+      if (!expanded || expanded[0] < 0 || expanded[0] > FRAME_LIMIT) throw new Error('invalid Java compression length');
+      const data = body.subarray(expanded[1]);
+      body = expanded[0] ? inflateSync(data, { maxOutputLength: expanded[0] }) : data;
+      if (expanded[0] && body.length !== expanded[0]) throw new Error('invalid expanded length');
+    }
+    // Explicit non-mutating Play sends supported by the observer. No action,
+    // item selection, container, resource, chat, or transfer writes.
+    switch (body[0]) {
+      case 0x00: if (body.length >= 2 && body.length <= 6) { ++counts.teleports; return; } break;
+      case 0x0b: if (body.length === 5) return; break; // chunk batch ack
+      case 0x2d: if (body.length === 5) return; break; // pong
+      case 0x1c:
+        if (body.length === 9) { ++counts.keepAlive; return; }
+        break;
+      case 0x1f: {
+        if (body.length !== 34 || (body[33] & ~3)) break;
+        const position = [1, 9, 17].map(at => body.readDoubleBE(at));
+        if (!position.every(Number.isFinite)) break;
+        if (Math.abs(position[0] - lastPosition[0]) > 0.0001 ||
+            Math.abs(position[2] - lastPosition[2]) > 0.0001) ++counts.movement;
+        lastPosition = position;
+        return;
+      }
+    }
+    throw new Error('out-of-scope Play write');
+  }
+  return {
+    counts,
+    arm(position) {
+      if (!Array.isArray(position) || position.length !== 3 || !position.every(Number.isFinite))
+        throw new Error('invalid rendered spawn position');
+      lastPosition = position;
+      armed = true;
+    },
+    received(body) {
+      inspectWisp(body, evidence);
+      if (Buffer.isBuffer(body) && body.length === 9 && body[0] === 3 &&
+          body.readUInt32LE(1) === 1 && body.readUInt32LE(5) > 0) counts.writePending = false;
+      if (loginSeen || !Buffer.isBuffer(body) || body.length < 6 || body[0] !== 2 || body.readUInt32LE(1) !== 1) return;
+      try {
+        loginPending = feedFrames(loginPending, body.subarray(5), frame => {
+          if (frame[0] === 3 || frame[0] === 2) {
+            if (frame[0] === 3) {
+              const threshold = readVarInt(frame, 1);
+              if (!threshold || threshold[1] !== frame.length) throw new Error('invalid compression negotiation');
+              compression = threshold[0] >= 0;
+            }
+            loginSeen = true;
+            return false;
+          }
+        });
+      } catch { counts.anomaly = true; }
+    },
+    sent(body) {
+      if (!Buffer.isBuffer(body) || body.length < 6 || body.readUInt32LE(1) !== 1) { counts.anomaly = true; return; }
+      if (body.equals(Buffer.from([4, 1, 0, 0, 0, 2]))) { ++counts.voluntaryClose; return; }
+      if (body[0] !== 2) return;
+      counts.writePending = true;
+      try { clientPending = feedFrames(clientPending, body.subarray(5), handle); }
+      catch { counts.anomaly = true; }
+    },
+  };
+}
+
+async function observeOperator({ context, relay, origin, evidence, duration, synthetic, unexpected }) {
+  const { PNG } = await import('pngjs');
+  const observations = [];
+  const timeout = () => new Promise(resolve => setTimeout(resolve, 20));
+  // One full observation and one short fresh independently rendered join/
+  // movement proof. Both make a verified voluntary stop.
+  for (const [index, ms] of [duration, RECONNECT_MS].entries()) {
+    let stage = index ? 'fresh-reconnect' : 'observe-first-column';
+    let reason = 'did not render a supported non-uniform terrain frame';
+    let page;
+    try {
+      page = await context.newPage();
+      const transportEvidence = { greeting: false, backendConnected: false };
+      const wire = observationWire(transportEvidence);
+      let resolveWsClose;
+      const closed = new Promise(resolve => { resolveWsClose = resolve; });
+      let socketCount = 0;
+      let wrongSocket = false;
+      page.on('pageerror', () => { wrongSocket = true; });
+      page.on('websocket', socket => {
+        if (socket.url() !== relay.url) { wrongSocket = true; return; }
+        ++socketCount;
+        socket.on('framereceived', ({ payload }) => {
+          wire.received(payload);
+          evidence.greeting ||= transportEvidence.greeting;
+          evidence.backendConnected ||= transportEvidence.backendConnected;
+        });
+        socket.on('framesent', ({ payload }) => wire.sent(payload));
+        socket.once('close', resolveWsClose);
+      });
+      await page.goto(origin, { timeout: 4000 });
+      await within(page.evaluate(async ({ endpoint, username, duration }) => {
+        const bindings = await import('/pkg/radio_rust_web.js');
+        await bindings.default();
+        const handle = bindings.probe_wisp_local_observe(endpoint, username, duration);
+        const state = { settled: false, value: null };
+        globalThis.radioObserve = { handle, state };
+        handle.done.then(value => { state.settled = true; state.value = value; }, error => {
+          state.settled = true;
+          state.error = String(error instanceof Error ? error.message : error).slice(0, 256);
+        });
+      }, { endpoint: relay.url, username: USERNAME, duration: ms }), 5000);
+      await page.waitForFunction(() => {
+        if (globalThis.radioObserve?.state.settled) return true;
+        const canvas = document.querySelector('#game');
+        return canvas?.dataset.terrainSource === 'synthetic-network' && canvas?.dataset.fixtureRenderActive === 'true' &&
+          Number(canvas.dataset.frame) > 0 && Number(canvas.dataset.vertices) > 0 &&
+          document.querySelector('#status')?.dataset.renderer === 'webgl2';
+      }, null, { timeout: 8000, polling: 30 });
+      const initial = await page.evaluate(() => globalThis.radioObserve.state);
+      if (initial.settled) return { ok: false, ...classifier(initial.error, transportEvidence), observations };
+      if (!renderProof(PNG.sync.read(await page.locator('#game').screenshot({ timeout: 3000 })))) throw new Error(reason);
+      if (socketCount !== 1 || wrongSocket || unexpected()) throw new Error('out-of-scope browser activity');
+      wire.arm(await page.locator('#game').evaluate(canvas =>
+        canvas.dataset.camera?.split(';')[0].split(',').map(Number)));
+
+      stage = 'observe-movement';
+      reason = 'no new finite outbound position from trusted movement on loaded terrain';
+      async function nudge() {
+        const from = wire.counts.movement;
+        const corrections = wire.counts.teleports;
+        await page.locator('#game').focus({ timeout: 2000 });
+        await page.keyboard.down('w');
+        try {
+          const deadline = performance.now() + 2000;
+          while (wire.counts.movement <= from && !wire.counts.anomaly && performance.now() < deadline) await timeout();
+        } finally {
+          await page.keyboard.up('w');
+        }
+        if (wire.counts.movement <= from || wire.counts.teleports !== corrections || wire.counts.anomaly)
+          throw new Error(reason);
+      }
+      await nudge();
+      // Count the requested duration after a displayed column and verified
+      // movement, not while compiling, booting, or connecting.
+      const started = performance.now();
+      const heartbeat = wire.counts.keepAlive;
+      stage = 'observe-sustained-play';
+      reason = 'session did not stay live, or no post-join Java heartbeat reply was observed';
+      while (performance.now() - started < ms) {
+        const remaining = ms - (performance.now() - started);
+        await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(1, remaining))));
+        const snapshot = await page.evaluate(() => globalThis.radioObserve.state);
+        if (snapshot.settled) return { ok: false, ...classifier(snapshot.error, transportEvidence), observations };
+        if (wire.counts.anomaly || wrongSocket || unexpected()) throw new Error(reason);
+      }
+      if (index === 0 && wire.counts.keepAlive <= heartbeat) throw new Error(reason);
+      // The operator's chosen test spawn needs room for two small forward nudges.
+      stage = 'observe-movement';
+      reason = 'second trusted movement did not travel through the still-live connection';
+      await nudge();
+      const elapsed = Math.floor(performance.now() - started);
+
+      stage = 'observe-teardown';
+      reason = 'no voluntary Wisp CLOSE or renderer remained mounted';
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const drainDeadline = performance.now() + 1500;
+      while (wire.counts.writePending && performance.now() < drainDeadline) await timeout();
+      if (wire.counts.writePending) throw new Error(reason);
+      const finalState = await within(page.evaluate(async () => {
+        const { handle, state } = globalThis.radioObserve;
+        handle.stop();
+        try { await handle.done; } catch {}
+        return { ...state, rendererActive: document.querySelector('#game')?.dataset.fixtureRenderActive };
+      }), 4000);
+      await within(closed, 4000);
+      if (finalState.value !== OBSERVE_OK || finalState.rendererActive !== 'false' ||
+          wire.counts.voluntaryClose !== 1 || wire.counts.anomaly || socketCount !== 1 ||
+          wrongSocket || unexpected() || !transportEvidence.greeting || !transportEvidence.backendConnected) throw new Error(reason);
+      observations.push({
+        stage: index ? 'fresh-reconnect' : 'sustained-play',
+        observedMs: elapsed, movementReports: wire.counts.movement, heartbeatReplies: wire.counts.keepAlive,
+        voluntaryClose: true,
+      });
+    } catch {
+      return { ok: false, stage, reason, observations };
+    } finally {
+      await page?.close();
+    }
+  }
+  return {
+    ok: true, stage: 'observe-reconnect', observations,
+    result: synthetic ? 'short synthetic observation and fresh reconnect; no real server tested'
+      : 'bounded read-only loopback observation and fresh reconnect; no multiplayer parity verified',
+  };
+}
+
 export async function runOperatorSmoke(options) {
-  const { backendPort, authorized, mode = 'configuration' } = options ?? {};
-  validate({ backendPort, authorized, mode });
+  const { backendPort, authorized, mode = 'configuration', observationMs, syntheticObservationMs } = options ?? {};
+  validate({ backendPort, authorized, mode, observationMs });
+  const synthetic = syntheticObservationMs !== undefined;
+  if (synthetic && (mode !== 'observe' || observationMs !== undefined || !Number.isSafeInteger(syntheticObservationMs) ||
+      syntheticObservationMs < 1000 || syntheticObservationMs > 5000)) {
+    throw new Error('Short synthetic observations are programmatic only and must be 1000..5000 milliseconds.');
+  }
+  const duration = syntheticObservationMs ?? observationMs ?? OBSERVE_MIN_MS;
   const evidence = {
     mode, route: 'loopback Wisp v1 → Java TCP', attemptedProtocol: 776,
     greeting: false, backendConnected: false, browser: null, artifacts: null,
@@ -181,7 +431,10 @@ export async function runOperatorSmoke(options) {
     const port = server.address().port;
     origin = `http://${LOCAL}:${port}`;
     const { startLocalWispRelay } = await import('./local-wisp-relay.mjs');
-    relay = await startLocalWispRelay({ backendPort, originPort: port, idleMs: 10_000, maxSessionMs: 15_000 });
+    relay = await startLocalWispRelay({
+      backendPort, originPort: port, idleMs: mode === 'observe' ? 60_000 : 10_000,
+      maxSessionMs: mode === 'observe' ? duration + 20_000 : 15_000,
+    });
 
     stage = 'chromium-launch';
     reason = 'installed Playwright Chromium could not launch (this tool does not install it)';
@@ -209,6 +462,10 @@ export async function runOperatorSmoke(options) {
     });
     // Do not route/mock WebSocket: retain Chromium's native browser path.
     // CSP allows only the exact relay and the egress policy stays deny-only.
+    if (mode === 'observe') {
+      outcome = await observeOperator({ context, relay, origin, evidence, duration, synthetic, unexpected: () => unexpected });
+      return { ...evidence, ...outcome };
+    }
     const page = await context.newPage();
     let websocketCount = 0;
     let resolveWsClose;
