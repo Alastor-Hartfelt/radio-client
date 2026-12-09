@@ -62,6 +62,7 @@ const OBSERVATION_EXCHANGE_LIMIT: usize = 64 * 1024 * 1024;
 const OBSERVATION_JOIN_GRACE_MS: i32 = 15_000;
 const OBSERVATION_COMPLETE: &str = "Synthetic read-only Wisp observation completed";
 const COMBINED_WEBGPU_ABORTED: &str = "combined WebGPU fixture aborted";
+const DIRECT_PREVIEW_WEBGPU_ABORTED: &str = "local preview WebGPU aborted";
 const DIRECT_PREVIEW_LEFT: &str = "Direct local preview left";
 const DIRECT_PREVIEW_OWNED_LIFETIME_MS: i32 = 600_000;
 const DIRECT_OBSERVATION_COMPLETE: &str = "Direct loopback observation completed";
@@ -2567,6 +2568,24 @@ pub fn probe_eagler_local_observe(proxy_port: JsValue) -> Result<Object, JsValue
 /// Read-only local preview. Only its built-in loopback relay path is dialed.
 #[wasm_bindgen]
 pub fn probe_eagler_local_preview() -> Result<Object, JsValue> {
+    local_preview(None, None)
+}
+
+/// Use the already-prepared WebGPU renderer on the same fixed read-only route.
+/// Hooks accept no endpoint, player name, or gameplay actions.
+#[wasm_bindgen]
+pub fn probe_eagler_local_preview_webgpu(
+    draw: Function,
+    replace_mesh: Function,
+    signal: AbortSignal,
+) -> Result<Object, JsValue> {
+    local_preview(Some(LiveGpuHooks { draw, upload: replace_mesh }), Some(signal))
+}
+
+fn local_preview(
+    gpu: Option<LiveGpuHooks>,
+    abort_signal: Option<AbortSignal>,
+) -> Result<Object, JsValue> {
     let invalid = || JsValue::from_str("Local preview requires the exact numeric-loopback page");
     let window = web_sys::window().ok_or_else(invalid)?;
     let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
@@ -2577,6 +2596,8 @@ pub fn probe_eagler_local_preview() -> Result<Object, JsValue> {
     let done = local_direct_live_impl(&target, "RadioFixture", DirectFixtureOptions {
         jump_probe: true, // Grounded movement; separate trusted WASD gate disables Space.
         system_chat_probe: true, // Literal native server notices, never a composer or player chat.
+        gpu,
+        abort_signal,
         ..Default::default()
     }, None, Some(output.clone()))?;
     Reflect::set(&output, &JsValue::from_str("done"), &done)?;
@@ -3191,7 +3212,7 @@ fn local_direct_live_impl(
     live.projection_policy = options.projection_policy;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
     if options.abort_signal.as_ref().is_some_and(AbortSignal::aborted) {
-        return Err(JsValue::from_str(COMBINED_WEBGPU_ABORTED));
+        return Err(JsValue::from_str(webgpu_abort_message(preview.is_some())));
     }
     let socket = WebSocket::new(url)?;
     socket.set_binary_type(BinaryType::Arraybuffer);
@@ -3279,6 +3300,10 @@ fn local_login_impl(
     )
 }
 
+fn webgpu_abort_message(preview: bool) -> &'static str {
+    if preview { DIRECT_PREVIEW_WEBGPU_ABORTED } else { COMBINED_WEBGPU_ABORTED }
+}
+
 fn start_probe(
     socket: WebSocket,
     window: Window,
@@ -3327,6 +3352,7 @@ fn start_probe(
         }));
 
         if let Some(signal) = abort_signal.as_ref() {
+            let abort_message = webgpu_abort_message(preview.is_some());
             let weak = Rc::downgrade(&probe);
             let signal_for_event = signal.clone();
             let window = window.clone();
@@ -3339,18 +3365,18 @@ fn start_probe(
                 let weak = weak.clone();
                 let settle = Closure::once_into_js(move || {
                     if let Some(probe) = weak.upgrade() {
-                        probe.borrow_mut().settle(Err(JsValue::from_str(COMBINED_WEBGPU_ABORTED)));
+                        probe.borrow_mut().settle(Err(JsValue::from_str(abort_message)));
                     }
                 });
                 window.queue_microtask(settle.unchecked_ref());
             });
             if signal.add_event_listener_with_callback("abort", callback.as_ref().unchecked_ref()).is_err() {
-                probe.borrow_mut().settle(Err(JsValue::from_str("could not register combined WebGPU abort")));
+                probe.borrow_mut().settle(Err(JsValue::from_str(abort_message)));
                 return;
             }
             probe.borrow_mut().abort = Some(ProbeAbort { signal: signal.clone(), callback });
             if signal.aborted() {
-                probe.borrow_mut().settle(Err(JsValue::from_str(COMBINED_WEBGPU_ABORTED)));
+                probe.borrow_mut().settle(Err(JsValue::from_str(abort_message)));
                 return;
             }
         }
