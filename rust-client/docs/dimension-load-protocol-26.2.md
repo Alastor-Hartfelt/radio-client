@@ -6,7 +6,8 @@ Radio targets Minecraft Java Edition 26.2, protocol 776. This note separates the
 
 - Configuration Registry Data (`0x07` clientbound) establishes the ordered dimension-type registry. Radio selects no known packs and requires the relevant dimension layout in network NBT rather than inventing missing data.
 - Play Login (`0x31` clientbound) and Respawn (`0x52` clientbound) select a dimension type by its registry index and name the destination dimension separately. Respawn also carries a trailing keep byte: `0x01` keeps attribute modifiers, `0x02` keeps entity data, and `0x03` combines them. Parsing that byte does not imply retention parity. It does not authorize reuse of the old dimension's terrain or lighting.
-- Respawn clears the old position and resets terrain, lighting, and the motion anchor. The first new Player Position (`0x48` clientbound) must be absolute; Radio acknowledges the teleport and echoes its resolved position and rotation. Relative first corrections after Respawn are outside the current preview path.
+- Respawn clears the old position and resets terrain, lighting, and the motion anchor. The first new Player Position (`0x48` clientbound) must carry absolute XYZ. If keep-entity-data (`0x02`) preserved a prior tracked pose, Radio can resolve relative yaw, pitch, and velocity, including rotated velocity. It acknowledges the teleport and echoes the resolved position and rotation. Relative XYZ, unknown flags, or a missing retained baseline fail closed.
+- The checksum-matched 26.2 client copies yaw, pitch, and delta movement, but not XYZ, into the new player only when the keep-entity-data bit is set. The stock Nether portal server path sends keep byte `0x03` and relative mask `0x1f8`; the synthetic Wisp regression sends that mask with absolute coordinates. Preview velocity comes from the last tracked protocol state, not full vanilla physics. This does not prove a real portal transfer.
 - The supported preview processes Respawn, absolute position, and then the next chunk batch. For Chunk Batch Start (`0x0c`), Chunk With Light (`0x2d`), and Chunk Batch Finished (`0x0b`), Radio uses the new layout and sends Chunk Batch Received (`0x0b` serverbound). This is not a guarantee of packet order for all servers. Radio currently requires a position before accepting Chunk With Light in this path.
 
 The stock Overworld layout is `min_y=-64`, `height=384`, with skylight: 24 terrain sections. The stock Nether layout is `min_y=0`, `height=256`, without skylight: 16 terrain sections (`logical_height=128` is not the chunk height). Light masks include one pad section at each end. Reuse chunk coordinates in a reset test to expose any old blocks, lighting, or movement state retained across the change.
@@ -21,6 +22,12 @@ Mojang's Java 26.2 client artifact (SHA-1 `2dc72797acbc1b63fc16a11c4ac393605f453
 - The 26.2 server handler marks the client loaded on receipt. Its 60-tick fallback is separate from the 30-second client-side deadline.
 
 Radio supports the normal compiled-terrain path. The live preview requests an acknowledgement after reason `13` for the current load generation and accepted server position. It signals only after the renderer has successfully assembled and accepted the terrain mesh for the exact feet section, including known empty sections. A teleport ACK, chunk receipt, or batch ACK is not sufficient. State from an earlier load or a neighboring section cannot trigger a send. The same-socket Direct loopback sees one empty `0x2c` for each tested dimension. The Wisp loopback independently decodes the exact Java frame after the matching stock-height column.
+
+If Wisp is out of send credit, a readiness write may be queued. Respawn
+removes only the old unsent readiness write; ordinary writes retain their
+order and available credit is unchanged. The zero-credit loopback confirms
+the new teleport reply drains first, then fresh compiled terrain produces one
+new readiness packet. It cannot take back bytes already sent.
 
 The preview does not implement the 30-second deadline, spectator/death/out-of-height shortcuts, or stock close-delay presentation. Neither loopback proves that a real server recognizes the signal or accepts player actions.
 
