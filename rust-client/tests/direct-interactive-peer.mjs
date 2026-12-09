@@ -119,8 +119,74 @@ export function createDirectInteractivePeer({ send }) {
     observeClose(code, reason = '') {
       assert.ok(!closed && bootstrap.complete && !pendingBatch && pendingHeartbeat === null,
         'socket closed before the expected exchange finished');
-      assert.equal(code, 1000, 'client should voluntarily send a normal WebSocket Close');
+      assert.equal(code, 1000, 'expected a normal WebSocket closing handshake');
       closed = { code, reason: String(reason) };
     },
   };
+}
+
+// Register unit tests only for direct invocation, not when the Chromium
+// harness imports this peer. Each test uses literal client wire data.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { test } = await import('node:test');
+  const open = [
+    '0102000100050001030805526164696f04746573740000',
+    '0405526164696f000000000000', '08', '0005656e5f75730800017f01000000',
+    '0700', '0580000025', '03', '00ac02',
+    '1f40200000000000003ff00000000000004028000000000000433400000000000000',
+  ].map(value => Buffer.from(value, 'hex'));
+
+  const ack = Buffer.from([0x0b, 0x40, 0x80, 0, 0]);
+  const reply = packet => Buffer.concat([Buffer.from([0x1c]), packet.subarray(1)]);
+  const move = Buffer.from('1f40200000000000003ff00000000000004021000000000000433400000000000003', 'hex');
+
+  function start() {
+    const sent = [];
+    const peer = createDirectInteractivePeer({ send: message => sent.push(message) });
+    for (const request of open) peer.receive(request, true);
+    assert.deepEqual(peer.trace, expectedDirectInteractiveTrace());
+    return { peer, sent };
+  }
+
+  test('direct Play maintains raw heartbeat, collision, reload, and clean close', () => {
+    const { peer, sent } = start();
+    assert.deepEqual(sent.slice(-4).map(body => body[0]), [0x0c, 0x2d, 0x0b, 0x2c]);
+    assert.deepEqual(sent.at(-3), fixtureChunk());
+    peer.receive(ack, true);
+    peer.receive(reply(sent.at(-1)), true);
+    peer.receive(move, true);
+    assert.deepEqual(peer.movement, [{ x: 8, y: 1, z: 8.5, yaw: 180, pitch: 0, onGround: true, collided: true }]);
+
+    peer.forget();
+    assert.deepEqual(sent.at(-1), Buffer.from([0x25, 0, 0, 0, 0, 0, 0, 0, 0]));
+    peer.resend();
+    assert.deepEqual(sent.slice(-3).map(body => body[0]), [0x0c, 0x2d, 0x0b]);
+    peer.receive(ack, true);
+    peer.keepAlive();
+    const heartbeat = sent.at(-1);
+    assert.equal(heartbeat.readBigInt64BE(1), heartbeatBase + 1n);
+    peer.receive(reply(heartbeat), true);
+    assert.equal(peer.chunkAcks, 2);
+    assert.equal(peer.keepAliveReplies, 2);
+    peer.observeClose(1000, Buffer.from('fixture complete'));
+    assert.deepEqual(peer.closed, { code: 1000, reason: 'fixture complete' });
+    assert.throws(() => peer.receive(move, true), /after clean close/);
+  });
+
+  test('direct Play rejects coalescing, lost heartbeat, wall crossing and premature close', () => {
+    const { peer, sent } = start();
+    assert.throws(() => peer.receive(Buffer.concat([ack, reply(sent.at(-1))]), true), /raw 4.0 chunk batch ACK/);
+    assert.throws(() => peer.observeClose(1000), /before the expected exchange finished/);
+    peer.receive(ack, true);
+    assert.throws(() => peer.receive(ack, true), /unsolicited chunk batch ACK/);
+    const badHeartbeat = reply(sent.at(-1));
+    badHeartbeat[8] ^= 1;
+    assert.throws(() => peer.receive(badHeartbeat, true), /full signed heartbeat/);
+    peer.receive(reply(sent.at(-1)), true);
+    const wallCrossing = Buffer.from(move);
+    wallCrossing.writeDoubleBE(7, 17);
+    assert.throws(() => peer.receive(wallCrossing, true), /bypassed fixture terrain/);
+    assert.throws(() => peer.receive(move, false), /one binary/);
+    assert.throws(() => peer.observeClose(1006), /normal WebSocket closing handshake/);
+  });
 }
