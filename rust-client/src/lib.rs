@@ -11,6 +11,8 @@ pub mod world;
 mod browser;
 #[cfg(target_arch = "wasm32")]
 mod browser_inventory;
+#[cfg(target_arch = "wasm32")]
+mod browser_touch;
 
 #[cfg(target_arch = "wasm32")]
 mod status_web;
