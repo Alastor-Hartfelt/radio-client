@@ -1,0 +1,274 @@
+//! Small, explicitly verified solid geometry for Java 26.2 (protocol 776).
+//!
+//! Slab registry properties come from the pinned extracted game report:
+//! <https://github.com/mj41/mc26-data/blob/e8fe67509133c2999aaf40fa810f3b6a4a8c2a58/blocks.json>.
+//! SHA-256: dec22eb9547b0bbea396cbf35569f7ec81b7be662775ce03dc2236227473af7b.
+//! Only oak and stone slab states are covered; no assets or third-party
+//! implementation copied. Bounds describe solids, not fluid or lighting.
+
+use crate::block_registry::{preview_block, PreviewBlock};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aabb {
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+impl Aabb {
+    /// Construct a finite positive-volume box. Degenerate boxes are not solids.
+    pub fn new(min: [f64; 3], max: [f64; 3]) -> Option<Self> {
+        (0..3)
+            .all(|axis| min[axis].is_finite() && max[axis].is_finite() && min[axis] < max[axis])
+            .then_some(Self { min, max })
+    }
+
+    pub fn min(self) -> [f64; 3] {
+        self.min
+    }
+
+    pub fn max(self) -> [f64; 3] {
+        self.max
+    }
+
+    /// Strict overlap: touching along only a face, edge, or corner is not
+    /// penetration. Callers may apply their own movement tolerance separately.
+    pub fn overlaps(self, other: Self) -> bool {
+        (0..3).all(|axis| self.min[axis] < other.max[axis] && other.min[axis] < self.max[axis])
+    }
+
+    /// Reject translations that overflow or lose an axis' width to rounding.
+    pub fn translated(self, delta: [f64; 3]) -> Option<Self> {
+        Self::new(
+            std::array::from_fn(|axis| self.min[axis] + delta[axis]),
+            std::array::from_fn(|axis| self.max[axis] + delta[axis]),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeMaterial {
+    Stone,
+    Grass,
+    Dirt,
+    OakSlab,
+    StoneSlab,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolidOcclusion {
+    /// Occupies and occludes the entire cell. A whole-cell cull is valid.
+    FullBlock,
+    /// Opaque solid part, but the entire cell must not be treated as occluded.
+    PartialBlock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlabHalf {
+    Bottom,
+    Top,
+    Double,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlabState {
+    pub half: SlabHalf,
+    /// Exact registry property. Fluid rendering and physics are not modeled.
+    pub waterlogged: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockShape {
+    /// Local to the block origin, in unit-block coordinates.
+    pub bounds: Aabb,
+    pub material: ShapeMaterial,
+    pub occlusion: SolidOcclusion,
+    pub slab: Option<SlabState>,
+}
+
+impl BlockShape {
+    pub fn overlaps_world(self, block_pos: [i32; 3], query: Aabb) -> Option<bool> {
+        Some(
+            self.bounds
+                .translated(block_pos.map(f64::from))?
+                .overlaps(query),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShapeLookup {
+    InvalidState,
+    /// In-registry, but no supported shape or transparency classification.
+    Unverified,
+    Empty,
+    Solid(BlockShape),
+}
+
+const FULL: Aabb = Aabb {
+    min: [0.0; 3],
+    max: [1.0; 3],
+};
+const LOWER: Aabb = Aabb {
+    min: [0.0; 3],
+    max: [1.0, 0.5, 1.0],
+};
+const UPPER: Aabb = Aabb {
+    min: [0.0, 0.5, 0.0],
+    max: [1.0; 3],
+};
+
+/// Resolve a raw Java 26.2 state ID, not the renderer's local material IDs.
+pub fn lookup_block_shape(state: u32) -> ShapeLookup {
+    let (material, half, waterlogged) = match state {
+        13_330 => (ShapeMaterial::OakSlab, SlabHalf::Top, true),
+        13_331 => (ShapeMaterial::OakSlab, SlabHalf::Top, false),
+        13_332 => (ShapeMaterial::OakSlab, SlabHalf::Bottom, true),
+        13_333 => (ShapeMaterial::OakSlab, SlabHalf::Bottom, false),
+        13_334 => (ShapeMaterial::OakSlab, SlabHalf::Double, true),
+        13_335 => (ShapeMaterial::OakSlab, SlabHalf::Double, false),
+        13_396 => (ShapeMaterial::StoneSlab, SlabHalf::Top, true),
+        13_397 => (ShapeMaterial::StoneSlab, SlabHalf::Top, false),
+        13_398 => (ShapeMaterial::StoneSlab, SlabHalf::Bottom, true),
+        13_399 => (ShapeMaterial::StoneSlab, SlabHalf::Bottom, false),
+        13_400 => (ShapeMaterial::StoneSlab, SlabHalf::Double, true),
+        13_401 => (ShapeMaterial::StoneSlab, SlabHalf::Double, false),
+        _ => {
+            let material = match preview_block(state) {
+                Some(PreviewBlock::Air) => return ShapeLookup::Empty,
+                Some(PreviewBlock::Stone) => ShapeMaterial::Stone,
+                Some(PreviewBlock::Grass { .. }) => ShapeMaterial::Grass,
+                Some(PreviewBlock::Dirt) => ShapeMaterial::Dirt,
+                Some(PreviewBlock::Other) => return ShapeLookup::Unverified,
+                None => return ShapeLookup::InvalidState,
+            };
+            return ShapeLookup::Solid(BlockShape {
+                bounds: FULL,
+                material,
+                occlusion: SolidOcclusion::FullBlock,
+                slab: None,
+            });
+        }
+    };
+    let (bounds, occlusion) = match half {
+        SlabHalf::Bottom => (LOWER, SolidOcclusion::PartialBlock),
+        SlabHalf::Top => (UPPER, SolidOcclusion::PartialBlock),
+        SlabHalf::Double => (FULL, SolidOcclusion::FullBlock),
+    };
+    ShapeLookup::Solid(BlockShape {
+        bounds,
+        material,
+        occlusion,
+        slab: Some(SlabState { half, waterlogged }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(id: u32) -> BlockShape {
+        let ShapeLookup::Solid(shape) = lookup_block_shape(id) else {
+            panic!("expected a known solid state, got {id}");
+        };
+        shape
+    }
+
+    #[test]
+    fn all_twelve_registry_rows_keep_material_half_and_waterlogging() {
+        for (ids, material) in [
+            (
+                [13_330, 13_331, 13_332, 13_333, 13_334, 13_335],
+                ShapeMaterial::OakSlab,
+            ),
+            (
+                [13_396, 13_397, 13_398, 13_399, 13_400, 13_401],
+                ShapeMaterial::StoneSlab,
+            ),
+        ] {
+            for (idx, id) in ids.into_iter().enumerate() {
+                let shape = shape(id);
+                let (half, bounds, occlusion) = match idx / 2 {
+                    0 => (SlabHalf::Top, UPPER, SolidOcclusion::PartialBlock),
+                    1 => (SlabHalf::Bottom, LOWER, SolidOcclusion::PartialBlock),
+                    _ => (SlabHalf::Double, FULL, SolidOcclusion::FullBlock),
+                };
+                assert_eq!(shape.material, material);
+                assert_eq!(shape.bounds, bounds);
+                assert_eq!(shape.occlusion, occlusion);
+                assert_eq!(
+                    shape.slab,
+                    Some(SlabState {
+                        half,
+                        waterlogged: idx % 2 == 0
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn known_air_and_solid_are_distinct_from_unverified_or_invalid() {
+        for id in [0, 15_292, 15_293] {
+            assert_eq!(lookup_block_shape(id), ShapeLookup::Empty);
+        }
+        for (id, material) in [
+            (1, ShapeMaterial::Stone),
+            (8, ShapeMaterial::Grass),
+            (9, ShapeMaterial::Grass),
+            (10, ShapeMaterial::Dirt),
+        ] {
+            let solid = shape(id);
+            assert_eq!(solid.material, material);
+            assert_eq!(solid.occlusion, SolidOcclusion::FullBlock);
+            assert_eq!(solid.slab, None);
+        }
+        for id in [2, 13_329, 13_336, 13_395, 13_402] {
+            assert_eq!(lookup_block_shape(id), ShapeLookup::Unverified);
+        }
+        for id in [32_366, u32::MAX] {
+            assert_eq!(lookup_block_shape(id), ShapeLookup::InvalidState);
+        }
+    }
+
+    #[test]
+    fn lower_and_upper_collide_only_in_occupied_half_at_negative_blocks() {
+        let pos = [-8, -16, -4];
+        let upper_half = Aabb::new([-7.9, -15.5, -3.9], [-7.1, -14.9, -3.1]).unwrap();
+        let lower_half = Aabb::new([-7.9, -16.2, -3.9], [-7.1, -15.5, -3.1]).unwrap();
+        for (query, bottom, top) in [(upper_half, false, true), (lower_half, true, false)] {
+            assert_eq!(shape(13_333).overlaps_world(pos, query), Some(bottom));
+            assert_eq!(shape(13_331).overlaps_world(pos, query), Some(top));
+            assert_eq!(shape(13_401).overlaps_world(pos, query), Some(true));
+        }
+        let just_above = Aabb::new([-7.9, -15.499, -3.9], [-7.1, -15.4, -3.1]).unwrap();
+        assert_eq!(shape(13_399).overlaps_world(pos, just_above), Some(false));
+        let enters_slightly = Aabb::new([-7.9, -15.501, -3.9], [-7.1, -15.4, -3.1]).unwrap();
+        assert_eq!(
+            shape(13_399).overlaps_world(pos, enters_slightly),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn touching_edges_are_open_and_non_finite_or_collapsed_bounds_are_rejected() {
+        let outside_x = Aabb::new([1.0, 0.1, 0.1], [1.2, 0.9, 0.9]).unwrap();
+        let corner = Aabb::new([1.0; 3], [2.0; 3]).unwrap();
+        assert!(!FULL.overlaps(outside_x));
+        assert!(!corner.overlaps(FULL));
+        assert!(!LOWER.overlaps(UPPER));
+        assert!(Aabb::new([0.0; 3], [1.0, 0.0, 1.0]).is_none());
+        assert!(Aabb::new([f64::NAN, 0.0, 0.0], [1.0; 3]).is_none());
+        assert!(FULL.translated([f64::MAX, 0.0, 0.0]).is_none());
+        let translated = UPPER
+            .translated([i32::MAX as f64, i32::MIN as f64, 0.0])
+            .unwrap();
+        assert_eq!(
+            translated.min(),
+            [i32::MAX as f64, i32::MIN as f64 + 0.5, 0.0]
+        );
+        assert_eq!(
+            translated.max(),
+            [i32::MAX as f64 + 1.0, i32::MIN as f64 + 1.0, 1.0]
+        );
+    }
+}

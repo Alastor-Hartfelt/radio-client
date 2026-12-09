@@ -110,3 +110,5 @@ pub mod direct_transport;
 pub mod eagler_sideband;
 
 pub mod container_click;
+
+pub mod block_shapes;
