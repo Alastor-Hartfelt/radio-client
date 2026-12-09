@@ -65,7 +65,18 @@ fn frame(body: &[u8]) -> Vec<u8> {
     bytes
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandshakeIntent { Status = 1, Login = 2 }
+
 pub fn encode_status_handshake(host: &str, port: u16) -> Result<Vec<u8>, StatusError> {
+    encode_handshake(host, port, HandshakeIntent::Status)
+}
+
+pub fn encode_login_handshake(host: &str, port: u16) -> Result<Vec<u8>, StatusError> {
+    encode_handshake(host, port, HandshakeIntent::Login)
+}
+
+fn encode_handshake(host: &str, port: u16, next: HandshakeIntent) -> Result<Vec<u8>, StatusError> {
     if host.is_empty()
         || host.len() > MAX_HOST_UNITS * 3
         || host.encode_utf16().count() > MAX_HOST_UNITS
@@ -78,7 +89,7 @@ pub fn encode_status_handshake(host: &str, port: u16) -> Result<Vec<u8>, StatusE
     encode_varint(host.len() as i32, &mut body);
     body.extend_from_slice(host.as_bytes());
     body.extend_from_slice(&port.to_be_bytes());
-    encode_varint(1, &mut body); // Next state: Status.
+    encode_varint(next as i32, &mut body);
     Ok(frame(&body))
 }
 
