@@ -3104,6 +3104,93 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn fixture_door_combined_requires_explicit_current_readonly_selection_and_preserves_readonly() {
+        let (_, hit, pair) = fixture_door_test_setup(false);
+        let mut state = OfflineSession::default();
+        state.arm_fixture_door_use_readonly_chat().unwrap();
+        assert_eq!(state.arm_fixture_door_use_readonly_chat(), Err(SessionError::WrongPhase));
+        assert!(state.fixture_chat_snapshot().unwrap().lines.is_empty());
+        assert!(state.readonly_inventory_view().is_none());
+        state.begin_direct_configuration().unwrap();
+        let mut state = respawn_test_configure(state);
+        assert!(!state.fixture_door_use_ready());
+        assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+        mining_inventory(&mut state, true); // current occupied slot 0 in full menu.
+        assert!(!state.fixture_door_use_ready()); // full inventory alone is not an explicit selection.
+        assert!(direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_HELD_SLOT, &[2]).is_empty());
+        assert!(state.fixture_door_use_ready()); // verified empty, slot 0 remains occupied.
+        assert!(direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_HELD_SLOT, &[0]).is_empty());
+        assert!(!state.fixture_door_use_ready());
+        assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+        assert!(state.select_hotbar(2).unwrap().is_empty()); // cannot spoof a selection by sending.
+        assert!(!state.fixture_door_use_ready());
+        assert!(direct_close_test_packet(&mut state, 0, &[]).is_empty());
+        assert!(direct_close_test_packet(&mut state, inventory_wire::CLIENTBOUND_HELD_SLOT, &[2]).is_empty());
+        assert!(!state.fixture_door_use_ready());
+        assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+        assert!(direct_close_test_packet(&mut state, 0, &[]).is_empty());
+        assert!(state.fixture_door_use_ready());
+
+        assert!(state.encode_block_action(hit, false).unwrap().is_empty());
+        assert!(state.encode_block_action(hit, true).unwrap().is_empty());
+        assert!(state.encode_entity_action(23, [0.0; 3], true).unwrap().is_empty());
+        assert_eq!(state.swap_fixture_hotbar(9, 0), Err(SessionError::FixtureInventoryReadonly));
+        assert_eq!(state.fill_fixture_recipe(), Err(SessionError::FixtureInventoryReadonly));
+        assert_eq!(state.pickup_fixture_craft_output(), Err(SessionError::FixtureInventoryReadonly));
+        assert!(direct_close_test_packet(&mut state, system_chat_wire::SYSTEM_CHAT_ID, b"\x08\0\x04Door\0").is_empty());
+        assert!(direct_close_test_packet(&mut state, system_chat_wire::ACTION_BAR_ID, b"\x08\0\x04Open").is_empty());
+        let chat = state.fixture_chat_snapshot().unwrap();
+        assert_eq!(chat.lines.iter().map(String::as_str).collect::<Vec<_>>(), ["Door"]);
+        assert_eq!(chat.overlay, Some("Open"));
+
+        let output = state.encode_fixture_door_use(hit, pair).unwrap();
+        let (body, consumed) = decode_uncompressed_frame(&output).unwrap();
+        assert_eq!(consumed, output.len());
+        assert_eq!(body[0..2], [0x42, 0]);
+        assert_eq!(body.last(), Some(&1));
+        assert!(direct_close_test_packet(&mut state, BLOCK_CHANGED_ACK_ID, &[1]).is_empty());
+        assert!(state.fixture_door_open_proof().is_none());
+        direct_close_test_packet(&mut state, 0x54, DOOR_SECTION_LOWER_OPEN);
+        assert!(state.fixture_door_open_proof().is_none());
+        direct_close_test_packet(&mut state, 0x54, DOOR_SECTION_UPPER_OPEN);
+        assert_eq!(state.fixture_door_open_proof(), Some(hit.position));
+        assert!(state.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fixture_door_combined_fails_closed_on_lost_inventory_authority_and_never_arms_other_profiles() {
+        let (_, hit, pair) = fixture_door_test_setup(false);
+        let mut ordinary = OfflineSession::default();
+        ordinary.arm_fixture_readonly_inventory().unwrap();
+        ordinary.arm_fixture_system_chat().unwrap();
+        ordinary.begin_direct_configuration().unwrap();
+        let mut ordinary = respawn_test_configure(ordinary);
+        mining_inventory(&mut ordinary, false);
+        direct_close_test_packet(&mut ordinary, inventory_wire::CLIENTBOUND_HELD_SLOT, &[0]);
+        assert!(!ordinary.fixture_door_use_ready());
+        assert!(ordinary.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+
+        let mut combined = OfflineSession::default();
+        combined.arm_fixture_door_use_readonly_chat().unwrap();
+        combined.begin_direct_configuration().unwrap();
+        let mut combined = respawn_test_configure(combined);
+        mining_inventory(&mut combined, false);
+        direct_close_test_packet(&mut combined, inventory_wire::CLIENTBOUND_HELD_SLOT, &[0]);
+        assert!(combined.fixture_door_use_ready());
+        direct_close_test_packet(&mut combined, CLIENTBOUND_OPEN_SCREEN, FIXTURE_TABLE_OPEN);
+        assert!(!combined.fixture_door_use_ready()); // last menu-0 evidence withdrawn.
+        assert!(combined.encode_fixture_door_use(hit, pair).unwrap().is_empty());
+
+        let mut raw = OfflineSession::default();
+        raw.arm_fixture_door_use_readonly_chat().unwrap();
+        raw.begin("127.0.0.1", 25565, "Radio", [0; 16]).unwrap();
+        assert!(raw.readonly_inventory.is_none());
+        assert!(raw.fixture_chat_snapshot().is_none());
+        assert!(!raw.fixture_door_use_ready());
+    }
+
     fn respawn_test_teleport(flags: u32) -> Vec<u8> {
         let mut body = vec![0xac, 2]; // absolute teleport ID 300
         for value in [8.25f64, 64.0, -2.25, 0.25, 0.0, -0.25] {
