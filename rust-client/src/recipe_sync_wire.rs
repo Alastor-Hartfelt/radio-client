@@ -24,6 +24,11 @@ const MAX_COMPOSITE_CHILDREN: usize = 256;
 const MAX_STACK_COUNT: i32 = 99;
 const MAX_ITEM_ID: i32 = 1_536;
 const MAX_COMPONENT_ID: i32 = 110;
+// Stock 26.2 registry IDs from the pinned registries report; the effect list
+// count is a local receipt limit, not a claim about the server's codec.
+const SUSPICIOUS_STEW_EFFECTS: usize = 53;
+const MOB_EFFECT_COUNT: i32 = 40;
+const MAX_STEW_EFFECTS: usize = 32;
 const MAX_RECIPE_GRID_SIDE: usize = 16;
 const MAX_INGREDIENTS: usize = MAX_RECIPE_GRID_SIDE * MAX_RECIPE_GRID_SIDE;
 const RECIPE_CATEGORY_COUNT: i32 = 13;
@@ -41,6 +46,7 @@ pub enum RecipeSyncError {
     InvalidItem,
     InvalidComponent,
     DuplicateRemovedComponent,
+    DuplicateAddedComponent,
     InvalidStackCount,
     DisplayLimit,
     UnsupportedDisplay(i32),
@@ -53,13 +59,15 @@ pub enum RecipeSyncError {
     InvalidRecipeFlags,
     InvalidFurnaceFields,
     InvalidTrimPattern,
+    InvalidStewEffect,
+    InvalidStewDuration,
     TrailingBytes,
 }
 
 /// Validate the payload after separating its packet ID, then discard the fields.
-/// Includes component-free or removal-only stack displays and bounded composites.
-/// Component additions are not decoded and cannot be safely skipped in this
-/// unlength-prefixed format. Trim patterns are structurally validated only.
+/// Includes bounded composites, structurally validated trim patterns, and the
+/// verified suspicious stew effects component used by stock recipe results.
+/// Other additions are unlength-prefixed and cannot be safely skipped.
 pub fn validate_update_recipes(payload: &[u8]) -> Result<(), RecipeSyncError> {
     use RecipeSyncError::*;
     if payload.len() > MAX_BYTES {
@@ -96,7 +104,7 @@ pub fn validate_update_recipes(payload: &[u8]) -> Result<(), RecipeSyncError> {
 
 /// Validates a full unlocked Recipe Book Add packet, including its replace
 /// flag. No saved recipe progress, toast, highlight, or craft result is kept.
-/// SlotDisplay support is shared with Update Recipes: unknown unframed
+/// SlotDisplay support is shared with Update Recipes: unverified unframed
 /// stack component additions remain fail-closed.
 pub fn discard_recipe_book_add(payload: &[u8]) -> Result<(), RecipeSyncError> {
     use RecipeSyncError::*;
@@ -336,16 +344,42 @@ impl<'a> Reader<'a> {
         let components = (MAX_COMPONENT_ID + 1) as usize;
         let added = self.count(components)?;
         let removed = self.count(components)?;
-        if added != 0 {
-            return Err(UnsupportedComponentAdditions);
+        if added + removed > components {
+            return Err(InvalidLength);
         }
         let mut seen = [false; (MAX_COMPONENT_ID + 1) as usize];
+        for _ in 0..added {
+            let id = self.component()?;
+            if seen[id] {
+                return Err(DuplicateAddedComponent);
+            }
+            seen[id] = true;
+            match id {
+                SUSPICIOUS_STEW_EFFECTS => self.stew_effects()?,
+                _ => return Err(UnsupportedComponentAdditions),
+            }
+        }
         for _ in 0..removed {
             let id = self.component()?;
             if seen[id] {
                 return Err(DuplicateRemovedComponent);
             }
             seen[id] = true;
+        }
+        Ok(())
+    }
+    fn stew_effects(&mut self) -> Result<(), RecipeSyncError> {
+        // Mojang 26.2 SuspiciousStewEffects / Entry: list of the stock
+        // MobEffect holderRegistry reference (raw zero-based ID), followed
+        // by duration VarInt. Validate the reference and a nonnegative
+        // duration; nothing is applied, retained, or reflected in the UI.
+        for _ in 0..self.count(MAX_STEW_EFFECTS)? {
+            if !(0..MOB_EFFECT_COUNT).contains(&self.varint()?) {
+                return Err(RecipeSyncError::InvalidStewEffect);
+            }
+            if self.varint()? < 0 {
+                return Err(RecipeSyncError::InvalidStewDuration);
+            }
         }
         Ok(())
     }
@@ -410,7 +444,7 @@ mod tests {
             Err(UnsupportedDisplay(11))
         );
         assert_eq!(
-            validate_update_recipes(&[0, 1, 2, 1, 5, 1, 1, 1, 0]),
+            validate_update_recipes(&[0, 1, 2, 1, 5, 1, 1, 1, 0, 1]),
             Err(UnsupportedComponentAdditions)
         );
         assert_eq!(
@@ -664,6 +698,79 @@ mod recipe_book_add_tests {
         assert_eq!(minimal_inline.bytes, &[0x5a], "exact tail alignment");
     }
 
+    // Actual stock display values from Mojang 26.2's checksum-verified
+    // data/minecraft/recipe/suspicious_stew_from_allium.json. Seventeen stock
+    // recipes use the same result component. The unlock ID/flags are synthetic.
+    const ALLIUM_STEW: &[u8] = &[
+        1, 14, // One synthetic unlock ID.
+        0, 4, // Shapeless, four singleton Composite ingredients.
+        10, 1, 4, 0x98, 7, // Bowl (920).
+        10, 1, 4, 0x93, 2, // Brown mushroom (275).
+        10, 1, 4, 0x94, 2, // Red mushroom (276).
+        10, 1, 4, 0x86, 2, // Allium (262).
+        5, 0xdb, 10, 1, 1, 0, // Stew (1371), one item, one add, zero removals.
+        53, 1, 11, 60, // SuspiciousStewEffects, one entry Fire Resistance (11), 60 ticks.
+        4, 0xe8, 2, // Crafting table (360).
+        0, 3, 0, 0,
+        1, // No group in this envelope; category crafting misc; no requirements; replace.
+    ];
+
+    #[test]
+    fn accepts_actual_stock_component_layout_through_recipe_book_play_entry() {
+        assert_eq!(discard_recipe_book_add(ALLIUM_STEW), Ok(()));
+        assert_eq!(
+            crate::play::decode_clientbound_packet(RECIPE_BOOK_ADD_ID, ALLIUM_STEW),
+            Ok(crate::play::PlayPacket::IgnoredMetadata)
+        );
+        for cut in 0..ALLIUM_STEW.len() {
+            assert_eq!(
+                discard_recipe_book_add(&ALLIUM_STEW[..cut]),
+                Err(RecipeSyncError::Truncated),
+                "cut {cut}"
+            );
+        }
+        let mut extra = ALLIUM_STEW.to_vec();
+        extra.push(0);
+        assert_eq!(
+            discard_recipe_book_add(&extra),
+            Err(RecipeSyncError::TrailingBytes)
+        );
+    }
+
+    #[test]
+    fn unsupported_or_malformed_stew_patches_never_skip_or_misalign() {
+        use RecipeSyncError::*;
+        let stack = |bytes| Reader {
+            bytes,
+            nodes: MAX_DISPLAY_NODES,
+        };
+        assert_eq!(stack(&[1, 1, 1, 0, 53, 33]).stack(), Err(InvalidLength));
+        assert_eq!(
+            stack(&[1, 1, 1, 0, 53, 1, 40, 60]).stack(),
+            Err(InvalidStewEffect)
+        );
+        assert_eq!(
+            stack(&[1, 1, 1, 0, 53, 1, 11, 0xff, 0xff, 0xff, 0xff, 0x0f]).stack(),
+            Err(InvalidStewDuration)
+        );
+        assert_eq!(stack(&[1, 1, 1, 0, 53, 1, 11]).stack(), Err(Truncated));
+        assert_eq!(
+            stack(&[1, 1, 2, 0, 53, 0, 53]).stack(),
+            Err(DuplicateAddedComponent)
+        );
+        assert_eq!(
+            stack(&[1, 1, 1, 1, 53, 0, 53]).stack(),
+            Err(DuplicateRemovedComponent)
+        );
+        assert_eq!(
+            stack(&[1, 1, 2, 0, 53, 0, 54]).stack(),
+            Err(UnsupportedComponentAdditions)
+        );
+        let mut trailing = stack(&[1, 1, 1, 1, 53, 2, 0, 1, 39, 2, 54, 0x5a]);
+        assert_eq!(trailing.stack(), Ok(()));
+        assert_eq!(trailing.bytes, &[0x5a]);
+    }
+
     #[test]
     fn fails_closed_for_unverified_or_malformed_data() {
         use RecipeSyncError::*;
@@ -671,7 +778,7 @@ mod recipe_book_add_tests {
             ([5].as_slice(), UnsupportedRecipeDisplay),
             (&[1, 2, 2, 3], InvalidRecipeGrid),
             (&[4, 11], UnsupportedDisplay(11)),
-            (&[3, 5, 1, 1, 1, 0], UnsupportedComponentAdditions),
+            (&[3, 5, 1, 1, 1, 0, 1], UnsupportedComponentAdditions),
             (&[2, 0, 0, 0, 0, 1, 0x7f, 0xc0, 0, 0], InvalidFurnaceFields),
         ] {
             assert_eq!(
