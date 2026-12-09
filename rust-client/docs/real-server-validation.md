@@ -51,7 +51,7 @@ block, item, inventory, or entity actions. The disposable requirement still
 matters: vanilla login and movement can generate chunks or persist player state
 even without item interactions. The observer reports bounded evidence, does
 not print packet payloads or credentials, and stops on a first failure. Testing
-the observer against the synthetic TCP peer does not verify a real server. A
+the observer against the synthetic TCP peer does not verify a real server. Synthetic browser tests do now cover the stock Overworld height and a fresh Java compression mode across reconnect. A
 validated Java Play disconnect is a terminal failure category distinct from
 malformed input or an upstream EOF; the server-supplied reason is never printed.
 
