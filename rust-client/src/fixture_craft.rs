@@ -1,0 +1,600 @@
+//! Single verified loopback crafting-table recipe fill. A result available
+//! in slot zero is not an item crafted, picked up or delivered to storage.
+//! RecipeDisplayId is session-local; 7 is a synthetic peer agreement only.
+
+use crate::{
+    client_inventory::MAX_CONTAINER_REVISION,
+    crafting_wire::{self, CraftingWireError, OpenScreen, CRAFTING_TABLE_MENU_ID},
+    inventory_wire::{InventoryPacket, ItemStack, MAX_STACK_COUNT},
+};
+
+pub const FIXTURE_CRAFT_CONTAINER_ID: i32 = 2;
+pub const FIXTURE_RECIPE_DISPLAY_ID: i32 = 7;
+pub const CRAFTING_TABLE_SLOTS: usize = 46;
+// Pinned Java 26.2 item registry (mc26-data v0.262.2).
+pub const OAK_LOG_ID: u32 = 161;
+pub const OAK_PLANKS_ID: u32 = 63;
+const HALF_REVISION_RANGE: i32 = (MAX_CONTAINER_REVISION + 1) / 2;
+const RESULT: usize = 0;
+const GRID: std::ops::Range<usize> = 1..10;
+const STORAGE: std::ops::Range<usize> = 10..CRAFTING_TABLE_SLOTS;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixtureCraftAuthorization {
+    /// Only a named local test peer with the agreed container/display IDs.
+    LoopbackOakPlanks,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FixtureCraftStatus {
+    #[default]
+    Disarmed,
+    WaitingForMenu,
+    WaitingForSnapshot,
+    Ready,
+    FillPending,
+    OutputAvailable,
+    NotConfirmed,
+    Closed,
+    Disconnected,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum FixtureCraftError {
+    AlreadyArmed,
+    UnexpectedScreen,
+    ForeignContainer(i32),
+    InvalidSnapshotSize(usize),
+    InvalidStack,
+    InvalidSlot(i16),
+    InvalidRevision(i32),
+    StaleRevision { current: i32, received: i32 },
+    NotReady,
+    AlreadyRequested,
+    Wire(CraftingWireError),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CraftSnapshot {
+    pub container_id: i32,
+    pub revision: i32,
+    pub slots: [Option<ItemStack>; CRAFTING_TABLE_SLOTS],
+    pub carried: Option<ItemStack>,
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    revision: i32,
+    stored_logs: u32,
+}
+
+#[derive(Default)]
+pub struct FixtureCraft {
+    status: FixtureCraftStatus,
+    latest_revision: Option<i32>,
+    snapshot: Option<CraftSnapshot>,
+    submitted: Option<Request>,
+}
+
+impl FixtureCraft {
+    pub fn status(&self) -> FixtureCraftStatus {
+        self.status
+    }
+
+    /// Only a full snapshot is exposed; partial updates can withdraw it.
+    pub fn snapshot(&self) -> Option<&CraftSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    /// Result currently visible in the verified full menu snapshot, not picked up.
+    pub fn output(&self) -> Option<ItemStack> {
+        if self.status == FixtureCraftStatus::OutputAvailable {
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.slots[RESULT])
+        } else {
+            None
+        }
+    }
+
+    pub fn arm(
+        &mut self,
+        FixtureCraftAuthorization::LoopbackOakPlanks: FixtureCraftAuthorization,
+    ) -> Result<(), FixtureCraftError> {
+        if self.status != FixtureCraftStatus::Disarmed {
+            return Err(FixtureCraftError::AlreadyArmed);
+        }
+        self.status = FixtureCraftStatus::WaitingForMenu;
+        Ok(())
+    }
+
+    /// Bind the one fixture menu only from its authoritative Open Screen.
+    /// A second open, even with the same ID, cannot reuse this authorization.
+    pub fn observe_open(&mut self, open: &OpenScreen<'_>) -> Result<bool, FixtureCraftError> {
+        use FixtureCraftStatus as Status;
+        if matches!(
+            self.status,
+            Status::Disarmed | Status::Closed | Status::Disconnected | Status::NotConfirmed
+        ) {
+            return Ok(false);
+        }
+        if self.status != Status::WaitingForMenu
+            || open.container_id != FIXTURE_CRAFT_CONTAINER_ID
+            || open.menu_id != CRAFTING_TABLE_MENU_ID
+        {
+            self.invalidate();
+            return Err(FixtureCraftError::UnexpectedScreen);
+        }
+        self.status = Status::WaitingForSnapshot;
+        Ok(true)
+    }
+
+    /// Observe decoded InventoryPacket data in wire order. Any relevant
+    /// decode failure must instead be handed to invalidate by the caller.
+    pub fn observe_inventory(
+        &mut self,
+        packet: &InventoryPacket,
+    ) -> Result<bool, FixtureCraftError> {
+        use FixtureCraftStatus as Status;
+        if !matches!(
+            self.status,
+            Status::WaitingForSnapshot
+                | Status::Ready
+                | Status::FillPending
+                | Status::OutputAvailable
+        ) {
+            return Ok(false);
+        }
+        let result = self.observe(packet);
+        if matches!(
+            result,
+            Err(FixtureCraftError::ForeignContainer(_)
+                | FixtureCraftError::InvalidSnapshotSize(_)
+                | FixtureCraftError::InvalidStack
+                | FixtureCraftError::InvalidSlot(_)
+                | FixtureCraftError::InvalidRevision(_))
+        ) {
+            self.invalidate();
+        }
+        result
+    }
+
+    fn observe(&mut self, packet: &InventoryPacket) -> Result<bool, FixtureCraftError> {
+        match packet {
+            InventoryPacket::Content {
+                container_id: FIXTURE_CRAFT_CONTAINER_ID,
+                state_id,
+                slots,
+                carried,
+            } => self.observe_contents(*state_id, slots, *carried),
+            InventoryPacket::Slot {
+                container_id: FIXTURE_CRAFT_CONTAINER_ID,
+                state_id,
+                slot,
+                stack,
+            } => {
+                checked_revision(self.latest_revision, *state_id)?;
+                if !usize::try_from(*slot).is_ok_and(|index| index < CRAFTING_TABLE_SLOTS) {
+                    return Err(FixtureCraftError::InvalidSlot(*slot));
+                }
+                checked_stack(*stack)?;
+                self.latest_revision = Some(*state_id);
+                self.withdraw_snapshot();
+                Ok(true)
+            }
+            InventoryPacket::Content { container_id, .. }
+            | InventoryPacket::Slot { container_id, .. }
+                if *container_id > 0 =>
+            {
+                Err(FixtureCraftError::ForeignContainer(*container_id))
+            }
+            InventoryPacket::Content { .. }
+            | InventoryPacket::Slot { .. }
+            | InventoryPacket::Cursor(_)
+            | InventoryPacket::PlayerInventory { .. } => {
+                // They might change the cursor or ingredient storage, but
+                // can't confer authority to issue/confirm a crafting request.
+                self.withdraw_snapshot();
+                Ok(true)
+            }
+            InventoryPacket::HeldSlot(_) => Ok(false),
+        }
+    }
+
+    fn observe_contents(
+        &mut self,
+        revision: i32,
+        slots: &[Option<ItemStack>],
+        carried: Option<ItemStack>,
+    ) -> Result<bool, FixtureCraftError> {
+        use FixtureCraftStatus as Status;
+        checked_revision(self.latest_revision, revision)?;
+        let slots: [Option<ItemStack>; CRAFTING_TABLE_SLOTS] = slots
+            .try_into()
+            .map_err(|_| FixtureCraftError::InvalidSnapshotSize(slots.len()))?;
+        for stack in slots.iter().copied().chain([carried]) {
+            checked_stack(stack)?;
+        }
+        if self
+            .submitted
+            .is_some_and(|request| revision == request.revision)
+        {
+            // A same-revision echo is not evidence of a submitted fill.
+            return Ok(false);
+        }
+        if let Some(request) = self.submitted {
+            // A long chain of partial updates cannot turn a wrapped or
+            // ambiguous revision into evidence for this one-shot request.
+            checked_revision(Some(request.revision), revision)?;
+        }
+
+        let snapshot = CraftSnapshot {
+            container_id: FIXTURE_CRAFT_CONTAINER_ID,
+            revision,
+            slots,
+            carried,
+        };
+        self.latest_revision = Some(revision);
+        self.status = match self.submitted {
+            Some(request) if output_verified(&snapshot, request) => Status::OutputAvailable,
+            Some(_) => Status::NotConfirmed,
+            None if can_fill(&snapshot) => Status::Ready,
+            None => Status::WaitingForSnapshot,
+        };
+        self.snapshot = Some(snapshot);
+        Ok(true)
+    }
+
+    fn withdraw_snapshot(&mut self) {
+        self.snapshot = None;
+        self.status = if self.submitted.is_some() {
+            FixtureCraftStatus::FillPending
+        } else {
+            FixtureCraftStatus::WaitingForSnapshot
+        };
+    }
+
+    /// One `useMaxItems=false` request including no pickup. No model writes
+    /// change slots; even a send failure spends this authorization.
+    pub fn prepare_fill(&mut self) -> Result<(i32, Vec<u8>), FixtureCraftError> {
+        if self.submitted.is_some() {
+            return Err(FixtureCraftError::AlreadyRequested);
+        }
+        if self.status != FixtureCraftStatus::Ready {
+            return Err(FixtureCraftError::NotReady);
+        }
+        let snapshot = self.snapshot.as_ref().ok_or(FixtureCraftError::NotReady)?;
+        let packet = crafting_wire::encode_place_recipe_once(
+            FIXTURE_CRAFT_CONTAINER_ID,
+            FIXTURE_RECIPE_DISPLAY_ID,
+        )
+        .map_err(FixtureCraftError::Wire)?;
+        self.submitted = Some(Request {
+            revision: snapshot.revision,
+            stored_logs: stored_logs(snapshot),
+        });
+        self.status = FixtureCraftStatus::FillPending;
+        Ok(packet)
+    }
+
+    /// A ghost display is not output; the bounded peer may report rejection
+    /// this way. No decoding of general recipe catalogs is needed here.
+    pub fn observe_ghost(&mut self, container_id: i32) {
+        if container_id == FIXTURE_CRAFT_CONTAINER_ID
+            && self.status == FixtureCraftStatus::FillPending
+        {
+            self.invalidate();
+        }
+    }
+
+    pub fn observe_close(&mut self, container_id: i32) {
+        if container_id == FIXTURE_CRAFT_CONTAINER_ID
+            && !matches!(
+                self.status,
+                FixtureCraftStatus::Disarmed | FixtureCraftStatus::Disconnected
+            )
+        {
+            self.snapshot = None;
+            self.status = FixtureCraftStatus::Closed;
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        self.snapshot = None;
+        self.status = FixtureCraftStatus::Disconnected;
+    }
+
+    pub fn invalidate(&mut self) {
+        if !matches!(
+            self.status,
+            FixtureCraftStatus::Disarmed
+                | FixtureCraftStatus::Closed
+                | FixtureCraftStatus::Disconnected
+        ) {
+            self.snapshot = None;
+            self.status = FixtureCraftStatus::NotConfirmed;
+        }
+    }
+}
+
+fn checked_revision(current: Option<i32>, received: i32) -> Result<(), FixtureCraftError> {
+    if !(0..=MAX_CONTAINER_REVISION).contains(&received) {
+        return Err(FixtureCraftError::InvalidRevision(received));
+    }
+    if let Some(current) = current {
+        if ((received - current) & MAX_CONTAINER_REVISION) >= HALF_REVISION_RANGE {
+            return Err(FixtureCraftError::StaleRevision { current, received });
+        }
+    }
+    Ok(())
+}
+
+fn checked_stack(stack: Option<ItemStack>) -> Result<(), FixtureCraftError> {
+    if stack.is_some_and(|stack| {
+        !(1..=i32::MAX as u32).contains(&stack.item_id)
+            || !(1..=MAX_STACK_COUNT).contains(&stack.count)
+    }) {
+        return Err(FixtureCraftError::InvalidStack);
+    }
+    Ok(())
+}
+
+fn stored_logs(snapshot: &CraftSnapshot) -> u32 {
+    snapshot.slots[STORAGE]
+        .iter()
+        .flatten()
+        .filter(|stack| stack.item_id == OAK_LOG_ID)
+        .map(|stack| stack.count)
+        .sum()
+}
+
+fn can_fill(snapshot: &CraftSnapshot) -> bool {
+    snapshot.carried.is_none()
+        && snapshot.slots[RESULT].is_none()
+        && snapshot.slots[GRID].iter().all(Option::is_none)
+        && stored_logs(snapshot) > 0
+}
+
+fn output_verified(snapshot: &CraftSnapshot, request: Request) -> bool {
+    snapshot.carried.is_none()
+        && snapshot.slots[RESULT]
+            == Some(ItemStack {
+                item_id: OAK_PLANKS_ID,
+                count: 4,
+            })
+        && snapshot.slots[GRID]
+            .iter()
+            .flatten()
+            .copied()
+            .eq([ItemStack {
+                item_id: OAK_LOG_ID,
+                count: 1,
+            }])
+        && stored_logs(snapshot) + 1 == request.stored_logs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{crafting_wire::decode_open_screen, inventory_wire::decode_clientbound};
+
+    const OPEN: &[u8] = b"\x02\x0c\x08\x00\x05Craft";
+    const LOG: Option<ItemStack> = Some(ItemStack {
+        item_id: OAK_LOG_ID,
+        count: 1,
+    });
+    const PLANKS: Option<ItemStack> = Some(ItemStack {
+        item_id: OAK_PLANKS_ID,
+        count: 4,
+    });
+
+    fn contents(revision: i32, filled: bool) -> InventoryPacket {
+        let mut slots = vec![None; 46];
+        slots[10] = Some(ItemStack {
+            item_id: OAK_LOG_ID,
+            count: if filled { 1 } else { 2 },
+        });
+        if filled {
+            slots[0] = PLANKS;
+            slots[5] = LOG;
+        }
+        InventoryPacket::Content {
+            container_id: 2,
+            state_id: revision,
+            slots,
+            carried: None,
+        }
+    }
+
+    fn ready(revision: i32) -> FixtureCraft {
+        let mut fixture = FixtureCraft::default();
+        fixture
+            .arm(FixtureCraftAuthorization::LoopbackOakPlanks)
+            .unwrap();
+        assert_eq!(
+            fixture.observe_open(&decode_open_screen(OPEN).unwrap()),
+            Ok(true)
+        );
+        assert_eq!(
+            fixture.observe_inventory(&contents(revision, false)),
+            Ok(true)
+        );
+        assert_eq!(fixture.status(), FixtureCraftStatus::Ready);
+        fixture
+    }
+
+    #[test]
+    fn exact_fixture_wire_then_only_authoritative_full_output() {
+        let mut fixture = FixtureCraft::default();
+        let open = decode_open_screen(OPEN).unwrap();
+        assert_eq!(fixture.observe_open(&open), Ok(false));
+        assert_eq!(fixture.observe_inventory(&contents(1, false)), Ok(false));
+        assert_eq!(fixture.prepare_fill(), Err(FixtureCraftError::NotReady));
+        fixture
+            .arm(FixtureCraftAuthorization::LoopbackOakPlanks)
+            .unwrap();
+        assert_eq!(fixture.observe_inventory(&contents(1, false)), Ok(false));
+        assert_eq!(fixture.observe_open(&open), Ok(true));
+
+        let mut before = vec![2, 1, 46];
+        before.extend([0; 10]);
+        before.extend([2, 0xa1, 1, 0, 0]); // 2 oak logs in storage slot 10.
+        before.extend([0; 36]); // remaining slots and carried.
+        assert_eq!(
+            fixture.observe_inventory(&decode_clientbound(0x12, &before).unwrap()),
+            Ok(true)
+        );
+        let original = fixture.snapshot().unwrap().clone();
+        assert_eq!(fixture.prepare_fill(), Ok((0x27, vec![2, 7, 0])));
+        assert_eq!(fixture.snapshot(), Some(&original));
+        assert_eq!(fixture.output(), None);
+        assert_eq!(fixture.status(), FixtureCraftStatus::FillPending);
+        assert_eq!(
+            fixture.prepare_fill(),
+            Err(FixtureCraftError::AlreadyRequested)
+        );
+
+        assert_eq!(fixture.observe_inventory(&contents(1, true)), Ok(false)); // same revision
+        assert_eq!(fixture.status(), FixtureCraftStatus::FillPending);
+        let output_delta = InventoryPacket::Slot {
+            container_id: 2,
+            state_id: 2,
+            slot: 0,
+            stack: PLANKS,
+        };
+        assert_eq!(fixture.observe_inventory(&output_delta), Ok(true));
+        assert_eq!(fixture.status(), FixtureCraftStatus::FillPending);
+        assert!(fixture.snapshot().is_none());
+
+        let mut after = vec![2, 2, 46, 4, 63, 0, 0];
+        after.extend([0; 4]);
+        after.extend([1, 0xa1, 1, 0, 0]); // grid slot 5
+        after.extend([0; 4]);
+        after.extend([1, 0xa1, 1, 0, 0]); // storage slot 10
+        after.extend([0; 36]);
+        assert_eq!(
+            fixture.observe_inventory(&decode_clientbound(0x12, &after).unwrap()),
+            Ok(true)
+        );
+        assert_eq!(fixture.status(), FixtureCraftStatus::OutputAvailable);
+        assert_eq!(fixture.snapshot().unwrap().slots[0], PLANKS);
+        assert_eq!(fixture.output(), PLANKS);
+        assert_eq!(
+            fixture.prepare_fill(),
+            Err(FixtureCraftError::AlreadyRequested)
+        );
+    }
+
+    #[test]
+    fn rejects_foreign_and_reopened_contexts_and_invalid_shapes() {
+        let mut fixture = FixtureCraft::default();
+        fixture
+            .arm(FixtureCraftAuthorization::LoopbackOakPlanks)
+            .unwrap();
+        let open = decode_open_screen(b"\x02\x00\x08\x00\x01X").unwrap();
+        assert_eq!(
+            fixture.observe_open(&open),
+            Err(FixtureCraftError::UnexpectedScreen)
+        );
+        assert_eq!(fixture.status(), FixtureCraftStatus::NotConfirmed);
+        let mut fixture = ready(1);
+        assert_eq!(
+            fixture.observe_open(&decode_open_screen(OPEN).unwrap()),
+            Err(FixtureCraftError::UnexpectedScreen)
+        );
+        let mut fixture = ready(1);
+        assert_eq!(
+            fixture.observe_inventory(&InventoryPacket::Slot {
+                container_id: 3,
+                state_id: 2,
+                slot: 0,
+                stack: PLANKS
+            }),
+            Err(FixtureCraftError::ForeignContainer(3))
+        );
+        let mut fixture = ready(1);
+        assert_eq!(
+            fixture.observe_inventory(&InventoryPacket::Content {
+                container_id: 2,
+                state_id: 2,
+                slots: vec![None; 45],
+                carried: None
+            }),
+            Err(FixtureCraftError::InvalidSnapshotSize(45))
+        );
+        assert!(fixture.snapshot().is_none());
+    }
+
+    #[test]
+    fn stale_and_partial_data_do_not_override_or_seed_readiness() {
+        let mut fixture = ready(8);
+        assert_eq!(
+            fixture.observe_inventory(&contents(7, true)),
+            Err(FixtureCraftError::StaleRevision {
+                current: 8,
+                received: 7
+            })
+        );
+        assert_eq!(fixture.snapshot().unwrap().revision, 8);
+        assert_eq!(
+            fixture.observe_inventory(&InventoryPacket::Cursor(LOG)),
+            Ok(true)
+        );
+        assert_eq!(fixture.status(), FixtureCraftStatus::WaitingForSnapshot);
+        assert_eq!(fixture.prepare_fill(), Err(FixtureCraftError::NotReady));
+        assert_eq!(fixture.observe_inventory(&contents(9, false)), Ok(true));
+        assert_eq!(fixture.prepare_fill(), Ok((0x27, vec![2, 7, 0])));
+    }
+
+    #[test]
+    fn requires_matching_input_result_and_server_side_movement_at_wrap() {
+        let mut fixture = ready(0x7fff);
+        fixture.prepare_fill().unwrap();
+        assert_eq!(fixture.observe_inventory(&contents(0, true)), Ok(true));
+        assert_eq!(fixture.status(), FixtureCraftStatus::OutputAvailable);
+
+        for slot in [5, 10, 0] {
+            let mut fixture = ready(1);
+            fixture.prepare_fill().unwrap();
+            let mut response = contents(2, true);
+            if let InventoryPacket::Content { slots, .. } = &mut response {
+                slots[slot] = None;
+            }
+            assert_eq!(fixture.observe_inventory(&response), Ok(true));
+            assert_eq!(fixture.status(), FixtureCraftStatus::NotConfirmed);
+        }
+    }
+
+    #[test]
+    fn ghost_close_disconnect_or_failed_delivery_never_supply_output() {
+        let mut fixture = ready(1);
+        fixture.prepare_fill().unwrap();
+        fixture.observe_ghost(9);
+        assert_eq!(fixture.status(), FixtureCraftStatus::FillPending);
+        fixture.observe_ghost(2);
+        assert_eq!(fixture.status(), FixtureCraftStatus::NotConfirmed);
+        assert!(fixture.snapshot().is_none());
+        assert_eq!(fixture.observe_inventory(&contents(2, true)), Ok(false));
+
+        let mut fixture = ready(1);
+        fixture.prepare_fill().unwrap();
+        fixture.observe_close(2);
+        assert_eq!(fixture.status(), FixtureCraftStatus::Closed);
+        assert_eq!(fixture.observe_inventory(&contents(2, true)), Ok(false));
+        fixture.disconnect();
+        assert_eq!(fixture.status(), FixtureCraftStatus::Disconnected);
+        assert_eq!(
+            fixture.arm(FixtureCraftAuthorization::LoopbackOakPlanks),
+            Err(FixtureCraftError::AlreadyArmed)
+        );
+
+        let mut fixture = ready(1);
+        fixture.prepare_fill().unwrap();
+        fixture.invalidate();
+        assert_eq!(
+            fixture.prepare_fill(),
+            Err(FixtureCraftError::AlreadyRequested)
+        );
+        assert!(fixture.snapshot().is_none());
+    }
+}
