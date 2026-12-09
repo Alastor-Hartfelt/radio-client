@@ -271,6 +271,18 @@ impl ScopedPreviewJump {
         true
     }
 
+    /// Only the exact DOM gesture owner may offer a completed primary tap.
+    pub(crate) fn touch_tap(&mut self) {
+        if self.ready && self.grounded && !self.active {
+            self.queued = true;
+        }
+    }
+
+    pub(crate) fn cancel_unstarted(&mut self) {
+        self.queued = false;
+        self.cancel_pending = true;
+    }
+
     pub(crate) fn clear(&mut self) {
         self.ready = false;
         self.grounded = false;
@@ -410,6 +422,44 @@ mod tests {
         jump.retire();
         assert!(!jump.set_ready(true, true));
         assert!(!jump.key(true, false, true));
+    }
+
+    #[test]
+    fn completed_touch_tap_is_cancelable_before_launch_but_not_refired_midair() {
+        let mut world = World::default();
+        world.set_block(0, 0, 0, 1);
+        let anchor = [0.5, EYE_HEIGHT + 1.0, 0.5];
+        let mut physics = FixtureVertical::default();
+        let mut jump = ScopedPreviewJump::default();
+        assert!(jump.set_ready(true, false));
+        let (rest, _) = desktop_frame(&mut jump, &mut physics, &world, anchor, None, TICK_MS);
+        assert!(rest.on_ground);
+        jump.touch_tap();
+        let (rest, emitted) = desktop_frame(&mut jump, &mut physics, &world, rest.eye, Some(true), 5.0);
+        assert!(rest.on_ground && !emitted);
+        jump.cancel_unstarted();
+        let (rest, emitted) = desktop_frame(&mut jump, &mut physics, &world, rest.eye, Some(true), 45.0);
+        assert!(rest.on_ground && !emitted);
+        jump.touch_tap();
+        let (launched, emitted) = desktop_frame(&mut jump, &mut physics, &world, rest.eye, Some(true), TICK_MS);
+        assert!(emitted && launched.jump_started && !launched.on_ground);
+        jump.cancel_unstarted();
+        jump.touch_tap();
+        let mut frame = launched;
+        let mut landed = false;
+        for _ in 0..25 {
+            let (next, owned) = desktop_frame(&mut jump, &mut physics,
+                &world, frame.eye, Some(frame.on_ground), TICK_MS);
+            assert!(!next.jump_started);
+            if landed {
+                assert!(!owned);
+            } else {
+                assert!(owned);
+            }
+            landed |= next.on_ground;
+            frame = next;
+        }
+        assert!(landed && frame.on_ground && !jump.active());
     }
 
     #[test]
