@@ -194,6 +194,8 @@ impl LiveProbe {
                 hurt_update_ms: 0.0,
                 scene_stamp: SceneRevisions::default(),
                 correction: None,
+                motion_anchor_ready: false,
+                motion_epoch: 0,
             })),
             renderer: None,
             started: false,
@@ -761,6 +763,9 @@ impl Probe {
             for update in updates {
                 let delta = match update {
                     SceneUpdate::Reset => {
+                        state.motion_epoch = state.motion_epoch.wrapping_add(1);
+                        state.motion_anchor_ready = false;
+                        state.correction = None;
                         if let Some(hurt) = state.hurt_flash.as_mut() {
                             hurt.clear();
                         }
@@ -852,6 +857,7 @@ impl Probe {
         let revision = self.engine.session().position_revision();
         let camera =
             browser::camera_from_spawn(spawn.position, spawn.rotation.yaw, spawn.rotation.pitch)?;
+        live.terrain.borrow_mut().motion_anchor_ready = true;
         if live.started && live.correction_revision != revision {
             live.terrain.borrow_mut().correction = Some(camera);
             live.correction_revision = revision;

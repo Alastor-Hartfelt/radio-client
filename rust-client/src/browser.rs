@@ -390,19 +390,21 @@ fn blur_controls(
     if hook.is_some() && !event.is_trusted() {
         return;
     }
-    let changed = {
-        let mut control = control.borrow_mut();
-        control.input.clear();
-        control.pointer = None;
-        control.click_origin = None;
-        control.action = None;
-        control.selection = None;
-        control.jump_held = false;
-        control.fixture_intent.clear()
-    };
+    let changed = clear_fixture_controls(control);
     if let (Some(hook), Some(mask)) = (hook, changed) {
         send_input_intent(canvas, hook, mask);
     }
+}
+
+fn clear_fixture_controls(control: &RefCell<Controls>) -> Option<u8> {
+    let mut control = control.borrow_mut();
+    control.input.clear();
+    control.pointer = None;
+    control.click_origin = None;
+    control.action = None;
+    control.selection = None;
+    control.jump_held = false;
+    control.fixture_intent.clear()
 }
 
 fn attach_controls(
@@ -411,10 +413,9 @@ fn attach_controls(
     controls: &Rc<RefCell<Controls>>,
     interactive: bool,
     jump_enabled: bool,
-    input_intent: Option<InputIntentHook>,
+    input_intent: Option<SharedInputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
-    let input_intent = input_intent.map(|hook| Rc::new(RefCell::new(hook)));
     for (name, pressed) in [("keydown", true), ("keyup", false)] {
         let control = controls.clone();
         let target = canvas.clone();
@@ -703,6 +704,8 @@ pub(crate) struct LiveTerrain {
     pub scene_stamp: SceneRevisions,
     pub revision: u64,
     pub correction: Option<Camera>,
+    pub motion_anchor_ready: bool,
+    pub motion_epoch: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1087,12 +1090,13 @@ fn start(
         TerrainPreview::Live { input_intent, .. } => input_intent.take(),
         _ => None,
     });
+    let input_intent = input_intent.map(|hook| Rc::new(RefCell::new(hook)));
     let intent_enabled = input_intent.is_some();
     // Only the distinct crouch loopback probe opts into both keyboard intent
     // and verified synthetic vertical collision. Legacy probes stay unchanged.
     let crouch_enabled = intent_enabled && jump_enabled;
     attach_controls(
-        &window, &canvas, &controls, interactive, jump_enabled, input_intent, &mut listeners,
+        &window, &canvas, &controls, interactive, jump_enabled, input_intent.clone(), &mut listeners,
     )?;
 
     let touch_controls = if preview.as_ref().is_some_and(|p| {
@@ -1188,6 +1192,10 @@ fn start(
     let mut grounded = None;
     let mut stance = PlayerStance::Standing;
     let mut last_stance = None;
+    let mut last_motion_epoch = match &terrain {
+        Some(TerrainPreview::Live { state, .. }) => state.borrow().motion_epoch,
+        _ => 0,
+    };
     let mut past_destination = None;
     let mut applied_scene = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => Some(state.borrow().scene_stamp),
@@ -1239,6 +1247,27 @@ fn start(
             .replace(timestamp)
             .map_or(0.0, |last| timestamp - last);
         let dt = (elapsed_ms * 0.001).clamp(0.0, 0.05) as f32;
+        if crouch_enabled {
+            if let Some(TerrainPreview::Live { state, vertical, .. }) = &mut terrain {
+                let epoch = state.borrow().motion_epoch;
+                if epoch != last_motion_epoch {
+                    last_motion_epoch = epoch;
+                    stance = PlayerStance::Standing;
+                    grounded = None;
+                    blocked = false;
+                    if let Some(vertical) = vertical {
+                        vertical.reset();
+                    }
+                    let neutral = clear_fixture_controls(&controls);
+                    if let (Some(mask), Some(hook)) = (neutral, input_intent.as_ref()) {
+                        send_input_intent(&canvas, hook, mask);
+                        if !frame_is_current(&frame_owner) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         let (dx, dy, side, forward, requested_action, selection, jump_held, sneak_held) = {
             let mut controls = controls.borrow_mut();
             let [dx, dy] = controls.input.take_mouse();
@@ -1303,7 +1332,9 @@ fn start(
                     let distance = sound
                         .position
                         .iter()
-                        .zip(camera.position)
+                        .zip([camera.position[0],
+                            camera.position[1] + stance.eye_height() - EYE_HEIGHT,
+                            camera.position[2]])
                         .map(|(x, y)| (*x - f64::from(y)).powi(2))
                         .sum::<f64>()
                         .sqrt();
@@ -1385,7 +1416,7 @@ fn start(
         if crouch_enabled && (sneak_held || stance == PlayerStance::Crouching || refreshed) {
             if let Some(TerrainPreview::Live { state, .. }) = &terrain {
                 let world = state.borrow();
-                if world.connected && world.cache.columns().len() != 0 {
+                if world.connected && world.motion_anchor_ready && world.cache.columns().len() != 0 {
                     let next = voxel_collision::preview_stance(
                         world.cache.world(), camera.position, stance, sneak_held,
                         |cell| resident_cell(&world.cache, cell),
@@ -1418,7 +1449,9 @@ fn start(
                     ..
                 }) => {
                     let world = state.borrow();
-                    if world.cache.columns().len() != 0 {
+                    if world.cache.columns().len() != 0
+                        && (!crouch_enabled || (world.connected && world.motion_anchor_ready))
+                    {
                         if *touch_enabled || crouch_enabled {
                             let next = voxel_collision::move_horizontal_stance(
                                 world.cache.world(),
@@ -1464,7 +1497,9 @@ fn start(
         }) = &mut terrain
         {
             let world = state.borrow();
-            if world.connected && world.cache.columns().len() != 0 {
+            if world.connected && world.cache.columns().len() != 0
+                && (!crouch_enabled || world.motion_anchor_ready)
+            {
                 if let Some(vertical) = vertical {
                     let focused = document.has_focus().unwrap_or(false)
                         && (touch_input.as_ref().is_some_and(|input| input.enabled())
