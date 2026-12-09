@@ -355,3 +355,7 @@ currently visible remote actors. The
 [owned two-client check](docs/real-server-validation.md#two-separately-connected-native-players-and-visible-identity)
 used separate offline browser and Java TCP sessions. It does not
 verify account sign-in, chat, or general multiplayer compatibility.
+
+Local Preview shows a known world name after the current terrain is
+ready and rendered. The [owned Direct transfer check](docs/real-server-validation.md#native-direct-world-transfers-and-the-ready-world-label)
+verified Overworld, Nether and return to Overworld on one socket.
