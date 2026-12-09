@@ -672,3 +672,29 @@ ID do not leave ghosts. The real socket still closed abnormally. This is
 a position-only presentation improvement on the scoped read-only Direct
 routes, not AI, animation, general server compatibility or a stable
 release.
+
+## Literal native server notices in Local Preview
+
+The packaged read-only local preview reveals a small notices area when
+stock system or action-bar text arrives from the authorized local server.
+It does not enable player chat, commands, links, or external resources.
+The list is bounded, plain text only, in flow below the game controls.
+Empty action-bar text clears only the action bar. Leaving or a transport
+failure hides and retires the session subtree.
+
+On the independent owned EaglerXServer/Velocity → Minestom test,
+the native server sent a stock system notice containing literal tag
+characters, a separate native action-bar notice, and an explicit
+action-bar clear. The browser displayed the tag characters unchanged,
+kept the system notice after the clear, echoed a signed heartbeat after
+the clear, and removed the notice DOM on trusted Leave. The server
+confirmed the unchanged player, inventory, and world at its check
+points. No client gameplay writes were observed. The local close
+acknowledgment does not establish normal upstream close.
+
+The portable Chrome fixture separately exercises typed native-shaped
+components, an unsupported type that remains hidden, an untyped legacy
+component after fresh Join, unchanged camera and focus, and no stale
+history. Only a root literal or a bounded plain text compound is shown.
+The exact native indication type=text is recognized once; other types,
+styles, event properties and rich chat semantics stay unprojected.
