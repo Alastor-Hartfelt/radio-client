@@ -7,7 +7,7 @@ import { WebSocketServer } from 'ws';
 // Independent synthetic peer: literal wire bytes, no Rust helper, legacy
 // assets, capture, credentials, public endpoint, or Minecraft server.
 const bytes = hex => Buffer.from(hex.replaceAll(' ', ''), 'hex');
-const hello = bytes('01 02 00 01 00 05 00 01 03 08 05 52 61 64 69 6f 04 74 65 73 74 00 00');
+const hello = bytes('01 02 00 01 00 05 00 01 03 08 05 52 61 64 69 6f 04 74 65 73 74 00 05 52 61 64 69 6f');
 const offer = bytes('02 00 05 03 08 07 46 69 78 74 75 72 65 04 74 65 73 74 00 00 00 00');
 const login = bytes('04 05 52 61 64 69 6f 00 00 00 00 00 00');
 const allow = bytes('05 05 52 61 64 69 6f 01 23 45 67 89 ab cd ef fe dc ba 98 76 54 32 10 00 00');
@@ -17,8 +17,15 @@ const good = [
   [hello, [offer]], [login, [allow]], [bytes('08'), [bytes('09'), ping]],
   [ping, [finish]], [finish, []],
 ];
+// Independent alternative alias so the test cannot succeed by merely
+// copying the fixed Radio brand into the identity field.
+const otherName = 'Radio_02';
+const otherHello = bytes('01 02 00 01 00 05 00 01 03 08 05 52 61 64 69 6f 04 74 65 73 74 00 08 52 61 64 69 6f 5f 30 32');
+const otherLogin = bytes('04 08 52 61 64 69 6f 5f 30 32 00 00 00 00 00 00');
+const otherAllow = bytes('05 08 52 61 64 69 6f 5f 30 32 01 23 45 67 89 ab cd ef fe dc ba 98 76 54 32 10 00 00');
 const cases = new Map([
   ['/valid', { exchanges: good, success: true }],
+  ['/alternate-identity', { username: otherName, exchanges: [[otherHello, [offer]], [otherLogin, [otherAllow]], ...good.slice(2)], success: true }],
   ['/requires-auth', { exchanges: [[hello, [bytes('02 00 05 03 08 00 00 01 00 00 00')]]], error: /authentication/i }],
   ['/split-message', { exchanges: [[hello, [offer.subarray(0, 1), offer.subarray(1)]]], error: /InvalidMessage/i }],
   ['/text', { exchanges: [[hello, ['not binary']]], error: /non-binary/i }],
@@ -121,7 +128,7 @@ try {
   assert.match((await run(`ws://127.0.0.1:${port}/valid`, 'invalid-Name')).error ?? '', /username/i);
   assert.equal(peers.size, 0, 'bad endpoint or username reached the peer');
   for (const [path, test] of cases) {
-    const result = await run(`ws://127.0.0.1:${port}${path}`);
+    const result = await run(`ws://127.0.0.1:${port}${path}`, test.username ?? 'Radio');
     const peer = peers.get(path);
     assert.ok(peer, `${path}: test never connected`);
     await within(peer.closed, `${path}: client socket did not close`, 3500);

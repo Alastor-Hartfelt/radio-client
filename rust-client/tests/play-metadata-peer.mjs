@@ -90,7 +90,7 @@ export function createHeldTerrainPeer({ send, frames, allowTerrain }) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { test } = await import('node:test');
   const join = [
-    '0102000100050001030805526164696f04746573740000', '0405526164696f000000000000', '08',
+    '0102000100050001030805526164696f04746573740005526164696f', '0405526164696f000000000000', '08',
     '0005656e5f75730800017f01000000', '0700', '0580000025', '03', '00ac02',
     '1f40200000000000003ff00000000000004028000000000000433400000000000000',
   ].map(hex => Buffer.from(hex, 'hex'));

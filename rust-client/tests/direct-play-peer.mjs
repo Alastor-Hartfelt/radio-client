@@ -23,7 +23,9 @@ function string(value) {
   return Buffer.concat([varint(Buffer.byteLength(value)), Buffer.from(value)]);
 }
 
-const hello = hex('01 02 00 01 00 05 00 01 03 08 05 52 61 64 69 6f 04 74 65 73 74 00 00');
+// Brand and build remain unchanged. The auth option is explicitly zero,
+// followed by the same canonical length-prefixed username as RequestLogin.
+const hello = hex('01 02 00 01 00 05 00 01 03 08 05 52 61 64 69 6f 04 74 65 73 74 00 05 52 61 64 69 6f');
 const offer = hex('02 00 05 03 08 07 46 69 78 74 75 72 65 04 74 65 73 74 00 00 00 00');
 const login = hex('04 05 52 61 64 69 6f 00 00 00 00 00 00');
 const allow = hex('05 05 52 61 64 69 6f 01 23 45 67 89 ab cd ef fe dc ba 98 76 54 32 10 00 00');
@@ -121,7 +123,7 @@ export function createDirectPlayPeer({ send, mode = '/terrain' }) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { test } = await import('node:test');
   const clientPackets = [
-    '0102000100050001030805526164696f04746573740000',
+    '0102000100050001030805526164696f04746573740005526164696f',
     '0405526164696f000000000000',
     '08',
     '0005656e5f75730800017f01000000',
@@ -159,6 +161,39 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       assert.throws(() => peer.receive(clientPackets[0], true), /unexpected extra/);
     });
   }
+
+  test('synthetic direct peer pins one unauthenticated identity across Hello and RequestLogin', () => {
+    const sent = [];
+    const peer = createDirectPlayPeer({ send: bytes => sent.push(bytes) });
+    const [expectedHello, expectedLogin] = clientPackets;
+    const helloPrefix = expectedHello.subarray(0, -6);
+    const [auth, len, ...name] = expectedHello.subarray(-7);
+    assert.deepEqual([auth, len, Buffer.from(name).toString('ascii')], [0, 5, 'Radio']);
+    assert.equal(expectedLogin.subarray(2, 7).toString('ascii'), 'Radio');
+    assert.deepEqual(expectedLogin.subarray(7), Buffer.alloc(6));
+    const optsAuth = Buffer.from(expectedHello);
+    optsAuth[optsAuth.length - 7] = 1;
+    for (const invalid of [
+      Buffer.concat([helloPrefix, Buffer.from([0])]), // formerly empty identity
+      Buffer.concat([helloPrefix, Buffer.from([5]), Buffer.from('Other')]),
+      optsAuth,
+      Buffer.concat([expectedHello, Buffer.from([0])]),
+    ]) assert.throws(() => peer.receive(invalid, true), /hello-v5-776 must be one unframed/);
+    assert.deepEqual(sent, []);
+    peer.receive(expectedHello, true);
+    assert.deepEqual(sent, [offer]);
+    const changedName = Buffer.from(expectedLogin);
+    changedName.set(Buffer.from('Other'), 2);
+    assert.throws(() => peer.receive(changedName, true), /login-request must be one unframed/);
+    for (let index = 7; index < expectedLogin.length; index++) {
+      const extra = Buffer.from(expectedLogin);
+      extra[index] = 1;
+      assert.throws(() => peer.receive(extra, true), /login-request must be one unframed/);
+    }
+    assert.deepEqual(sent, [offer]);
+    peer.receive(expectedLogin, true);
+    assert.deepEqual(sent, [offer, allow]);
+  });
 
   test('synthetic direct Play peer rejects text, split, empty, oversize and coalesced client messages', () => {
     const expected = clientPackets[0];
