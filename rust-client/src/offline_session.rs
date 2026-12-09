@@ -2559,7 +2559,13 @@ mod tests {
         respawn_test_configure(state)
     }
 
-    fn respawn_test_configure(mut state: OfflineSession) -> OfflineSession {
+    fn respawn_test_configure(state: OfflineSession) -> OfflineSession {
+        let mut state = prepose_test_configure(state);
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &[0; 61]);
+        state
+    }
+
+    fn prepose_test_configure(mut state: OfflineSession) -> OfflineSession {
         let mut registry = Vec::new();
         respawn_test_string(&mut registry, "minecraft:dimension_type");
         registry.push(2);
@@ -2591,7 +2597,6 @@ mod tests {
         login.extend(respawn_test_spawn(0, "minecraft:overworld"));
         login.extend([0, 0]); // offline mode, no secure chat enforcement.
         feed_swap_fixture(&mut state, play::CLIENTBOUND_LOGIN, &login);
-        feed_swap_fixture(&mut state, play::CLIENTBOUND_POSITION, &[0; 61]);
         state
     }
 
@@ -3474,6 +3479,122 @@ mod tests {
         body.extend((-17.0f32).to_be_bytes());
         body.extend(flags.to_be_bytes());
         body
+    }
+
+
+    fn prepose_test_session() -> OfflineSession {
+        let mut state = begin();
+        state.step(&login_finished()).unwrap();
+        prepose_test_configure(state)
+    }
+
+    fn prepose_test_chunk(column: [i32; 2], count: usize) -> Vec<u8> {
+        let mut chunk = Vec::new();
+        for coordinate in column { chunk.extend(coordinate.to_be_bytes()); }
+        chunk.push(0); // empty heightmap list
+        let sections = [0u8; 8].repeat(count); // uniform air, uniform biome
+        crate::protocol::encode_varint(sections.len() as i32, &mut chunk);
+        chunk.extend(sections);
+        chunk.extend([0; 7]); // no block entities and no light update bits/arrays
+        chunk
+    }
+
+    fn prepose_test_step(state: &mut OfflineSession, id: i32, fields: &[u8]) -> Result<Step, SessionError> {
+        state.step(&FrameCodec::new().encode(id, fields).unwrap())
+    }
+
+    #[test]
+    fn prepose_chunk_batch_is_validated_and_acked_without_exposing_terrain_until_absolute_pose() {
+        let mut state = prepose_test_session();
+        assert_eq!(state.phase, Phase::Play);
+        assert!(state.play_entry().unwrap().position.is_none());
+        assert_eq!(state.position_revision(), 0);
+        let motion = Movement { change: MovementChange::StatusOnly, on_ground: true, horizontal_collision: false };
+        assert_eq!(state.encode_play_movement(motion), Err(SessionError::WrongPhase));
+        feed_swap_fixture(&mut state, player_status::CLIENTBOUND_GAME_EVENT, &[13, 0, 0, 0, 0]);
+        feed_swap_fixture(&mut state, chunk_flow::CHUNK_CACHE_CENTER_ID, &[0, 0]);
+        assert!(state.player_load_request().is_none());
+        assert!(feed_swap_fixture(&mut state, chunk_flow::CHUNK_BATCH_START_ID, &[]).send.is_empty());
+        let chunk = prepose_test_chunk([0, 0], 24);
+        assert!(feed_swap_fixture(&mut state, 0x2d, &chunk).send.is_empty());
+        assert!(state.take_scene_updates().is_empty());
+        assert_eq!(feed_swap_fixture(&mut state, chunk_flow::CHUNK_BATCH_FINISH_ID, &[1]).send,
+            [5, 0x0b, 0x40, 0x80, 0, 0]);
+        assert!(feed_swap_fixture(&mut state, CLIENTBOUND_LIGHT_UPDATE, &[0; 8]).send.is_empty());
+        assert!(feed_swap_fixture(&mut state, block_updates::CLIENTBOUND_BLOCK_UPDATE, &[0; 9]).send.is_empty());
+        assert!(state.take_scene_updates().is_empty());
+        assert_eq!(state.pre_pose_scene_updates.len(), 3);
+        assert!(state.player_load_request().is_none());
+        assert_eq!(state.encode_play_movement(motion), Err(SessionError::WrongPhase));
+
+        let reply = feed_swap_fixture(&mut state, 0x48, &respawn_test_teleport(0)).send;
+        let (ack, used) = decode_uncompressed_frame(&reply).unwrap();
+        assert_eq!(ack, [0, 0xac, 2]);
+        assert_eq!(decode_uncompressed_frame(&reply[used..]).unwrap().0[0], 0x1f);
+        let updates = state.take_scene_updates();
+        assert!(matches!(&updates[..], [SceneUpdate::Column(chunk, _), SceneUpdate::Light(_), SceneUpdate::Blocks(changes)]
+            if chunk.column == [0, 0] && changes.len() == 1));
+        assert!(state.pre_pose_scene_updates.is_empty());
+        assert!(state.player_load_request().is_some());
+        assert_eq!(state.encode_play_movement(motion).unwrap(), [2, 0x21, 1]);
+    }
+
+    #[test]
+    fn prepose_scene_fails_closed_before_login_on_malformed_chunk_and_at_caps() {
+        let chunk = prepose_test_chunk([0, 0], 24);
+        let mut before_login = OfflineSession { phase: Phase::AwaitingPlayLogin, ..Default::default() };
+        assert_eq!(prepose_test_step(&mut before_login, 0x2d, &chunk), Err(SessionError::WrongPhase));
+        let mut no_biome = prepose_test_session();
+        no_biome.catalog = RegistryCatalog::default();
+        assert_eq!(prepose_test_step(&mut no_biome, 0x2d, &chunk), Err(SessionError::MissingBiomeRegistry));
+        let mut malformed = prepose_test_session();
+        assert!(matches!(prepose_test_step(&mut malformed, 0x2d, &chunk[..chunk.len()-1]),
+            Err(SessionError::NetworkChunk(_))));
+        assert!(malformed.take_scene_updates().is_empty());
+
+        let mut capped = prepose_test_session();
+        for _ in 0..MAX_PENDING_SCENE_COLUMNS {
+            feed_swap_fixture(&mut capped, 0x2d, &chunk);
+        }
+        assert_eq!(prepose_test_step(&mut capped, 0x2d, &chunk), Err(SessionError::SceneUpdateLimit));
+        assert!(capped.take_scene_updates().is_empty());
+        assert!(capped.pre_pose_scene_updates.is_empty());
+
+        let mut capped = prepose_test_session();
+        for _ in 0..MAX_PENDING_SCENE_EVENTS {
+            feed_swap_fixture(&mut capped, play_updates::CLIENTBOUND_FORGET_CHUNK, &[0; 8]);
+        }
+        assert_eq!(prepose_test_step(&mut capped, play_updates::CLIENTBOUND_FORGET_CHUNK, &[0; 8]),
+            Err(SessionError::SceneUpdateLimit));
+        assert!(capped.pre_pose_scene_updates.is_empty());
+    }
+
+    #[test]
+    fn prepose_reset_exposes_only_reset_and_never_releases_old_world_or_relative_initial_pose() {
+        let mut state = prepose_test_session();
+        feed_swap_fixture(&mut state, 0x2d, &prepose_test_chunk([1, -2], 24));
+        let mut respawn = respawn_test_spawn(1, "minecraft:the_nether");
+        respawn.push(0);
+        feed_swap_fixture(&mut state, 0x52, &respawn);
+        assert!(matches!(&state.take_scene_updates()[..], [SceneUpdate::Reset]));
+        assert!(state.pre_pose_scene_updates.is_empty());
+        feed_swap_fixture(&mut state, 0x2d, &prepose_test_chunk([-3, 4], 16));
+        assert!(state.take_scene_updates().is_empty());
+        feed_swap_fixture(&mut state, 0x48, &respawn_test_teleport(0));
+        assert!(matches!(&state.take_scene_updates()[..], [SceneUpdate::Column(chunk, _)]
+            if chunk.column == [-3, 4] && chunk.projected.section_count == 16));
+
+        let mut rejected = prepose_test_session();
+        feed_swap_fixture(&mut rejected, 0x2d, &prepose_test_chunk([1, -2], 24));
+        assert_eq!(prepose_test_step(&mut rejected, 0x48, &respawn_test_teleport(1)),
+            Err(SessionError::RelativePositionUnsupported(1)));
+        assert!(rejected.pre_pose_scene_updates.is_empty());
+        assert!(rejected.take_scene_updates().is_empty());
+        let mut closed = prepose_test_session();
+        feed_swap_fixture(&mut closed, 0x2d, &prepose_test_chunk([0, 0], 24));
+        closed.finish_play_input().unwrap();
+        assert!(closed.pre_pose_scene_updates.is_empty());
+        assert!(closed.take_scene_updates().is_empty());
     }
 
     fn respawn_test_sound(x_eighths: i32) -> Vec<u8> {
