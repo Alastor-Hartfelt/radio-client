@@ -36,6 +36,11 @@ pub(crate) fn half_step_target_matches(href: &str, supplied_ws: &str) -> bool {
 }
 
 // Fixed page and socket paths come only from wrappers, never from browser input.
+pub(crate) fn durability_mining_target_matches(href: &str, endpoint: &str) -> bool {
+    fixed_page_target(href, "/local-durability-mining.html", "/local-direct-durability-mining")
+        .is_some_and(|target| target == endpoint)
+}
+
 fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
     let raw_port = href.strip_prefix("http://127.0.0.1:")?.strip_suffix(page)?;
     let port = raw_port.parse::<u16>().ok()?;
@@ -48,6 +53,20 @@ fn fixed_page_target(href: &str, page: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durability_mining_requires_its_exact_same_port_page_and_socket() {
+        for port in [1, 41767, 65535] {
+            let page = format!("http://127.0.0.1:{port}/local-durability-mining.html");
+            let endpoint = format!("ws://127.0.0.1:{port}/local-direct-durability-mining");
+            assert!(durability_mining_target_matches(&page, &endpoint));
+            assert!(!durability_mining_target_matches(&page, &format!("{endpoint}?extra=1")));
+            assert!(!durability_mining_target_matches(&format!("{page}#other"), &endpoint));
+            assert!(!durability_mining_target_matches(&page, &endpoint.replace("127.0.0.1", "localhost")));
+            assert!(!durability_mining_target_matches(&page, &endpoint.replace("/local-direct-durability-mining", "/local-direct-half-step")));
+            assert!(!durability_mining_target_matches(&page.replace("127.0.0.1:", "127.0.0.1:0"), &endpoint));
+        }
+    }
 
     #[test]
     fn combined_page_yields_only_the_fixed_same_port_endpoint() {
