@@ -464,4 +464,36 @@ mod tests {
             ShapeMaterial::FullTerrain(FullTerrainMaterial::CompactSnow)
         );
     }
+
+    #[test]
+    fn verified_ore_projection_keeps_full_collision_outline_and_occlusion() {
+        use FullTerrainMaterial::*;
+        let pairs = [
+            (133, 134, CoalOre, DeepslateCoalOre),
+            (131, 132, IronOre, DeepslateIronOre),
+            (27_790, 27_791, CopperOre, DeepslateCopperOre),
+            (129, 130, GoldOre, DeepslateGoldOre),
+            (563, 564, LapisOre, DeepslateLapisOre),
+            (9_573, 9_574, EmeraldOre, DeepslateEmeraldOre),
+            (5_307, 5_308, DiamondOre, DeepslateDiamondOre),
+            (6_881, 6_883, RedstoneOre, DeepslateRedstoneOre),
+            (6_882, 6_884, RedstoneOre, DeepslateRedstoneOre),
+        ];
+        for (a, b, host, deep) in pairs {
+            assert_ne!(host.world_state(), deep.world_state());
+            for (raw, material) in [(a, host), (b, deep)] {
+                let projected = crate::terrain_view::network_preview_voxel(raw).unwrap().world_state();
+                assert_eq!(projected, material.world_state());
+                assert_eq!(crate::terrain_view::network_preview_voxel(projected), None);
+                let model = shape(raw);
+                assert_eq!(model.bounds, FULL);
+                assert_eq!(model.visual_bounds(), FULL);
+                assert_eq!(model.collision_bounds(), Some(FULL));
+                assert_eq!(model.occlusion, SolidOcclusion::FullBlock);
+                assert_eq!(model.material, ShapeMaterial::FullTerrain(material));
+                assert_eq!(lookup_block_shape(projected), ShapeLookup::InvalidState);
+                assert!(crate::terrain_view::projected_state_blocks_motion(projected));
+            }
+        }
+    }
 }
