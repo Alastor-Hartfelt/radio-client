@@ -289,3 +289,7 @@ multiplayer playability.
 The separate [Survival hotbar witness](docs/real-server-validation.md#one-native-direct-survival-hotbar-selection)
 verifies one native slot change through the test proxy without changing
 items. It does not enable a general editable inventory.
+
+The separate [Survival stone witness](docs/real-server-validation.md#one-native-direct-survival-stone-break-after-an-early-abort)
+uses a prepared local lane to verify an early abort and one native stone
+removal. It does not establish durability, drops, or full Survival parity.
