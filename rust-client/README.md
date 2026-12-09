@@ -364,3 +364,8 @@ The Local Preview vitals panel shows fresh Health, Food, and
 Experience once the current world is ready and rendered.
 The [owned native vitals test](docs/real-server-validation.md#native-health-food-and-experience-in-local-preview)
 verified updates and recovery without enabling gameplay writes.
+
+The separate disposable Direct Survival dirt check exercises one bare-hand
+break on the owned loopback fixture. It waits for the acknowledged hold,
+authoritative AIR and a current rendered opening before a fresh W can pass.
+Ordinary Local Preview stays read-only.

@@ -1036,3 +1036,45 @@ no optional gameplay writes.
 The server used controlled native setters on a disposable player,
 not combat, death, hunger simulation or a physical device result.
 Browser Leave closed normally only to the local adapter.
+
+### Bare-hand Survival on the owned Direct operator
+
+In the fixed, offline 26.2 room, an independent native server and browser
+observer verified one bare-hand Dirt removal on the same official-proxy Direct
+connection. The fresh Survival menu had 46 empty slots and an empty cursor;
+only the selected slot zero, exact grounded starting pose, and the current
+rendered Dirt target admitted the trial. A trusted hold sent START sequence 1
+and a single main-hand swing. The native server acknowledged START and kept the
+target intact. The browser waited about 762 ms after receiving ACK1 before
+FINISH sequence 2 (the independent server witness measured 770 ms from its
+ACK write to FINISH reception). Exact native ACK2 and target AIR preceded the
+accepted opening draw, with 21,670 pixels different at the same camera.
+A fresh W crossed the opening, with a grounded position near z=7.55 accepted
+by the server. The next-tick and disconnect checks found no non-target terrain
+change, spawned drop, or inventory/cursor mutation.
+
+The unchanged browser deadline is 15 seconds. At the default native keepalive
+cadence the gameplay evidence passed before timeout, but the second requested
+heartbeat did not fit. A repeat with the stock native timer configured for this
+owned test at 2.5 seconds proved matching signed keepalives before and after
+gameplay. The operator was then disposed of intentionally: this is not evidence
+of a normal upstream close. Portable Chromium separately checks both ACK/AIR
+orders, early-release retirement, no additional dig, and normal/abnormal
+synthetic close paths. This exact numeric-loopback operator leaves ordinary
+Local Preview read-only. It does not verify drops, tool wear, server-imposed
+vanilla mining timing, ordinary Survival, public authentication, or physical
+devices.
+
+A repeatability pass on the same running native server used three independent
+Chromium sessions. The first two each removed Dirt and crossed a separate
+freshly initialized room. The third used ordinary read-only Local Preview to
+rejoin the first, still-running edited room after the prior player was
+removed. Its initial authoritative column already contained AIR at the
+target, and a fresh grounded W crossed without any block update or optional
+write. Each session exchanged matching signed keepalives before and after
+gameplay and the server independently confirmed clean player retirement and
+unchanged non-target state. This proves continuity in the running server, not
+save/restart persistence. The adapters observed browser-leg 1001 for the
+operator disposals and 1000 for trusted read-only Leave; they observed
+upstream abnormal 1006 without a forced grace timeout in all three. This
+does not establish upstream normal closure or sustained interactive play.
