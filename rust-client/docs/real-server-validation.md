@@ -169,6 +169,22 @@ connection. Use synthetic text and check UI lifetime without recording
 server message contents. This does not verify signed player chat, sending
 messages, account login, or actual server presentation.
 
+## Crafting pickup evidence boundary
+
+The explicit local Direct pickup mode accepts only the verified oak-plank
+result. Its single Click Container (`0x12`) uses the latest menu state and
+checks the two affected slots and expected carried stack without showing a
+prediction. A newer full server menu snapshot must prove the result and
+ingredient slots are empty, the cursor contains four oak planks, and all
+other menu slots are unchanged. A stale or partial update does not confirm
+success, and contradictory contents retire the attempt without retry.
+
+On a future authorized backend, a valid click may be followed by deltas or
+by no correction when the server agrees with the client's hashes. Do not
+treat the synthetic fixture's required full snapshot as a guarantee of
+vanilla behavior. The original local recipe-fill mode never picks up its
+output, and this check does not verify general inventory or crafting parity.
+
 ## Entity feedback scope
 
 The local Direct EaglerX test opt-in can show a brief warm tint on one
