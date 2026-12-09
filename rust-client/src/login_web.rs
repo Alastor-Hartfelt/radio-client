@@ -1027,8 +1027,14 @@ impl Probe {
             return Ok(());
         }
         let document = window.document().ok_or_else(|| JsValue::from_str("combined inventory requires a document"))?;
-        let body = document.body().ok_or_else(|| JsValue::from_str("combined inventory requires a body"))?;
-        let panel = ReadonlyInventoryPanel::mount(&document, &body)?;
+        let panel = if live.door_probe {
+            let hud = document.get_element_by_id("local-door-hud")
+                .ok_or_else(|| JsValue::from_str("local door inventory requires the HUD"))?;
+            ReadonlyInventoryPanel::mount(&document, &hud)?
+        } else {
+            let body = document.body().ok_or_else(|| JsValue::from_str("combined inventory requires a body"))?;
+            ReadonlyInventoryPanel::mount(&document, &body)?
+        };
         panel.set(next);
         if let Some(owner) = renderer.own_combined_inventory(panel) {
             live.combined_inventory = Some((owner, next));
@@ -1412,8 +1418,13 @@ impl Probe {
             Self::sync_combined_inventory(&self.window, self.engine.session(), live)?;
             if live.system_chat_probe {
                 let document = self.window.document().ok_or_else(|| JsValue::from_str("fixture system chat requires a document"))?;
-                let panel = SystemChatPanel::mount(&document)
-                    .map_err(|_| JsValue::from_str("could not mount fixture system chat"))?;
+                let panel = if live.door_probe {
+                    let hud = document.get_element_by_id("local-door-hud")
+                        .ok_or_else(|| JsValue::from_str("local door chat requires the HUD"))?;
+                    SystemChatPanel::mount_in(&document, &hud)
+                } else {
+                    SystemChatPanel::mount(&document)
+                }.map_err(|_| JsValue::from_str("could not mount fixture system chat"))?;
                 let owner = live.renderer.as_ref().and_then(|renderer| renderer.own_system_chat(panel))
                     .ok_or_else(|| JsValue::from_str("fixture system chat renderer is not active"))?;
                 live.system_chat_panel = Some(owner);
