@@ -416,6 +416,9 @@ pub enum FullTerrainMaterial {
     PaleOakBark,
     MangroveBark,
     CraftingTable,
+    MossBlock,
+    RootedDirt,
+    DripstoneBlock,
 }
 
 impl FullTerrainMaterial {
@@ -424,7 +427,7 @@ impl FullTerrainMaterial {
     }
 }
 
-const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 62] = [
+const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 65] = [
     FullTerrainMaterial::Granite,
     FullTerrainMaterial::Diorite,
     FullTerrainMaterial::Andesite,
@@ -487,6 +490,9 @@ const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 62] = [
     FullTerrainMaterial::PaleOakBark,
     FullTerrainMaterial::MangroveBark,
     FullTerrainMaterial::CraftingTable,
+    FullTerrainMaterial::MossBlock,
+    FullTerrainMaterial::RootedDirt,
+    FullTerrainMaterial::DripstoneBlock,
 ];
 
 const _: () = {
@@ -608,6 +614,11 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
         7_757 => Some(PreviewBlock::FullTerrain(ChiseledStoneBricks)),
         13_480 => Some(PreviewBlock::FullTerrain(SmoothStone)),
         CRAFTING_TABLE_STATE => Some(PreviewBlock::FullTerrain(CraftingTable)),
+        // Pinned Mojang 26.2 reports: each singleton has unit-cube collision
+        // and selection with no position offset; the client uses cube_all.
+        30_355 => Some(PreviewBlock::FullTerrain(MossBlock)),
+        30_414 => Some(PreviewBlock::FullTerrain(RootedDirt)),
+        30_208 => Some(PreviewBlock::FullTerrain(DripstoneBlock)),
         id if is_valid_state_id(id) => Some(PreviewBlock::Other),
         _ => None,
     }

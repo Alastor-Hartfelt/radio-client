@@ -394,6 +394,9 @@ fn network_color(state: u32) -> [f32; 3] {
             PaleOakBark => [0.53, 0.52, 0.50],
             MangroveBark => [0.35, 0.28, 0.22],
             CraftingTable => [0.88, 0.54, 0.20],
+            MossBlock => [0.27, 0.48, 0.15],
+            RootedDirt => [0.57, 0.32, 0.14],
+            DripstoneBlock => [0.48, 0.36, 0.33],
         };
     }
 
