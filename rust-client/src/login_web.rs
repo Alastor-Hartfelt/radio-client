@@ -245,6 +245,7 @@ struct LiveProbe {
     craft_table_probe: bool,
     door_probe: bool,
     entity_visual_probe: bool,
+    scoped_entity_motion: bool,
     hurt_observed: bool,
     sidebar_probe: bool,
     system_chat_probe: bool,
@@ -304,6 +305,7 @@ impl LiveProbe {
             craft_table_probe: false,
             door_probe: false,
             entity_visual_probe: false,
+            scoped_entity_motion: false,
             hurt_observed: false,
             sidebar_probe: false,
             system_chat_probe: false,
@@ -1552,7 +1554,7 @@ impl Probe {
                 outbox.discard_local_movement();
             }
         }
-        let reset_entity_visuals = reset_scene && (live.pickup_probe || live.head_yaw_probe);
+        let reset_entity_visuals = reset_scene && (live.pickup_probe || live.head_yaw_probe || live.scoped_entity_motion);
         {
             let mut display = live.terrain.borrow_mut();
             if reset_entity_visuals {
@@ -1576,6 +1578,7 @@ impl Probe {
             let entities_changed = live.entities_revision != entity_revision;
             if entities_changed {
                 let snap = self.engine.session_mut().take_entity_snaps();
+                let hints = self.engine.session_mut().take_scoped_entity_pose_hints();
                 let entities = self.engine.session().entities();
                 if let Some(visual) = &mut display.visual_entities {
                     let now = self
@@ -1587,13 +1590,21 @@ impl Probe {
                             )
                         })?
                         .now();
-                    visual
-                        .sync_authoritative_with(entities, now, |id| snap.contains(&id))
-                        .map_err(|e| {
-                            JsValue::from_str(&format!(
-                                "invalid authoritative visual entity update: {e:?}"
-                            ))
-                        })?;
+                    let sync = if live.scoped_entity_motion {
+                        use crate::entity_visual::RelativeVisualHint;
+                        use crate::offline_session::ScopedEntityPoseHint;
+                        visual.sync_authoritative_relative_only(entities, now, |id| {
+                            hints.get(&id).map(|(generation, hint)| (*generation, match hint {
+                                ScopedEntityPoseHint::Relative => RelativeVisualHint::Relative,
+                                ScopedEntityPoseHint::Snap => RelativeVisualHint::Snap,
+                            }))
+                        })
+                    } else {
+                        visual.sync_authoritative_with(entities, now, |id| snap.contains(&id))
+                    };
+                    sync.map_err(|e| JsValue::from_str(&format!(
+                        "invalid authoritative visual entity update: {e:?}"
+                    )))?;
                     display.visual_update_ms = now;
                 }
                 display.entities = entities.iter().copied().collect();
@@ -3114,7 +3125,9 @@ fn local_direct_live_impl(
     live.player_input_probe = options.player_input_probe;
     live.readonly_inventory_probe = options.readonly_inventory_probe;
     live.terrain.borrow_mut().pickup_probe = options.pickup_probe;
-    if live.entity_visual_probe {
+    // This admission belongs only to the distinct read-only Direct routes.
+    live.scoped_entity_motion = observation.is_some() || preview.is_some();
+    if live.entity_visual_probe || live.scoped_entity_motion {
         live.terrain.borrow_mut().visual_entities = Some(EntityVisual::default());
     }
     if options.hurt_probe {
