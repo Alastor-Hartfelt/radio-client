@@ -343,3 +343,9 @@ On coarse-touch devices, tap the separate **Jump** button in Local
 Preview. A completed single-finger tap jumps once. The
 [owned touch jump check](docs/real-server-validation.md#one-coarse-touch-jump-in-android-emulated-local-preview)
 used Android-emulated Chromium, not a physical device.
+
+The separate fixed-loopback **Creative Round Trip** operator checks
+one server-authoritative break, passage, return, and replacement.
+It is not a general editor, and regular Local Preview and Local Play
+are still read-only. See the
+[owned native round-trip check](docs/real-server-validation.md#one-same-socket-creative-break-and-replacement).
