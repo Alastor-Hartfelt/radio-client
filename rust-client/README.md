@@ -321,3 +321,9 @@ taken, and looking alone never sends a packet. Trusted WASD movement
 follows the new heading. The owned test server has also streamed an
 additional terrain column during ordinary movement; see the
 [native chunk validation](docs/real-server-validation.md#native-resident-and-streamed-chunk-boundaries).
+
+Local Preview tries WebGPU before connecting when the browser offers
+it, then uses WebGL2 if setup cannot complete. If WebGPU stops during
+a session, it does not reconnect automatically. Choose Join again
+after the cooldown to use WebGL2. See the
+[renderer verification limits](docs/real-server-validation.md#webgpu-startup-selection-and-webgl2-fallback-in-local-preview).
