@@ -158,6 +158,13 @@ pub enum FullTerrainMaterial {
     SoulSoil,
     Basalt,
     SmoothBasalt,
+    Cobblestone,
+    MossyCobblestone,
+    StoneBricks,
+    MossyStoneBricks,
+    CrackedStoneBricks,
+    ChiseledStoneBricks,
+    SmoothStone,
 }
 
 impl FullTerrainMaterial {
@@ -166,7 +173,7 @@ impl FullTerrainMaterial {
     }
 }
 
-const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 42] = [
+const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 49] = [
     FullTerrainMaterial::Granite,
     FullTerrainMaterial::Diorite,
     FullTerrainMaterial::Andesite,
@@ -209,6 +216,13 @@ const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 42] = [
     FullTerrainMaterial::SoulSoil,
     FullTerrainMaterial::Basalt,
     FullTerrainMaterial::SmoothBasalt,
+    FullTerrainMaterial::Cobblestone,
+    FullTerrainMaterial::MossyCobblestone,
+    FullTerrainMaterial::StoneBricks,
+    FullTerrainMaterial::MossyStoneBricks,
+    FullTerrainMaterial::CrackedStoneBricks,
+    FullTerrainMaterial::ChiseledStoneBricks,
+    FullTerrainMaterial::SmoothStone,
 ];
 
 const _: () = {
@@ -306,6 +320,15 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
         6_999 => Some(PreviewBlock::FullTerrain(SoulSoil)),
         7_000..=7_002 => Some(PreviewBlock::FullTerrain(Basalt)),
         32_069 => Some(PreviewBlock::FullTerrain(SmoothBasalt)),
+        // Pinned 26.2 block_behaviour.json rows 924, 1104, 1238–1241,
+        // 1536: solid, full unit-cube outline and baseline collision (shape 1).
+        14 => Some(PreviewBlock::FullTerrain(Cobblestone)),
+        3_368 => Some(PreviewBlock::FullTerrain(MossyCobblestone)),
+        7_754 => Some(PreviewBlock::FullTerrain(StoneBricks)),
+        7_755 => Some(PreviewBlock::FullTerrain(MossyStoneBricks)),
+        7_756 => Some(PreviewBlock::FullTerrain(CrackedStoneBricks)),
+        7_757 => Some(PreviewBlock::FullTerrain(ChiseledStoneBricks)),
+        13_480 => Some(PreviewBlock::FullTerrain(SmoothStone)),
         id if is_valid_state_id(id) => Some(PreviewBlock::Other),
         _ => None,
     }
@@ -314,6 +337,31 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masonry_resolves_only_the_verified_exact_states() {
+        use FullTerrainMaterial::*;
+        use crate::{block_shapes::{lookup_block_shape, ShapeLookup, SolidOcclusion}, terrain_view::network_preview_voxel};
+        for (raw, material) in [
+            (14, Cobblestone), (3_368, MossyCobblestone), (7_754, StoneBricks),
+            (7_755, MossyStoneBricks), (7_756, CrackedStoneBricks),
+            (7_757, ChiseledStoneBricks), (13_480, SmoothStone),
+        ] {
+            assert_eq!(preview_block(raw), Some(PreviewBlock::FullTerrain(material)));
+            let token = network_preview_voxel(raw).unwrap().world_state();
+            assert_eq!(token, material.world_state());
+            assert_eq!(full_terrain_material(token), Some(material));
+            assert_eq!(network_preview_voxel(token), None);
+            let ShapeLookup::Solid(shape) = lookup_block_shape(raw) else { panic!("unknown masonry {raw}") };
+            assert_eq!((shape.bounds.min(), shape.bounds.max()), ([0.0; 3], [1.0; 3]));
+            assert_eq!(shape.collision_bounds(), Some(shape.bounds));
+            assert_eq!(shape.visual_bounds(), shape.bounds);
+            assert_eq!(shape.occlusion, SolidOcclusion::FullBlock);
+        }
+        for raw in [3_367, 3_369, 7_753, 7_758] {
+            assert_eq!(preview_block(raw), Some(PreviewBlock::Other));
+        }
+    }
 
     #[test]
     fn raw_wool_carpet_range_is_exact_and_keeps_the_dye_order() {
@@ -431,7 +479,7 @@ mod tests {
         assert_eq!(preview_block(7), Some(PreviewBlock::Other)); // polished andesite, not claimed
         // Other species, stripped logs, water, and leaves are not claimed.
         for raw in [
-            18, 86, 145, 192, 210, 252, 280, 308, 581, 6_927, 13_250, 13_480, 13_482, 13_484,
+            18, 86, 145, 192, 210, 252, 280, 308, 581, 6_927, 13_250, 13_482, 13_484,
         ] {
             assert_eq!(preview_block(raw), Some(PreviewBlock::Other));
         }

@@ -372,6 +372,13 @@ fn network_color(state: u32) -> [f32; 3] {
             SoulSoil => [0.42, 0.30, 0.22],
             Basalt => [0.29, 0.33, 0.39],
             SmoothBasalt => [0.52, 0.54, 0.61],
+            Cobblestone => [0.48, 0.51, 0.56],
+            MossyCobblestone => [0.34, 0.44, 0.26],
+            StoneBricks => [0.68, 0.58, 0.46],
+            MossyStoneBricks => [0.43, 0.54, 0.35],
+            CrackedStoneBricks => [0.44, 0.45, 0.40],
+            ChiseledStoneBricks => [0.53, 0.55, 0.62],
+            SmoothStone => [0.76, 0.78, 0.81],
         };
     }
 
