@@ -49,6 +49,16 @@ pub enum FixtureCraftStatus {
     Disconnected,
 }
 
+/// Categorical proof of the aimed fixture's authoritative menu lifecycle.
+/// Holds no menu slot, cursor, or container data.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FixtureCraftCloseProof {
+    #[default]
+    None,
+    OwnerClosed,
+    OwnerClosedAfterConfirmedPickup,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum FixtureCraftError {
     AlreadyArmed,
@@ -92,6 +102,7 @@ pub struct FixtureCraft {
     pickup_enabled: bool,
     aimed_menu: bool,
     bound_container_id: Option<i32>,
+    close_proof: FixtureCraftCloseProof,
     latest_revision: Option<i32>,
     snapshot: Option<CraftSnapshot>,
     submitted: Option<Request>,
@@ -101,6 +112,13 @@ pub struct FixtureCraft {
 impl FixtureCraft {
     pub fn status(&self) -> FixtureCraftStatus {
         self.status
+    }
+
+    /// A matching server Close in the aimed fixture records only its
+    /// category; neither late packets nor a second close can upgrade it.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn close_proof(&self) -> FixtureCraftCloseProof {
+        self.close_proof
     }
 
     /// Only a full snapshot is exposed; partial updates can withdraw it.
@@ -445,6 +463,14 @@ impl FixtureCraft {
     pub fn observe_close(&mut self, container_id: i32) {
         match self.bound_container_id {
             Some(bound) if bound == container_id => {
+                if self.aimed_menu {
+                    self.close_proof = if self.pickup_cursor().is_some() {
+                        FixtureCraftCloseProof::OwnerClosedAfterConfirmedPickup
+                    } else {
+                        FixtureCraftCloseProof::OwnerClosed
+                    };
+                    self.discard_aimed_history();
+                }
                 self.snapshot = None;
                 self.bound_container_id = None;
                 self.status = FixtureCraftStatus::Closed;
@@ -462,7 +488,17 @@ impl FixtureCraft {
         }
     }
 
+    fn discard_aimed_history(&mut self) {
+        if self.aimed_menu {
+            self.latest_revision = None;
+            self.submitted = None;
+            self.pickup = None;
+        }
+    }
+
     pub fn disconnect(&mut self) {
+        self.close_proof = FixtureCraftCloseProof::None;
+        self.discard_aimed_history();
         self.snapshot = None;
         self.bound_container_id = None;
         self.status = FixtureCraftStatus::Disconnected;
@@ -477,6 +513,7 @@ impl FixtureCraft {
         ) {
             self.snapshot = None;
             self.bound_container_id = None;
+            self.discard_aimed_history();
             self.status = FixtureCraftStatus::NotConfirmed;
         }
     }
@@ -830,6 +867,74 @@ mod tests {
         legacy.arm(FixtureCraftAuthorization::LoopbackOakPlanksWithPickup).unwrap();
         assert_eq!(legacy.observe_open(&decoded), Err(FixtureCraftError::UnexpectedScreen));
         assert_eq!(legacy.bound_container_id(), None);
+    }
+
+    #[test]
+    fn aimed_owner_close_certifies_only_live_full_pickup_and_retires_contents() {
+        use FixtureCraftCloseProof as Proof;
+        let new = || {
+            let mut f = FixtureCraft::default();
+            f.arm(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithPickup).unwrap();
+            f
+        };
+        let open = decode_open_screen(OPEN).unwrap();
+
+        for variant in 0..5 {
+            let mut craft = new();
+            if variant == 4 {
+                craft.observe_close(2); // even an exact numeric ID was never bound
+                assert_eq!(craft.close_proof(), Proof::None);
+                continue;
+            }
+            craft.observe_aimed_open(&open).unwrap();
+            craft.observe_inventory(&contents(1, false)).unwrap();
+            craft.prepare_fill().unwrap();
+            craft.observe_inventory(&contents(2, true)).unwrap();
+            craft.prepare_pickup().unwrap();
+            if variant != 1 {
+                craft.observe_inventory(&pickup_contents(3)).unwrap();
+                assert_eq!(craft.pickup_cursor(), PLANKS);
+            }
+            if variant == 2 {
+                craft.observe_inventory(&InventoryPacket::Cursor(PLANKS)).unwrap();
+                assert_eq!(craft.pickup_cursor(), None); // latest receipt was only a delta
+            }
+            if variant == 3 {
+                craft.observe_close(100); // foreign close cannot certify this owner
+                assert_eq!(craft.status(), FixtureCraftStatus::NotConfirmed);
+                craft.observe_close(2); // a later exact ID cannot revive a retired context
+                assert_eq!(craft.close_proof(), Proof::None);
+                assert!(craft.pickup.is_none());
+                continue;
+            }
+            craft.observe_close(2);
+            let expected = if variant == 0 {
+                Proof::OwnerClosedAfterConfirmedPickup
+            } else {
+                Proof::OwnerClosed
+            };
+            assert_eq!(craft.close_proof(), expected);
+            assert_eq!(craft.status(), FixtureCraftStatus::Closed);
+            assert!(craft.snapshot().is_none() && craft.pickup_cursor().is_none());
+            assert!(craft.bound_container_id().is_none());
+            assert!(craft.pickup.is_none() && craft.submitted.is_none());
+            assert_eq!(craft.prepare_pickup(), Err(FixtureCraftError::NotReady));
+            craft.observe_close(2);
+            craft.observe_close(100);
+            assert_eq!(craft.observe_inventory(&pickup_contents(4)), Ok(false));
+            assert_eq!(craft.observe_aimed_open(&open), Ok(false));
+            assert_eq!(craft.status(), FixtureCraftStatus::Closed);
+            assert_eq!(craft.close_proof(), expected);
+            craft.disconnect();
+            assert_eq!(craft.close_proof(), Proof::None);
+        }
+
+        let mut legacy = with_output();
+        legacy.prepare_pickup().unwrap();
+        legacy.observe_inventory(&pickup_contents(3)).unwrap();
+        legacy.observe_close(2);
+        assert_eq!(legacy.status(), FixtureCraftStatus::Closed);
+        assert_eq!(legacy.close_proof(), Proof::None);
     }
 
     #[test]
