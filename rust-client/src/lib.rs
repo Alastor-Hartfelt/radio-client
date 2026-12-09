@@ -47,3 +47,5 @@ pub mod block_registry;
 pub mod chunk_lighting;
 
 pub mod terrain_view;
+
+pub mod chunk_wire;
