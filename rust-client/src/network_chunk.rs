@@ -73,6 +73,54 @@ fn validate_light(
     Ok(lighting)
 }
 
+/// Raw origin-column cells, retained only for the isolated sandbox capability.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RawPlot {
+    cells: [u32; 7 * 7 * 3],
+}
+
+impl RawPlot {
+    const XZ_MIN: i32 = 5;
+    const XZ_MAX: i32 = 11;
+    const MAX_Y: i32 = 2;
+
+    fn index([x, y, z]: [i32; 3]) -> Option<usize> {
+        if !(Self::XZ_MIN..=Self::XZ_MAX).contains(&x)
+            || !(Self::XZ_MIN..=Self::XZ_MAX).contains(&z)
+            || !(0..=Self::MAX_Y).contains(&y)
+        {
+            return None;
+        }
+        Some((y * 49 + (z - Self::XZ_MIN) * 7 + x - Self::XZ_MIN) as usize)
+    }
+
+    fn decode(sections: &ChunkSections<'_>) -> Option<Self> {
+        let mut plot = Self { cells: [0; 7 * 7 * 3] };
+        for y in 0..=Self::MAX_Y {
+            for z in Self::XZ_MIN..=Self::XZ_MAX {
+                for x in Self::XZ_MIN..=Self::XZ_MAX {
+                    let raw = sections.block_state(x as usize, y, z as usize)?;
+                    plot.observe([x, y, z], raw);
+                }
+            }
+        }
+        Some(plot)
+    }
+
+    pub(crate) fn state(&self, cell: [i32; 3]) -> Option<u32> {
+        Some(self.cells[Self::index(cell)?])
+    }
+
+    pub(crate) fn observe(&mut self, cell: [i32; 3], raw: u32) -> bool {
+        let Some(index) = Self::index(cell) else { return false };
+        if raw >= BLOCK_STATE_ID_LIMIT {
+            return false;
+        }
+        self.cells[index] = raw;
+        true
+    }
+}
+
 pub struct NetworkChunk {
     pub column: [i32; 2],
     pub world: World,
@@ -118,6 +166,17 @@ impl NetworkChunk {
         biome_id_limit: u32,
         policy: ProjectionPolicy,
     ) -> Result<(Self, NetworkLight), NetworkChunkError> {
+        Self::decode_with_raw_plot(payload, layout, biome_id_limit, policy, false)
+            .map(|(chunk, light, _)| (chunk, light))
+    }
+
+    pub(crate) fn decode_with_raw_plot(
+        payload: &[u8],
+        layout: DimensionLayout,
+        biome_id_limit: u32,
+        policy: ProjectionPolicy,
+        retain_plot: bool,
+    ) -> Result<(Self, NetworkLight, Option<RawPlot>), NetworkChunkError> {
         let chunk = decode_chunk_with_light(payload).map_err(NetworkChunkError::Envelope)?;
         let column = [chunk.x, chunk.z];
         let light = NetworkLight::from_payload(column, layout, chunk.light_payload)?;
@@ -135,6 +194,11 @@ impl NetworkChunk {
             network_preview_voxel_with_policy(state, policy)
         })
         .map_err(NetworkChunkError::Projection)?;
+        let raw_plot = if retain_plot && column == [0, 0] {
+            RawPlot::decode(&sections)
+        } else {
+            None
+        };
         Ok((
             Self {
                 column,
@@ -142,6 +206,7 @@ impl NetworkChunk {
                 projected,
             },
             light,
+            raw_plot,
         ))
     }
 }
