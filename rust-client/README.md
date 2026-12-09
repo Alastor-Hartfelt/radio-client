@@ -305,3 +305,8 @@ commands, or display clickable links.
 On a supported touchscreen, drag on the game to look and hold the
 D-pad to move. Looking alone does not send movement to the server.
 See the [touch camera witness](docs/real-server-validation.md#read-only-touch-camera-look).
+
+Open **Inventory (read-only)** below the game to see the server’s
+[verified hotbar and equipment counts](docs/real-server-validation.md#read-only-authoritative-inventory-in-local-preview).
+The preview waits for a complete snapshot, and inspection does not send
+inventory actions.

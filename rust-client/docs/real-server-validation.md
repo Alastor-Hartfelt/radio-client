@@ -718,3 +718,30 @@ retirement, fresh rejoin with original view, and the scoped pad wire
 movement. This is emulated touch, not physical Android or Chromebook
 verification. The local Leave acknowledgment does not prove a normal
 upstream close.
+
+## Read-only authoritative inventory in Local Preview
+
+The optional Inventory disclosure is collapsed on each Join. The panel
+waits for a complete player-menu snapshot and an explicit selected
+slot from the same session. It shows numeric hotbar, armor and offhand
+counts plus a selected-slot marker. It does not make slots clickable,
+accept inventory hotkeys, or expose item text, components, or tools
+for editing. Closing the session removes the view.
+
+On the independent pinned native server, the initial inventory was
+empty; the server then seeded exactly one stone pickaxe and one wooden
+pickaxe and published a stock complete menu. Chromium showed two slots
+with one item each and the original server-selected slot. Attempting a
+number key did not change the displayed selection, and a signed
+heartbeat round-tripped after the snapshot. The server verified all
+46 slots, the cursor, player, and terrain against its expected baseline
+at disconnect. Trusted Leave retired the inventory panel. A local
+close acknowledgment does not certify normal upstream close.
+
+On this one optional display route, a foreign menu or a bounded inventory
+receipt the client cannot interpret clears authority without interrupting
+the rest of the session. The previous view does not become a fake empty
+inventory. A fresh complete menu and selected slot are required before
+display returns. Existing strict paths remain strict. Synthetic
+browser tests confirm this reset and a waiting, collapsed fresh Join.
+The preview is not a full inventory editor or an online release.
