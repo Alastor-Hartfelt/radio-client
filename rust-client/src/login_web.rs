@@ -352,6 +352,8 @@ impl LiveProbe {
                 preview_audio_retired: false,
                 preview_names: None,
                 preview_dimension_loaded: None,
+                preview_loaded_epoch: None,
+                preview_vitals: Default::default(),
                 sounds: Vec::new(),
                 connected: true,
                 bundle_open: false,
@@ -469,6 +471,8 @@ impl Probe {
                 display.connected = false;
                 display.preview_names = None;
                 display.preview_dimension_loaded = None;
+                display.preview_loaded_epoch = None;
+                display.preview_vitals = Default::default();
                 display.readonly_observer_drawn_at = None;
                 display.craft_lifetime_drawn_scene = None;
                 if let Some(scope) = display.creative_roundtrip.as_mut() { scope.retire(); }
@@ -503,6 +507,7 @@ impl Probe {
         self.engine.session_mut().disconnect_fixture_head_yaw();
         self.engine.session_mut().disconnect_fixture_readonly_inventory();
         self.engine.session_mut().retire_local_preview_presence();
+        self.engine.session_mut().retire_local_preview_vitals();
         self.engine.session_mut().discard_combat_observations();
         if let Transport::Wisp { stream, .. } = &mut self.transport {
             if stream.state() == WispState::Open {
@@ -609,18 +614,21 @@ impl Probe {
         }
         self.direct_preview_leaving = Some(true);
         self.engine.session_mut().retire_local_preview_presence();
+        self.engine.session_mut().retire_local_preview_vitals();
         if let Some(live) = &self.live {
             {
                 let mut world = live.terrain.borrow_mut();
                 world.preview_audio_retired = true;
                 world.preview_names = None;
                 world.preview_dimension_loaded = None;
+                world.preview_loaded_epoch = None;
+                world.preview_vitals = Default::default();
                 world.sounds.clear();
             }
             if let Some(renderer) = &live.renderer {
                 renderer.mute_preview_audio();
                 renderer.retire_preview_presence();
-                renderer.clear_preview_dimension();
+                renderer.clear_preview_status();
                 renderer.retire_preview_mouse_look();
                 renderer.retire_preview_jump();
             }
@@ -1441,6 +1449,7 @@ impl Probe {
             if self.direct_preview_leaving == Some(false) {
                 if let Some(live) = self.live.as_ref() {
                     let mut world = live.terrain.borrow_mut();
+                    world.preview_loaded_epoch = Some(world.motion_epoch);
                     world.preview_dimension_loaded = self.engine.session().play_entry()
                         .and_then(|entry| crate::preview_dimension::PreviewDimension::from_world_key(&entry.dimension))
                         .map(|label| (world.motion_epoch, label));
@@ -1704,9 +1713,14 @@ impl Probe {
         });
         if reset_scene {
             if self.direct_preview_leaving == Some(false) {
-                live.terrain.borrow_mut().preview_dimension_loaded = None;
+                {
+                    let mut world = live.terrain.borrow_mut();
+                    world.preview_dimension_loaded = None;
+                    world.preview_loaded_epoch = None;
+                    world.preview_vitals = Default::default();
+                }
                 if let Some(renderer) = live.renderer.as_ref() {
-                    renderer.clear_preview_dimension();
+                    renderer.clear_preview_status();
                 }
             }
             if let Some(trial) = live.creative_trial.as_mut() {
@@ -1741,6 +1755,7 @@ impl Probe {
                 }
             }
             display.preview_names = self.engine.session().local_preview_presence();
+            display.preview_vitals = self.engine.session().local_preview_vitals().unwrap_or_default();
             display.hotbar = self.engine.session().hotbar();
             display.player_status = self.engine.session().status_snapshot();
             display.bundle_open = self.engine.session().bundle_open();
@@ -3353,6 +3368,8 @@ fn local_direct_live_impl(
             .map_err(|_| JsValue::from_str("could not arm optional read-only preview inventory"))?;
         session.session_mut().arm_local_preview_presence()
             .map_err(|_| JsValue::from_str("could not arm optional read-only preview presence"))?;
+        session.session_mut().arm_local_preview_vitals()
+            .map_err(|_| JsValue::from_str("could not arm optional read-only preview vitals"))?;
     } else if options.readonly_inventory_probe && !options.door_probe {
         session.session_mut().arm_fixture_readonly_inventory()
             .map_err(|_| JsValue::from_str("could not arm the read-only fixture inventory"))?;

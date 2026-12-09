@@ -13,6 +13,7 @@ use crate::{
     browser_craft::CraftPanel,
     browser_player_presence::PresencePanel,
     preview_dimension::{DimensionPanel, PreviewDimension},
+    preview_vitals::{Vitals, VitalsPanel},
     preview_player_presence,
     browser_preview_look::{PreviewLook, PreviewLookKind},
     browser_readonly_inventory::ReadonlyInventoryPanel,
@@ -832,6 +833,7 @@ struct FixtureResources {
     combined_inventory: Option<Rc<ReadonlyInventoryPanel>>,
     presence: Option<Rc<RefCell<PresencePanel>>>,
     dimension_panel: Option<Rc<RefCell<DimensionPanel>>>,
+    vitals_panel: Option<Rc<RefCell<VitalsPanel>>>,
 }
 
 struct RunningFrame {
@@ -987,13 +989,17 @@ impl LiveFixtureHandle {
         if let Some(panel) = panel { panel.borrow_mut().retire(); }
     }
 
-    pub(crate) fn clear_preview_dimension(&self) {
-        let panel = FRAME.with(|slot| {
+    pub(crate) fn clear_preview_status(&self) {
+        let panels = FRAME.with(|slot| {
             let slot = slot.borrow();
             let frame = slot.as_ref().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
-            frame.fixture.as_ref()?.dimension_panel.clone()
+            let fixture = frame.fixture.as_ref()?;
+            Some((fixture.dimension_panel.clone(), fixture.vitals_panel.clone()))
         });
-        if let Some(panel) = panel { panel.borrow_mut().set(None); }
+        if let Some((dimension, vitals)) = panels {
+            if let Some(panel) = dimension { panel.borrow_mut().set(None); }
+            if let Some(panel) = vitals { panel.borrow_mut().set(Vitals::default()); }
+        }
     }
 
     pub(crate) fn stop(&self) {
@@ -1060,6 +1066,7 @@ fn retire_fixture(owner: &Rc<()>) {
     let fixture = retired.fixture.take().unwrap();
     if let Some(panel) = fixture.presence.as_ref() { panel.borrow_mut().retire(); }
     if let Some(panel) = fixture.dimension_panel.as_ref() { panel.borrow_mut().set(None); }
+    if let Some(panel) = fixture.vitals_panel.as_ref() { panel.borrow_mut().set(Vitals::default()); }
     if let Some(diagnostics) = fixture.preview_jump_diagnostics {
         retire_scoped_preview_jump(&fixture.canvas, &fixture.controls, diagnostics);
     }
@@ -1112,6 +1119,8 @@ pub(crate) struct LiveTerrain {
     pub preview_audio_retired: bool,
     pub(crate) preview_names: Option<Vec<(i32, String)>>,
     pub(crate) preview_dimension_loaded: Option<(u64, PreviewDimension)>,
+    pub(crate) preview_loaded_epoch: Option<u64>,
+    pub(crate) preview_vitals: Vitals,
     pub sounds: Vec<SoundCue>,
     pub connected: bool,
     pub bundle_open: bool,
@@ -1895,6 +1904,12 @@ fn start(
                 .map(|element| Rc::new(RefCell::new(DimensionPanel::new(element)))),
         _ => None,
     };
+    let vitals_panel = match &terrain {
+        Some(TerrainPreview::Live { state, .. }) if readonly_direct_observer
+            && state.borrow().preview_names.is_some() => VitalsPanel::mount(&document)
+                .map(|panel| Rc::new(RefCell::new(panel))),
+        _ => None,
+    };
     let mut submitted_presence = Vec::new();
     let mut drawn_presence: Option<(u64, SceneRevisions, Vec<i32>)> = None;
     let mut rendered_lead_x = None;
@@ -1933,6 +1948,7 @@ fn start(
         combined_inventory: None,
         presence: presence.clone(),
         dimension_panel: dimension_panel.clone(),
+        vitals_panel: vitals_panel.clone(),
         canvas: canvas.clone(),
         controls: Rc::clone(&controls),
         mouse_look: preview_look.as_ref().filter(|look| look.kind() == PreviewLookKind::Mouse).cloned(),
@@ -3032,15 +3048,24 @@ fn start(
         if !frame_is_current(&frame_owner) {
             return;
         }
-        if let (Some(panel), Some(TerrainPreview::Live { state, .. })) = (&dimension_panel, &terrain) {
-            let world = state.borrow();
-            let label = world.preview_dimension_loaded.filter(|(epoch, _)| {
-                width > 0 && height > 0 && !document.hidden() && renderer.count() > 0
-                    && world.connected && world.motion_anchor_ready && !world.bundle_open
-                    && world.correction.is_none() && *epoch == world.motion_epoch
-                    && world.readonly_observer_drawn_at.is_some_and(|(drawn, _)| drawn == *epoch)
-            }).map(|(_, label)| label);
-            panel.borrow_mut().set(label);
+        if dimension_panel.is_some() || vitals_panel.is_some() {
+            if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+                let world = state.borrow();
+                let current_epoch = world.preview_loaded_epoch.filter(|epoch| {
+                    width > 0 && height > 0 && !document.hidden() && renderer.count() > 0
+                        && world.connected && world.motion_anchor_ready && !world.bundle_open
+                        && world.correction.is_none() && *epoch == world.motion_epoch
+                        && world.readonly_observer_drawn_at.is_some_and(|(drawn, _)| drawn == *epoch)
+                });
+                if let Some(panel) = &dimension_panel {
+                    let label = world.preview_dimension_loaded
+                        .filter(|(epoch, _)| Some(*epoch) == current_epoch).map(|(_, label)| label);
+                    panel.borrow_mut().set(label);
+                }
+                if let Some(panel) = &vitals_panel {
+                    panel.borrow_mut().set(if current_epoch.is_some() { world.preview_vitals } else { Vitals::default() });
+                }
+            }
         }
         if let (Some(panel), Some(TerrainPreview::Live { state, .. })) = (&presence, &terrain) {
             let world = state.borrow();
