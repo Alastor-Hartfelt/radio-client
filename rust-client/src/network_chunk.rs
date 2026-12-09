@@ -123,6 +123,35 @@ mod tests {
     use crate::{network_nbt::decode_prefix, terrain_view::PreviewMaterial};
 
     #[test]
+    fn authoritative_palette_and_neighbor_updates_keep_all_slab_properties() {
+        use crate::{protocol::encode_varint, terrain_cache::TerrainCache};
+        let wire = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(wire).unwrap().0).unwrap();
+        let mut payload = vec![0; 9];
+        let mut section = vec![0x10, 0, 0, 0, 0];
+        encode_varint(13_398, &mut section); // Waterlogged bottom stone slab
+        section.extend([0, 0]); // single biome, palette ID 0
+        encode_varint(section.len() as i32, &mut payload);
+        payload.extend(section);
+        payload.extend([0; 7]); // no entities or light
+        let chunk = NetworkChunk::decode(&payload, layout, 1).unwrap();
+        let mut cache = TerrainCache::new(1).unwrap();
+        cache.insert(chunk).unwrap();
+        assert_eq!(cache.world().block(0, 5, 8), 13_398);
+        assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 4096);
+        let updates = [
+            ([0, 5, 8], 13_397),
+            ([1, 5, 8], 13_335),
+            ([2, 5, 8], 15_293),
+        ];
+        assert_eq!(cache.apply_blocks(&updates).unwrap().changed, 3);
+        assert_eq!(cache.world().block(0, 5, 8), 13_397);
+        assert_eq!(cache.world().block(1, 5, 8), 13_335);
+        assert_eq!(cache.world().block(2, 5, 8), 0);
+        assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 4095);
+    }
+
+    #[test]
     fn packet_to_voxel_checks_biome_count_and_the_complete_light_tail() {
         let wire = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
         let layout = DimensionLayout::decode(decode_prefix(wire).unwrap().0).unwrap();
