@@ -114,15 +114,18 @@ const modes = {
 
 export const loginModes = Object.freeze(Object.keys(modes));
 
-export function expectedTrace(mode) {
+export function expectedTrace(mode, spawn = false) {
   assert.ok(Object.hasOwn(modes, mode));
   const open = ['handshake-776-login', 'login-start'];
   if (modes[mode].terminal) return open;
   const config = [...open, 'login-ack', 'client-info', 'empty-known-packs', 'keep-alive', 'pong'];
-  return mode === '/invalid-registry' ? config : [...config, 'configuration-finish-ack'];
+  if (mode === '/invalid-registry') return config;
+  config.push('configuration-finish-ack');
+  if (spawn) config.push('play-teleport-ack');
+  return config;
 }
 
-export function createLoginPeer(mode, port, send, host = '127.0.0.1') {
+export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = false) {
   assert.ok(Object.hasOwn(modes, mode));
   const options = modes[mode];
   const trace = [];
@@ -206,6 +209,28 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1') {
         assert.notEqual(mode, '/invalid-registry', 'must not finish after malformed registry data');
         assert.deepEqual(body, Buffer.from([3]), 'Configuration Finish Acknowledgement');
         trace.push('configuration-finish-ack');
+        if (spawn) {
+          const level = string('minecraft:overworld');
+          const login = Buffer.concat([
+            Buffer.from([0x31, 0, 0, 0, 23, 0, 1]), level,
+            Buffer.from([20, 8, 6, 0, 1, 0, 0]), level,
+            Buffer.from([0, 0, 0, 0, 0, 0, 0, 42, 1, 0xff, 0, 1, 0, 0, 63, 0, 0]),
+          ]);
+          const position = Buffer.alloc(63);
+          position.set([0x48, 0xac, 2]);
+          position.writeDoubleBE(2, 3);
+          position.writeDoubleBE(72, 11);
+          position.writeDoubleBE(-3, 19);
+          position.writeFloatBE(90, 51);
+          const batch = Buffer.concat([packet(login, threshold), packet(position, threshold)]);
+          send(batch.subarray(0, 11));
+          send(batch.subarray(11));
+        }
+        break;
+      case 8:
+        assert.ok(spawn, 'unexpected packet after leaving configuration');
+        assert.deepEqual(body, Buffer.from([0, 0xac, 2]), 'server teleport 300 acknowledged');
+        trace.push('play-teleport-ack');
         break;
       default:
         assert.fail('unexpected packet after leaving configuration');

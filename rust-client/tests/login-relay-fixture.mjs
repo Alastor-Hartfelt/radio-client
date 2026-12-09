@@ -29,10 +29,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 const wispPath = '/synthetic-wisp-v1/';
+const spawnPath = '/synthetic-wisp-v1-spawn/';
 const relay = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 server.on('upgrade', (req, socket, head) => {
   const { port } = server.address();
-  if ((!loginModes.includes(req.url) && req.url !== wispPath) || req.headers.origin !== `http://127.0.0.1:${port}`) {
+  if ((!loginModes.includes(req.url) && req.url !== wispPath && req.url !== spawnPath) || req.headers.origin !== `http://127.0.0.1:${port}`) {
     socket.destroy();
     return;
   }
@@ -42,12 +43,13 @@ server.on('upgrade', (req, socket, head) => {
 const seen = new Map();
 const peerErrors = [];
 relay.on('connection', (ws, req) => {
-  const wisp = req.url === wispPath;
+  const spawn = req.url === spawnPath;
+  const wisp = spawn || req.url === wispPath;
   const dataHeader = Buffer.from([2, 1, 0, 0, 0]);
   const peer = createLoginPeer(wisp ? '/compression-mixed' : req.url,
     wisp ? 25565 : server.address().port,
     packet => ws.send(wisp ? Buffer.concat([dataHeader, packet]) : packet),
-    wisp ? 'radio-fixture.invalid' : undefined);
+    wisp ? 'radio-fixture.invalid' : undefined, spawn);
   let connected = false;
   let ended = false;
   if (wisp) ws.send(Buffer.from([3, 0, 0, 0, 0, 0, 0, 0, 0]));
@@ -111,6 +113,7 @@ try {
     if (typeof bindings.probe_local_login !== 'function') throw new Error('Missing probe_local_login export');
     globalThis.probeLocalLogin = bindings.probe_local_login;
     globalThis.probeWispLogin = bindings.probe_wisp_local_login;
+    globalThis.probeWispSpawn = bindings.probe_wisp_local_spawn;
   });
 
   for (const mode of loginModes) {
@@ -145,8 +148,18 @@ try {
   assert.equal(wispPeer.ended(), true);
   assert.deepEqual(wispPeer.trace, expectedTrace('/compression-mixed'));
   console.log('Chromium/WASM verified Java login through a synthetic Wisp v1 relay with zero-credit startup.');
+  const spawnUrl = origin.replace(/^http:/, 'ws:') + spawnPath;
+  const result = await timeout(page.evaluate(url => globalThis.probeWispSpawn(url, 'RadioFixture'), spawnUrl),
+    8000, 'browser Wisp spawn probe timed out');
+  assert.equal(result, 'Synthetic Play spawn acknowledged');
+  const spawnPeer = seen.get(spawnPath);
+  await timeout(spawnPeer.completion, 3500, 'spawn fixture did not close');
+  assert.deepEqual(peerErrors, []);
+  assert.equal(spawnPeer.ended(), true);
+  assert.deepEqual(spawnPeer.trace, expectedTrace('/compression-mixed', true));
+  console.log('Chromium/WASM acknowledged an absolute synthetic Play spawn over Wisp v1 (no chunks or gameplay).');
   assert.deepEqual(pageErrors, [], 'uncaught browser errors');
-  console.log('Chromium/WASM passed synthetic protocol-776 login and configuration (compression, split/coalesced frames, explicit failures; no Play).');
+  console.log('Chromium/WASM passed synthetic protocol-776 login and configuration (compression, split/coalesced frames, and explicit failures).');
 } finally {
   await browser?.close();
   for (const ws of relay.clients) ws.terminate();

@@ -17,6 +17,7 @@ const WISP_FIXTURE_PORT: u16 = 25565;
 const DEADLINE_MS: i32 = 5_000;
 const MESSAGE_LIMIT: usize = MAX_FRAME_BYTES + 3;
 const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
+const SPAWNED: &str = "Synthetic Play spawn acknowledged";
 const FINISHED: &str = "Configuration finished (not in play)";
 const FIXTURE_PROFILE: [u8; 16] = [
     0x52, 0x61, 0x64, 0x69, 0x6f, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
@@ -36,6 +37,7 @@ fn wisp_error(error: WispError) -> JsValue {
 
 struct Probe {
     transport: Transport,
+    test_spawn: bool,
     session: OfflineSession,
     socket: WebSocket,
     window: Window,
@@ -76,9 +78,10 @@ impl Probe {
         let _ = self.socket.close();
         match result {
             Ok(()) => {
-                let _ = self
-                    .resolve
-                    .call1(&JsValue::UNDEFINED, &JsValue::from_str(FINISHED));
+                let _ = self.resolve.call1(
+                    &JsValue::UNDEFINED,
+                    &JsValue::from_str(if self.test_spawn { SPAWNED } else { FINISHED }),
+                );
             }
             Err(error) => {
                 let _ = self.reject.call1(&JsValue::UNDEFINED, &error);
@@ -163,7 +166,21 @@ impl Probe {
                 }
             }
             match self.session.phase {
+                Phase::ConfigurationFinished if self.test_spawn => {
+                    self.session.enter_play().map_err(|error| {
+                        JsValue::from_str(&format!("fixture could not enter Play: {error:?}"))
+                    })?;
+                }
                 Phase::ConfigurationFinished => return Ok(true),
+                Phase::Play
+                    if self
+                        .session
+                        .play_entry()
+                        .and_then(|entry| entry.position)
+                        .is_some() =>
+                {
+                    return Ok(true);
+                }
                 Phase::Stopped => {
                     return Err(JsValue::from_str("login fixture rejected the login"))
                 }
@@ -178,17 +195,29 @@ impl Probe {
 /// Eaglercraft transport, or entering Play. This is a fixture API, not a server list.
 #[wasm_bindgen]
 pub fn probe_local_login(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_login(url, username, false)
+    local_login(url, username, false, false)
 }
 
 /// Test the Wisp v1 transport with a loopback relay and fixed synthetic target.
 /// This does not resolve or connect to a public relay or Minecraft server.
 #[wasm_bindgen]
 pub fn probe_wisp_local_login(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_login(url, username, true)
+    local_login(url, username, true, false)
 }
 
-fn local_login(url: &str, username: &str, wisp: bool) -> Result<Promise, JsValue> {
+/// Smoke-test an absolute spawn in a local synthetic Play exchange. This
+/// does not load world terrain or establish playable connectivity.
+#[wasm_bindgen]
+pub fn probe_wisp_local_spawn(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_login(url, username, true, true)
+}
+
+fn local_login(
+    url: &str,
+    username: &str,
+    wisp: bool,
+    test_spawn: bool,
+) -> Result<Promise, JsValue> {
     let port = fixture_port(url)
         .ok_or_else(|| JsValue::from_str("login fixture requires ws://127.0.0.1:<port>"))?;
     let mut session = OfflineSession::default();
@@ -222,6 +251,7 @@ fn local_login(url: &str, username: &str, wisp: bool) -> Result<Promise, JsValue
             .expect("Promise initializer executes once");
         let probe = Rc::new(RefCell::new(Probe {
             transport,
+            test_spawn,
             session,
             socket: socket.clone(),
             window: window.clone(),
