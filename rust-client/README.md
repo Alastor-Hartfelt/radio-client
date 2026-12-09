@@ -149,6 +149,19 @@ tap **Use door**. After the pair opens, make a fresh press on the up arrow.
 The touch controls sit below the canvas without covering chat or inventory.
 Chromium's emulated touchscreen is not proof of physical-device compatibility.
 
+### Grounded half-block movement test
+
+The opt-in Direct test walks onto a supported dry bottom oak or stone slab
+without jumping. The previous feet position must have verified loaded
+support, and the raised path and landing must be clear. The first raised
+position is sent as grounded on the same browser frame. Other previews
+retain their existing movement behavior. This does not implement stairs,
+wet slabs, ordinary step-height attributes, sprinting, or vanilla prediction.
+
+After packaging, run `node tests/direct-step-fixture.mjs slab`. The
+`legacy`, `top`, `cube`, `ceiling` and `unloaded` cases verify that
+neither unsupported obstacles nor missing terrain appear climbable.
+
 ### Reading build-size and startup measurements
 
 Run `node scripts/report-preview-size.mjs` after packaging, or open the Rust CI job summary. The report counts startup files the browser actually needs, not TypeScript declarations or the artifact ZIP. It lists forced WebGL2 and the additional WebGPU-attempt cost separately. Gzip sizes are estimates, not measured network transfer.
