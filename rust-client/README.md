@@ -175,6 +175,21 @@ south-facing top and east-facing bottom variants through actual Chromium
 pixels, targets and collision on the local Direct fixture. This does not
 verify real-server compatibility or hardware WebGPU.
 
+### Repeated survival mining test
+
+A separate Direct fixture can mine two stones with an ordinary wooden or
+stone pickaxe. After a tool-backed finish, another fresh press requires a
+newer server update for the same selected pickaxe showing exactly one point
+of wear. An acknowledgement, another hotbar slot, or a stale inventory
+snapshot does not unlock it. A contact held while that update arrives does
+not replay. Changing and restoring the active tool's wear inside one
+bundle still interrupts the active attempt.
+
+Try `node tests/direct-durability-mining-fixture.mjs` after packaging; add
+`--interrupt` to exercise the bundled interruption. This opt-in synthetic
+route writes no inventory changes, predicts no drops, and does not establish
+survival mining parity on a real server.
+
 ### Reading build-size and startup measurements
 
 Run `node scripts/report-preview-size.mjs` after packaging, or open the Rust CI job summary. The report counts startup files the browser actually needs, not TypeScript declarations or the artifact ZIP. It lists forced WebGL2 and the additional WebGPU-attempt cost separately. Gzip sizes are estimates, not measured network transfer.
