@@ -291,10 +291,20 @@ try {
   await until(() => first.closed, 2000);
   audio = await evidence();
   assert.deepEqual([audio.contexts, audio.buffers, audio.starts.length, audio.stops, audio.closes], [2, 2, 2, 2, 2]);
-
-  assert.equal(sockets,1);
-  assert.equal(faults,0);
-  console.log('Synthetic Local Preview: trusted audio and local Leave retired actual voices.');
+  await attached('#local-preview-status[data-can-join=true]', 6500);
+  assert.equal(sockets, 1);
+  const second = await start(2);
+  second.peer.sendPlay(pigCue(106));
+  await fence(second);
+  await pressed(false);
+  assert.deepEqual(await evidence(), audio);
+  await leave.click();
+  await attached('#local-preview-status[data-state=closed]', 6500);
+  await until(() => second.closed, 2000);
+  assert.equal(sockets, 2);
+  assert.equal(sessions.length, 2);
+  assert.equal(faults, 0);
+  console.log('Synthetic Local Preview: real bounded original audio only after trusted opt-in; Mute and Leave stop it, fresh Join stays off.');
 
 } finally {
   try {
