@@ -1722,7 +1722,11 @@ impl Probe {
             }
             if self.live.is_some() {
                 self.update_live(probe)?;
-            } else if self.test_terrain {
+            } else if self.test_terrain
+                && self.engine.session().play_entry().and_then(|entry| entry.position).is_some()
+            {
+                // A known chunk may precede the first authoritative pose.
+                // Keep it queued; no browser terrain is valid before spawn.
                 if let Some(chunk) = self
                     .engine
                     .session_mut()
