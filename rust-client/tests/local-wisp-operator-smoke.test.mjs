@@ -171,7 +171,7 @@ function litStockColumn(invalidPadding) {
 
 async function liveSyntheticTcp(t, {
   closeEarly = false, soak = false, disconnect = null, withholdFin = false,
-  modes = ['/compression-mixed', '/compression-mixed'], splitLogin = false, dimension, stockLighting = null,
+  modes = ['/compression-mixed', '/compression-mixed'], splitLogin = false, dimension, stockLighting = null, stockAdjacent = false,
 } = {}) {
   const connections = [];
   const errors = [];
@@ -200,11 +200,17 @@ async function liveSyntheticTcp(t, {
       const part = loginParts++;
       assert.ok(part < 3);
       loginTimers.push(setTimeout(() => write(bytes), part * 35));
-    }, 'radio-fixture.invalid', true, true, true, stockLighting ? sendBody => {
+    }, 'radio-fixture.invalid', true, true, true, stockLighting || stockAdjacent ? sendBody => {
       assert.equal(dimension, fixtureOverworldDimension);
       sendBody(Buffer.from([0x0c])); // Chunk Batch Start
-      sendBody(litStockColumn(stockLighting === 'extra-bit'));
-      sendBody(Buffer.from([0x0b, 1])); // Chunk Batch Finished, one column
+      const first = stockLighting ? litStockColumn(stockLighting === 'extra-bit') : fixtureChunk(dimension);
+      sendBody(first);
+      if (stockAdjacent) {
+        const east = Buffer.from(first);
+        east.writeInt32BE(1, 1); // Same verified full-height layout, distinct neighboring x coordinate.
+        sendBody(east);
+      }
+      sendBody(Buffer.from([0x0b, stockAdjacent ? 2 : 1])); // One real Java batch for both columns.
     } : undefined, dimension);
     let sawFin = false;
     socket.once('end', () => {
@@ -384,6 +390,35 @@ test('stock-height nonempty padded sky and block lighting reaches real Wisp Play
       assert.deepEqual(await closed, { hadError: false, sawFin: true });
       assert.equal(peer.chunkAcks, 1);
       assert.deepEqual(peer.trace, expectedTrace('/compression-mixed', true));
+      assert.ok(peer.movement.length >= 2 && peer.playPongs >= 2);
+      assert.ok(peer.movement.every(({ y }) => Math.abs(y - 1) < 0.0003));
+      assert.ok(report.observations[i].movementReports >= 2 && report.observations[i].orderlyTcp);
+      assert.deepEqual(peer.actions, []);
+      assert.deepEqual(peer.selections, []);
+      assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0);
+    }
+    assert.deepEqual(errors, []);
+  });
+
+test('a two-column stock-height Wisp batch produces two distinct cached meshes on each fresh synthetic join',
+  { skip: !packaged, timeout: 20_000 }, async t => {
+    const { port, connections, errors } = await liveSyntheticTcp(t, {
+      dimension: fixtureOverworldDimension, stockAdjacent: true,
+    });
+    const report = await runOperatorSmoke({
+      backendPort: port, authorized: true, mode: 'observe', syntheticObservationMs: 1600,
+    });
+    assert.equal(report.ok, true, JSON.stringify({ report, errors }));
+    assert.equal(report.stage, 'observe-reconnect');
+    assert.match(report.result, /synthetic.*no real server tested/);
+    assert.equal(report.observations.length, 2);
+    assert.equal(connections.length, 2);
+    for (const [i, { peer, closed }] of connections.entries()) {
+      assert.deepEqual(await closed, { hadError: false, sawFin: true });
+      assert.equal(peer.chunkAcks, 1, 'one batch acknowledgement for two stock columns');
+      assert.deepEqual(peer.trace, expectedTrace('/compression-mixed', true));
+      assert.deepEqual(report.observations[i].cachedMesh, { distinctColumns: 2, countCapped: false },
+        'actual cached mesh must observe both encoded column addresses, not remesh the same address twice');
       assert.ok(peer.movement.length >= 2 && peer.playPongs >= 2);
       assert.ok(peer.movement.every(({ y }) => Math.abs(y - 1) < 0.0003));
       assert.ok(report.observations[i].movementReports >= 2 && report.observations[i].orderlyTcp);

@@ -300,10 +300,43 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
       await within(page.evaluate(async ({ endpoint, username, duration }) => {
         const bindings = await import('/pkg/radio_rust_web.js');
         await bindings.default();
+        // Collect an aggregate of distinct actual cached remesh markers
+        // without exporting coordinates or any world data. Limit it even
+        // during a long observation on an operator-owned disposable world.
+        const cap = 256;
+        const state = { settled: false, value: null, distinctMeshedColumns: 0, meshCountCapped: false };
+        const canvas = document.querySelector('#game');
+        const locations = new Set();
+        const sample = value => {
+          if (!value) return;
+          if (value.length > cap * 24) { state.meshCountCapped = true; return; }
+          for (const marker of value.split(';')) {
+            if (!/^-?\d{1,10},-?\d{1,10}$/.test(marker) || locations.has(marker)) continue;
+            if (locations.size === cap) { state.meshCountCapped = true; break; }
+            locations.add(marker);
+          }
+          state.distinctMeshedColumns = locations.size;
+        };
+        const attribute = 'data-terrain-remeshed-columns';
+        const observeMeshes = records => {
+          for (const record of records) sample(record.oldValue);
+          sample(canvas.getAttribute(attribute));
+        };
+        const observer = new MutationObserver(observeMeshes);
+        observer.observe(canvas, { attributes: true, attributeOldValue: true, attributeFilter: [attribute] });
+        const finishMeshes = () => {
+          observeMeshes(observer.takeRecords());
+          observer.disconnect();
+          locations.clear();
+        };
         const handle = bindings.probe_wisp_local_observe(endpoint, username, duration);
-        const state = { settled: false, value: null };
         globalThis.radioObserve = { handle, state };
-        handle.done.then(value => { state.settled = true; state.value = value; }, error => {
+        handle.done.then(value => {
+          finishMeshes();
+          state.settled = true;
+          state.value = value;
+        }, error => {
+          finishMeshes();
           state.settled = true;
           state.error = String(error instanceof Error ? error.message : error).slice(0, 256);
         });
@@ -429,6 +462,7 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
         stage: index ? 'fresh-reconnect' : 'sustained-play',
         observedMs: elapsed, movementReports: wire.counts.movement, heartbeatReplies: wire.counts.keepAlive,
         voluntaryClose: true, orderlyTcp: true, javaCompression: wire.javaCompression,
+        cachedMesh: { distinctColumns: finalState.distinctMeshedColumns, countCapped: finalState.meshCountCapped },
         ...(wallCollision ? { wallCollision } : {}),
       });
     } catch {
