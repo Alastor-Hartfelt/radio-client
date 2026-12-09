@@ -110,7 +110,7 @@ mod dom {
         rc::Rc,
     };
     use wasm_bindgen::{closure::Closure, JsCast, JsValue};
-    use web_sys::{Document, Element, Event};
+    use web_sys::{Document, Element, Event, HtmlCanvasElement};
 
     const SECTION_ID: &str = "fixture-craft";
     const BUTTON_ID: &str = "fixture-craft-request";
@@ -132,10 +132,14 @@ mod dom {
         current: Box<dyn Fn() -> CraftPanelState>,
         gate: RefCell<RequestGate>,
         displayed: Cell<Option<CraftPanelState>>,
+        retired: Cell<bool>,
     }
 
     impl PanelState {
         fn sync(&self) -> Result<(), JsValue> {
+            if self.retired.get() {
+                return Ok(());
+            }
             let current = (self.current)();
             let view = if self.pickup.is_none()
                 && matches!(
@@ -349,10 +353,11 @@ mod dom {
                 current: Box::new(current),
                 gate: RefCell::new(RequestGate::default()),
                 displayed: Cell::new(None),
+                retired: Cell::new(false),
             });
             let observed = state.clone();
             let click = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
-                if !event.is_trusted() {
+                if !event.is_trusted() || observed.retired.get() {
                     return;
                 }
                 let current = (observed.current)();
@@ -377,7 +382,7 @@ mod dom {
             if let Some((button, _)) = panel.state.pickup.as_ref() {
                 let observed = panel.state.clone();
                 let pickup_click = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
-                    if !event.is_trusted() {
+                    if !event.is_trusted() || observed.retired.get() {
                         return;
                     }
                     let current = (observed.current)();
@@ -401,6 +406,30 @@ mod dom {
             panel.sync()?;
             parent.append_child(&panel.state.root)?;
             Ok(panel)
+        }
+
+        /// Make a server-dismissed panel inert before restoring focus. A
+        /// player currently using different controls must keep that focus.
+        pub(crate) fn retire_if_focused(&self, canvas: &HtmlCanvasElement) -> bool {
+            if self.state.retired.replace(true) {
+                return false;
+            }
+            let root = &self.state.root;
+            let owned_focus = root.owner_document().and_then(|document| document.active_element())
+                .is_some_and(|active| root.contains(Some(active.as_ref())));
+            let _ = root.set_attribute("inert", "");
+            let _ = self.state.button.set_attribute("disabled", "");
+            self.state.result.set_text_content(None);
+            if let Some((button, cursor)) = self.state.pickup.as_ref() {
+                let _ = button.set_attribute("disabled", "");
+                cursor.set_text_content(None);
+            }
+            *self.state.gate.borrow_mut() = RequestGate::default();
+            root.remove();
+            if owned_focus && canvas.is_connected() {
+                let _ = canvas.focus();
+            }
+            owned_focus
         }
 
         /// Refresh after authoritative updates, including close/disconnect.
