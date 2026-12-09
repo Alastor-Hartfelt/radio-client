@@ -562,6 +562,66 @@ mod tests {
     }
 
     #[test]
+    fn strict_crafting_table_chunk_and_block_update_are_visible_targetable_full_cubes() {
+        use crate::{
+            block_registry::{full_terrain_material, FullTerrainMaterial::CraftingTable, CRAFTING_TABLE_STATE},
+            block_shapes::{lookup_block_shape, Aabb, ShapeLookup, ShapeMaterial, SolidOcclusion},
+            block_updates::decode_block_update,
+            terrain_cache::TerrainCache,
+            terrain_view::{unverified_raw_state, UNVERIFIED_STATE_TAG},
+            voxel_collision::{move_vertical, VerticalContact, EYE_HEIGHT},
+            voxel_target::target,
+        };
+        let nbt = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(nbt).unwrap().0).unwrap();
+        let column = |section: &[u8]| {
+            let mut data = vec![0; 9];
+            data.push(section.len() as u8);
+            data.extend_from_slice(section);
+            data.extend([0; 7]); // no block entities and empty light
+            data
+        };
+        // Pinned block_behaviour.json has shape 1 for both outline and collision;
+        // the checksum-matched 26.2 client model inherits the full unit cube.
+        let shape = lookup_block_shape(CRAFTING_TABLE_STATE);
+        let ShapeLookup::Solid(shape) = shape else { panic!("known crafting table"); };
+        let unit = Aabb::new([0.; 3], [1.; 3]).unwrap();
+        assert_eq!(shape.material, ShapeMaterial::FullTerrain(CraftingTable));
+        assert_eq!(shape.bounds, unit);
+        assert_eq!(shape.visual_bounds(), unit);
+        assert_eq!(shape.collision_bounds(), Some(unit));
+        assert_eq!(shape.occlusion, SolidOcclusion::FullBlock);
+        assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | CRAFTING_TABLE_STATE), None);
+
+        let mut cache = TerrainCache::new(1).unwrap();
+        let solid = NetworkChunk::decode(
+            &column(&[0x10, 0, 0, 0, 0, 0xbe, 0x29, 0, 0]), layout, 1
+        ).unwrap();
+        assert_eq!(solid.projected.solid_blocks, 4096);
+        assert_eq!(full_terrain_material(solid.world.block(3, 5, 5)), Some(CraftingTable));
+
+        // Independent Block Update vector for [3,5,5], raw state 0xbe 0x29.
+        cache.insert(NetworkChunk::decode(&column(&[0; 8]), layout, 1).unwrap()).unwrap();
+        let change = decode_block_update(&[0, 0, 0, 0xc0, 0, 0, 0x50, 5, 0xbe, 0x29]).unwrap();
+        assert_eq!(change.state_id, CRAFTING_TABLE_STATE);
+        let at = [change.x, change.y, change.z];
+        assert_eq!(at, [3, 5, 5]);
+        assert_eq!(cache.apply_blocks(&[(at, change.state_id)]).unwrap().changed, 1);
+        assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 1);
+        let world = cache.world();
+        assert_eq!(world.block(3, 5, 5), CraftingTable.world_state());
+        let aim = target(world, [3.5, 7., 5.5], [0., -1., 0.], 2.).unwrap();
+        assert_eq!(aim.block, at);
+        assert_eq!(aim.cursor[1], 1.0);
+        let rest = move_vertical(world, [3.5, 7.85, 5.5], -1., |_| true);
+        assert_eq!(rest.contact, VerticalContact::Floor);
+        assert!((rest.eye[1] - (6.0 + EYE_HEIGHT)).abs() < 0.0001);
+        let mesh = crate::scene::network_vertices(world, None, [0, 0], 0, 1).unwrap();
+        assert_eq!(mesh.len(), 36 * 9);
+        assert!(mesh.chunks_exact(9).all(|vertex| vertex[6..9] == [0.88, 0.54, 0.20]));
+    }
+
+    #[test]
     fn strict_soul_sand_stays_raw_and_collides_below_its_full_selection() {
         use crate::{
             block_registry::FullTerrainMaterial,

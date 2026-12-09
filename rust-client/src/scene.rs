@@ -393,6 +393,7 @@ fn network_color(state: u32) -> [f32; 3] {
             DarkOakBark => [0.23, 0.19, 0.15],
             PaleOakBark => [0.53, 0.52, 0.50],
             MangroveBark => [0.35, 0.28, 0.22],
+            CraftingTable => [0.88, 0.54, 0.20],
         };
     }
 

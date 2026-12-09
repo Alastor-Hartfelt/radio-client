@@ -236,6 +236,8 @@ pub const fn is_air(id: u32) -> bool {
 /// registry and below the unverified marker, so even raw granite ID 2
 /// cannot alias the preview's local soil material.
 pub const FULL_TERRAIN_LOCAL_BASE: u32 = 0x7f00;
+/// Pinned 26.2 block report: the crafting table has one state, no properties.
+pub const CRAFTING_TABLE_STATE: u32 = 5_310;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -301,6 +303,7 @@ pub enum FullTerrainMaterial {
     DarkOakBark,
     PaleOakBark,
     MangroveBark,
+    CraftingTable,
 }
 
 impl FullTerrainMaterial {
@@ -309,7 +312,7 @@ impl FullTerrainMaterial {
     }
 }
 
-const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 61] = [
+const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 62] = [
     FullTerrainMaterial::Granite,
     FullTerrainMaterial::Diorite,
     FullTerrainMaterial::Andesite,
@@ -371,6 +374,7 @@ const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 61] = [
     FullTerrainMaterial::DarkOakBark,
     FullTerrainMaterial::PaleOakBark,
     FullTerrainMaterial::MangroveBark,
+    FullTerrainMaterial::CraftingTable,
 ];
 
 const _: () = {
@@ -491,6 +495,7 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
         7_756 => Some(PreviewBlock::FullTerrain(CrackedStoneBricks)),
         7_757 => Some(PreviewBlock::FullTerrain(ChiseledStoneBricks)),
         13_480 => Some(PreviewBlock::FullTerrain(SmoothStone)),
+        CRAFTING_TABLE_STATE => Some(PreviewBlock::FullTerrain(CraftingTable)),
         id if is_valid_state_id(id) => Some(PreviewBlock::Other),
         _ => None,
     }
@@ -663,6 +668,21 @@ mod tests {
             assert_eq!(preview_block(id), Some(appearance));
         }
         assert_eq!(preview_block(32_366), None);
+    }
+
+    #[test]
+    fn crafting_table_has_exactly_one_raw_state_and_one_distinct_world_token() {
+        let table = FullTerrainMaterial::CraftingTable;
+        let typed = Some(PreviewBlock::FullTerrain(table));
+        assert_eq!(CRAFTING_TABLE_STATE, 5310);
+        assert_eq!(
+            (0..BLOCK_STATE_ID_LIMIT).filter(|&raw| preview_block(raw) == typed).collect::<Vec<_>>(),
+            [5310],
+        );
+        assert_eq!(full_terrain_material(table.world_state()), Some(table));
+        assert_eq!(full_terrain_material(CRAFTING_TABLE_STATE), None);
+        assert_eq!(preview_block(table.world_state()), None);
+        assert_eq!(full_terrain_material(0x8000 | CRAFTING_TABLE_STATE), None);
     }
 
     #[test]
