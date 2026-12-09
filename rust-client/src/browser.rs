@@ -1608,6 +1608,9 @@ fn start(
         None
     };
     let touch_input = touch_controls.as_ref().map(TouchControls::handle);
+    let preview_look = readonly_preview_touch
+        .then(|| crate::browser_preview_look::PreviewLook::mount(&canvas))
+        .transpose()?;
     let mut live_mesh_cache = preview.as_mut().and_then(|p| p.mesh_cache.take());
     let mut terrain_mesh_builds = u64::from(live_mesh_cache.is_some());
     let mut last_reported_remesh = None;
