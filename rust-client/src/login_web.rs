@@ -6,7 +6,7 @@ use std::{
 
 use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
-use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
+use web_sys::{AbortSignal, BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
     browser::{self, ActionTarget, FixtureAction, LiveFixtureHandle, LiveGpuHooks, LiveTerrain},
@@ -55,6 +55,7 @@ const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
 const OBSERVATION_EXCHANGE_LIMIT: usize = 64 * 1024 * 1024;
 const OBSERVATION_JOIN_GRACE_MS: i32 = 15_000;
 const OBSERVATION_COMPLETE: &str = "Synthetic read-only Wisp observation completed";
+const COMBINED_WEBGPU_ABORTED: &str = "combined WebGPU fixture aborted";
 const DIRECT_COMBINED: &str = "Synthetic direct EaglerX combined local play completed";
 const DIRECT_SUSTAINED: &str = "Synthetic direct EaglerX interactive session completed";
 const SUSTAINED: &str = "Synthetic interactive session completed";
@@ -257,6 +258,20 @@ impl Engine {
     }
 }
 
+struct ProbeAbort {
+    signal: AbortSignal,
+    callback: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for ProbeAbort {
+    fn drop(&mut self) {
+        let _ = self.signal.remove_event_listener_with_callback(
+            "abort",
+            self.callback.as_ref().unchecked_ref(),
+        );
+    }
+}
+
 struct Probe {
     transport: Transport,
     test_spawn: bool,
@@ -266,6 +281,7 @@ struct Probe {
     socket: WebSocket,
     window: Window,
     timer: Option<i32>,
+    abort: Option<ProbeAbort>,
     received: usize,
     observation_minimum_ms: Option<i32>,
     opened: bool,
@@ -281,6 +297,7 @@ impl Probe {
             return;
         }
         self.done = true;
+        self.abort.take();
         // Unhook only this probe's socket and timer before retiring its UI.
         // Handlers from a later probe are installed on a different socket.
         if let Some(timer) = self.timer.take() {
@@ -1722,7 +1739,7 @@ pub fn probe_eagler_local_craft_pickup(url: &str, username: &str) -> Result<Prom
 /// Start the strict combined fixture from its exact same-origin loopback page.
 #[wasm_bindgen]
 pub fn probe_eagler_local_combined_play() -> Result<Promise, JsValue> {
-    local_combined_play(None)
+    local_combined_play(None, None)
 }
 
 /// Use the packaged WebGPU renderer on the exact same combined fixture route.
@@ -1731,14 +1748,18 @@ pub fn probe_eagler_local_combined_play() -> Result<Promise, JsValue> {
 pub fn probe_eagler_local_combined_play_webgpu(
     draw: Function,
     replace_mesh: Function,
+    signal: AbortSignal,
 ) -> Result<Promise, JsValue> {
-    local_combined_play(Some(LiveGpuHooks {
-        draw,
-        upload: replace_mesh,
-    }))
+    local_combined_play(
+        Some(LiveGpuHooks { draw, upload: replace_mesh }),
+        Some(signal),
+    )
 }
 
-fn local_combined_play(gpu: Option<LiveGpuHooks>) -> Result<Promise, JsValue> {
+fn local_combined_play(
+    gpu: Option<LiveGpuHooks>,
+    abort_signal: Option<AbortSignal>,
+) -> Result<Promise, JsValue> {
     let invalid = || JsValue::from_str("combined play requires the exact loopback fixture page");
     let window = web_sys::window().ok_or_else(invalid)?;
     let location = Reflect::get(window.as_ref(), &JsValue::from_str("location"))
@@ -1751,6 +1772,7 @@ fn local_combined_play(gpu: Option<LiveGpuHooks>) -> Result<Promise, JsValue> {
         "Radio",
         DirectFixtureOptions {
             gpu,
+            abort_signal,
             combined_play: true,
             system_chat_probe: true,
             readonly_inventory_probe: true,
@@ -1891,6 +1913,7 @@ pub fn probe_eagler_local_placeholder_terrain(
 #[derive(Default)]
 struct DirectFixtureOptions {
     gpu: Option<LiveGpuHooks>,
+    abort_signal: Option<AbortSignal>,
     inventory_probe: bool,
     jump_probe: bool,
     touch_probe: bool,
@@ -1985,6 +2008,9 @@ fn local_direct_live(
     }
     live.projection_policy = options.projection_policy;
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("browser window required"))?;
+    if options.abort_signal.as_ref().is_some_and(AbortSignal::aborted) {
+        return Err(JsValue::from_str(COMBINED_WEBGPU_ABORTED));
+    }
     let socket = WebSocket::new(url)?;
     socket.set_binary_type(BinaryType::Arraybuffer);
     start_probe(
@@ -1997,6 +2023,7 @@ fn local_direct_live(
         true,
         true,
         None,
+        options.abort_signal,
     )
 }
 
@@ -2059,6 +2086,7 @@ fn local_login_impl(
         test_spawn,
         test_terrain,
         observation,
+        None,
     )
 }
 
@@ -2072,6 +2100,7 @@ fn start_probe(
     test_spawn: bool,
     test_terrain: bool,
     observation: Option<(Object, i32)>,
+    abort_signal: Option<AbortSignal>,
 ) -> Result<Promise, JsValue> {
     let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
@@ -2093,6 +2122,7 @@ fn start_probe(
             socket: socket.clone(),
             window: window.clone(),
             timer: None,
+            abort: None,
             received: 0,
             observation_minimum_ms,
             opened: false,
@@ -2101,6 +2131,35 @@ fn start_probe(
             resolve,
             reject,
         }));
+
+        if let Some(signal) = abort_signal.as_ref() {
+            let weak = Rc::downgrade(&probe);
+            let signal_for_event = signal.clone();
+            let window = window.clone();
+            let callback = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+                if !signal_for_event.aborted() {
+                    return;
+                }
+                // Device loss can be reported from within a renderer callback.
+                // Retire only after that call releases any active Rust borrows.
+                let weak = weak.clone();
+                let settle = Closure::once_into_js(move || {
+                    if let Some(probe) = weak.upgrade() {
+                        probe.borrow_mut().settle(Err(JsValue::from_str(COMBINED_WEBGPU_ABORTED)));
+                    }
+                });
+                window.queue_microtask(settle.unchecked_ref());
+            });
+            if signal.add_event_listener_with_callback("abort", callback.as_ref().unchecked_ref()).is_err() {
+                probe.borrow_mut().settle(Err(JsValue::from_str("could not register combined WebGPU abort")));
+                return;
+            }
+            probe.borrow_mut().abort = Some(ProbeAbort { signal: signal.clone(), callback });
+            if signal.aborted() {
+                probe.borrow_mut().settle(Err(JsValue::from_str(COMBINED_WEBGPU_ABORTED)));
+                return;
+            }
+        }
 
         if let Some((output, _)) = observation.as_ref() {
             let weak = Rc::downgrade(&probe);
