@@ -621,6 +621,49 @@ mod tests {
         assert!(mesh.chunks_exact(9).all(|vertex| vertex[6..9] == [0.88, 0.54, 0.20]));
     }
 
+
+    #[test]
+    fn strict_oak_door_preserves_exact_raw_chunk_and_section_update_states() {
+        use crate::{block_updates::decode_section_blocks_update, terrain_cache::TerrainCache};
+        let nbt = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(nbt).unwrap().0).unwrap();
+        let column = |section: &[u8]| {
+            let mut data = vec![0; 9];
+            data.push(section.len() as u8);
+            data.extend_from_slice(section);
+            data.extend([0; 7]);
+            data
+        };
+        // Width-zero stock block-state containers are exactly state VarInt plus
+        // the width-zero biome container. Each exact door ID must survive strict
+        // network projection rather than alias to a cube or inferred material.
+        for (raw, encoded) in [
+            (5658, [0x9a, 0x2c]), (5666, [0xa2, 0x2c]),
+            (5656, [0x98, 0x2c]), (5664, [0xa0, 0x2c]),
+        ] {
+            let section = [0x10, 0, 0, 0, 0, encoded[0], encoded[1], 0, 0];
+            let chunk = NetworkChunk::decode(&column(&section), layout, 1).unwrap();
+            assert_eq!(chunk.projected.solid_blocks, 4096);
+            assert_eq!(chunk.world.block(8, 2, 8), raw);
+            assert_eq!(chunk.world.block(8, 3, 8), raw);
+        }
+        let mut cache = TerrainCache::new(1).unwrap();
+        cache.insert(NetworkChunk::decode(&column(&[0; 8]), layout, 1).unwrap()).unwrap();
+        // Section position (0,0,0), two VarLongs containing block state and
+        // local [8,2,8]/[8,3,8]. Closed, open, then closed on the same column.
+        let closed = &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0x82, 0xd1, 0x88, 0x0b, 0x83, 0xd1, 0x86, 0x0b];
+        let opened = &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0x82, 0x91, 0x88, 0x0b, 0x83, 0x91, 0x86, 0x0b];
+        for (wire, expected) in [(closed, [5666, 5658]), (opened, [5664, 5656]), (closed, [5666, 5658])] {
+            let blocks = decode_section_blocks_update(wire).unwrap();
+            let batch: Vec<_> = blocks.iter().map(|b| ([b.x, b.y, b.z], b.state_id)).collect();
+            assert_eq!(batch, [([8, 2, 8], expected[0]), ([8, 3, 8], expected[1])]);
+            assert_eq!(cache.apply_blocks(&batch).unwrap().changed, 2);
+            assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 2);
+            assert_eq!(cache.world().block(8, 2, 8), expected[0]);
+            assert_eq!(cache.world().block(8, 3, 8), expected[1]);
+        }
+    }
+
     #[test]
     fn strict_soul_sand_stays_raw_and_collides_below_its_full_selection() {
         use crate::{

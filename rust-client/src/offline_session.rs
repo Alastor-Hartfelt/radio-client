@@ -2761,6 +2761,50 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn fixture_oak_door_section_updates_commit_complete_pairs_without_outbound_actions() {
+        let mut state = respawn_test_session();
+        let baseline = state.position_revision();
+        assert!(state.take_scene_updates().is_empty());
+        let closed = &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0x82, 0xd1, 0x88, 0x0b, 0x83, 0xd1, 0x86, 0x0b];
+        let opened = &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0x82, 0x91, 0x88, 0x0b, 0x83, 0x91, 0x86, 0x0b];
+        for (wire, expected) in [(closed, [5666, 5658]), (opened, [5664, 5656]), (closed, [5666, 5658])] {
+            assert!(state.step_direct_packet(Packet { id: 0, payload: vec![] }).unwrap().is_empty());
+            assert!(state.step_direct_packet(Packet { id: 0x54, payload: wire.to_vec() }).unwrap().is_empty());
+            assert!(state.take_scene_updates().is_empty(), "no half or whole pair before bundle close");
+            assert!(state.step_direct_packet(Packet { id: 0, payload: vec![] }).unwrap().is_empty());
+            let updates = state.take_scene_updates();
+            assert!(matches!(&updates[..], [SceneUpdate::Blocks(changes)] if changes == &[
+                BlockMutation { x: 8, y: 2, z: 8, state_id: expected[0] },
+                BlockMutation { x: 8, y: 3, z: 8, state_id: expected[1] },
+            ]));
+            assert_eq!(state.position_revision(), baseline);
+        }
+        let counter = [0, 0, 0, 0, 0x10, 0x20, 0x30, 0x40];
+        assert_eq!(
+            state.step_direct_packet(Packet { id: 0x2c, payload: counter.to_vec() }).unwrap(),
+            [9, 0x1c, 0, 0, 0, 0, 0x10, 0x20, 0x30, 0x40],
+        );
+        let movement = state.encode_and_record_movement(Movement {
+            change: MovementChange::Position([8.25, 64.0, -2.0]),
+            on_ground: true,
+            horizontal_collision: false,
+        }).unwrap();
+        let (body, consumed) = decode_uncompressed_frame(&movement).unwrap();
+        assert_eq!(consumed, movement.len());
+        assert_eq!(body[0], 0x1e);
+        assert_eq!(body[25], 1);
+
+        // Truncate only the second half of an otherwise plausible opened pair.
+        // The section packet is invalid and must not enqueue its first change.
+        assert_eq!(
+            state.step_direct_packet(Packet { id: 0x54, payload: opened[..opened.len() - 1].to_vec() }),
+            Err(SessionError::BlockUpdate(block_updates::BlockUpdateError::Truncated)),
+        );
+        assert!(state.take_scene_updates().is_empty());
+    }
+
     fn respawn_test_teleport(flags: u32) -> Vec<u8> {
         let mut body = vec![0xac, 2]; // absolute teleport ID 300
         for value in [8.25f64, 64.0, -2.25, 0.25, 0.0, -0.25] {
