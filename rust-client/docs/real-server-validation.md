@@ -875,3 +875,30 @@ one owned socket retire in each case, no automatic retry, and a
 new WebGL2 session only after another trusted Join. A late callback
 from the retired renderer cannot affect that session. These are
 injected failures, not measurements of a physical GPU.
+
+## One trusted desktop jump in ordinary Local Preview
+
+On the exact Local Preview page, focused desktop keyboard input can
+request a single jump only when the canvas has a current render,
+valid ground support, and a fine hover pointer without touch or a
+coarse pointer. Untrusted, modified, repeat-only, and off-canvas
+Space do not request a jump. Midair requests cannot queue the next
+jump. Focus or authority loss and Leave discard old input. Visible
+physics outside the focused session is not proof of a transmitted
+landing. Other observer pages and touch input are unchanged.
+
+The owned native Direct-to-protocol-776 server saw one stationary
+jump from a grounded baseline. Rust and Chromium rendered it; the
+server saw six rising and five descending samples, a feet height
+near 2.252 blocks at the peak, and a return to a grounded y≈1.
+Holding Space and sending a genuine browser repeat did not launch
+a second jump. A fresh W press then moved on the ground. Signed
+heartbeats matched before and after, and the backend independently
+verified player inventory, cursor, and all 98,304 expected terrain
+cells. No gameplay writes other than motion were sent.
+
+The normal trusted Leave closed only the browser-to-adapter leg
+cleanly. That is not an upstream clean-close guarantee. Portable
+Chromium also tests quick taps, repeat rejection, off-canvas input,
+touch emulation, and contradictory pointer capabilities; none of
+those tests establishes broad server or device compatibility.
