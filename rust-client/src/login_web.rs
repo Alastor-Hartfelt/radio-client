@@ -2531,6 +2531,7 @@ pub fn probe_eagler_local_preview() -> Result<Object, JsValue> {
     let output = Object::new();
     let done = local_direct_live_impl(&target, "RadioFixture", DirectFixtureOptions {
         jump_probe: true, // Grounded movement; separate trusted WASD gate disables Space.
+        system_chat_probe: true, // Literal native server notices, never a composer or player chat.
         ..Default::default()
     }, None, Some(output.clone()))?;
     Reflect::set(&output, &JsValue::from_str("done"), &done)?;
