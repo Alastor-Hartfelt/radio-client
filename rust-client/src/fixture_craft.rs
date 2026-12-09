@@ -1,9 +1,11 @@
-//! Single verified loopback crafting-table recipe fill. A result available
-//! in slot zero is not an item crafted, picked up or delivered to storage.
+//! Single verified loopback crafting-table recipe fill and result pickup.
+//! Slot zero availability is not pickup, and a confirmed pickup only proves
+//! server-authoritative cursor contents, not delivery to storage.
 //! RecipeDisplayId is session-local; 7 is a synthetic peer agreement only.
 
 use crate::{
     client_inventory::MAX_CONTAINER_REVISION,
+    container_click::{self, ContainerClickError},
     crafting_wire::{self, CraftingWireError, OpenScreen, CRAFTING_TABLE_MENU_ID},
     inventory_wire::{InventoryPacket, ItemStack, MAX_STACK_COUNT},
 };
@@ -34,6 +36,8 @@ pub enum FixtureCraftStatus {
     Ready,
     FillPending,
     OutputAvailable,
+    PickupPending,
+    PickupConfirmed,
     NotConfirmed,
     Closed,
     Disconnected,
@@ -51,6 +55,8 @@ pub enum FixtureCraftError {
     StaleRevision { current: i32, received: i32 },
     NotReady,
     AlreadyRequested,
+    PickupAlreadyRequested,
+    Click(ContainerClickError),
     Wire(CraftingWireError),
 }
 
@@ -68,12 +74,19 @@ struct Request {
     stored_logs: u32,
 }
 
+struct PickupRequest {
+    before: CraftSnapshot,
+    input_slot: u8,
+    output: ItemStack,
+}
+
 #[derive(Default)]
 pub struct FixtureCraft {
     status: FixtureCraftStatus,
     latest_revision: Option<i32>,
     snapshot: Option<CraftSnapshot>,
     submitted: Option<Request>,
+    pickup: Option<PickupRequest>,
 }
 
 impl FixtureCraft {
@@ -92,6 +105,15 @@ impl FixtureCraft {
             self.snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.slots[RESULT])
+        } else {
+            None
+        }
+    }
+
+    /// Cursor stack visible in a full snapshot that confirms the fixture pickup.
+    pub fn pickup_cursor(&self) -> Option<ItemStack> {
+        if self.status == FixtureCraftStatus::PickupConfirmed {
+            self.snapshot.as_ref().and_then(|snapshot| snapshot.carried)
         } else {
             None
         }
@@ -142,6 +164,8 @@ impl FixtureCraft {
                 | Status::Ready
                 | Status::FillPending
                 | Status::OutputAvailable
+                | Status::PickupPending
+                | Status::PickupConfirmed
         ) {
             return Ok(false);
         }
@@ -215,6 +239,26 @@ impl FixtureCraft {
         for stack in slots.iter().copied().chain([carried]) {
             checked_stack(stack)?;
         }
+        if let Some(pickup) = &self.pickup {
+            if revision == pickup.before.revision {
+                return Ok(false);
+            }
+            checked_revision(Some(pickup.before.revision), revision)?;
+            let snapshot = CraftSnapshot {
+                container_id: FIXTURE_CRAFT_CONTAINER_ID,
+                revision,
+                slots,
+                carried,
+            };
+            self.latest_revision = Some(revision);
+            self.status = if pickup_verified(&snapshot, pickup) {
+                Status::PickupConfirmed
+            } else {
+                Status::NotConfirmed
+            };
+            self.snapshot = Some(snapshot);
+            return Ok(true);
+        }
         if self
             .submitted
             .is_some_and(|request| revision == request.revision)
@@ -247,7 +291,9 @@ impl FixtureCraft {
 
     fn withdraw_snapshot(&mut self) {
         self.snapshot = None;
-        self.status = if self.submitted.is_some() {
+        self.status = if self.pickup.is_some() {
+            FixtureCraftStatus::PickupPending
+        } else if self.submitted.is_some() {
             FixtureCraftStatus::FillPending
         } else {
             FixtureCraftStatus::WaitingForSnapshot
@@ -277,11 +323,67 @@ impl FixtureCraft {
         Ok(packet)
     }
 
+    /// Check without spending the one-shot pickup or predicting any state.
+    pub fn check_pickup(&self) -> Result<(), FixtureCraftError> {
+        self.pickup_preflight().map(|_| ())
+    }
+
+    fn pickup_preflight(&self) -> Result<(&CraftSnapshot, u8, ItemStack), FixtureCraftError> {
+        if self.pickup.is_some() {
+            return Err(FixtureCraftError::PickupAlreadyRequested);
+        }
+        if self.status != FixtureCraftStatus::OutputAvailable {
+            return Err(FixtureCraftError::NotReady);
+        }
+        let before = self.snapshot.as_ref().ok_or(FixtureCraftError::NotReady)?;
+        let fill = self.submitted.ok_or(FixtureCraftError::NotReady)?;
+        if before.container_id != FIXTURE_CRAFT_CONTAINER_ID
+            || self.latest_revision != Some(before.revision)
+            || !output_verified(before, fill)
+        {
+            return Err(FixtureCraftError::NotReady);
+        }
+        let input_slot = GRID
+            .clone()
+            .find(|&slot| before.slots[slot].is_some())
+            .ok_or(FixtureCraftError::NotReady)? as u8;
+        let output = before.slots[RESULT].ok_or(FixtureCraftError::NotReady)?;
+        Ok((before, input_slot, output))
+    }
+
+    /// Prepare exactly one primary click of result slot zero. Predictions are
+    /// wire fields only: never overwrite slots or cursor locally. The caller
+    /// should invalidate if it cannot send, and must not retry automatically.
+    ///
+    /// Vanilla can send only corrective slot/cursor deltas or no update when
+    /// predictions match. Neither confirms this fixture pickup. Do not force
+    /// a full resync with a stale revision or deliberately inaccurate hashes.
+    pub fn prepare_pickup(&mut self) -> Result<(i32, Vec<u8>), FixtureCraftError> {
+        let (before, input_slot, output) = self.pickup_preflight()?;
+        let packet = container_click::encode_single_input_result_pickup(
+            before.container_id,
+            before.revision,
+            input_slot,
+            output,
+        )
+        .map_err(FixtureCraftError::Click)?;
+        self.pickup = Some(PickupRequest {
+            before: before.clone(),
+            input_slot,
+            output,
+        });
+        self.status = FixtureCraftStatus::PickupPending;
+        Ok(packet)
+    }
+
     /// A ghost display is not output; the bounded peer may report rejection
     /// this way. No decoding of general recipe catalogs is needed here.
     pub fn observe_ghost(&mut self, container_id: i32) {
         if container_id == FIXTURE_CRAFT_CONTAINER_ID
-            && self.status == FixtureCraftStatus::FillPending
+            && matches!(
+                self.status,
+                FixtureCraftStatus::FillPending | FixtureCraftStatus::PickupPending
+            )
         {
             self.invalidate();
         }
@@ -373,6 +475,18 @@ fn output_verified(snapshot: &CraftSnapshot, request: Request) -> bool {
         && stored_logs(snapshot) + 1 == request.stored_logs
 }
 
+fn pickup_verified(snapshot: &CraftSnapshot, pickup: &PickupRequest) -> bool {
+    snapshot.container_id == pickup.before.container_id
+        && snapshot.carried == Some(pickup.output)
+        && snapshot.slots.iter().enumerate().all(|(index, slot)| {
+            if index == RESULT || index == usize::from(pickup.input_slot) {
+                slot.is_none()
+            } else {
+                *slot == pickup.before.slots[index]
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +535,167 @@ mod tests {
         );
         assert_eq!(fixture.status(), FixtureCraftStatus::Ready);
         fixture
+    }
+
+    fn with_output() -> FixtureCraft {
+        let mut fixture = ready(1);
+        fixture.prepare_fill().unwrap();
+        fixture.observe_inventory(&contents(2, true)).unwrap();
+        assert_eq!(fixture.check_pickup(), Ok(()));
+        fixture
+    }
+
+    fn pickup_contents(revision: i32) -> InventoryPacket {
+        let mut snapshot = contents(revision, true);
+        if let InventoryPacket::Content { slots, carried, .. } = &mut snapshot {
+            slots[0] = None;
+            slots[5] = None;
+            *carried = PLANKS;
+        }
+        snapshot
+    }
+
+    #[test]
+    fn silence_and_matching_partial_pickup_updates_are_not_confirmation_or_rejection() {
+        for cursor_first in [false, true] {
+            let mut fixture = with_output();
+            let before = fixture.snapshot().unwrap().clone();
+            assert_eq!(
+                fixture.prepare_pickup(),
+                Ok((
+                    0x12,
+                    vec![2, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 5, 0, 1, 63, 4, 0, 0]
+                ))
+            );
+            assert_eq!(fixture.snapshot(), Some(&before));
+            assert_eq!(fixture.status(), FixtureCraftStatus::PickupPending);
+            assert_eq!(fixture.pickup_cursor(), None);
+            assert_eq!(
+                fixture.prepare_pickup(),
+                Err(FixtureCraftError::PickupAlreadyRequested)
+            );
+            assert_eq!(fixture.observe_inventory(&pickup_contents(2)), Ok(false));
+            let cleared = |slot| InventoryPacket::Slot {
+                container_id: 2,
+                state_id: 3,
+                slot,
+                stack: None,
+            };
+            if cursor_first {
+                fixture
+                    .observe_inventory(&InventoryPacket::Cursor(PLANKS))
+                    .unwrap();
+            }
+            fixture.observe_inventory(&cleared(0)).unwrap();
+            fixture.observe_inventory(&cleared(5)).unwrap();
+            if !cursor_first {
+                fixture
+                    .observe_inventory(&InventoryPacket::Cursor(PLANKS))
+                    .unwrap();
+            }
+            assert_eq!(fixture.status(), FixtureCraftStatus::PickupPending);
+            assert_eq!(fixture.pickup_cursor(), None);
+            assert_eq!(fixture.snapshot(), None);
+            assert_eq!(fixture.observe_inventory(&pickup_contents(3)), Ok(true));
+            assert_eq!(fixture.status(), FixtureCraftStatus::PickupConfirmed);
+            assert_eq!(fixture.pickup_cursor(), PLANKS);
+            assert_eq!(fixture.output(), None);
+        }
+    }
+
+    #[test]
+    fn pickup_requires_exact_new_cursor_grid_and_unchanged_player_storage() {
+        for mismatch in 0..5 {
+            let mut fixture = with_output();
+            fixture.prepare_pickup().unwrap();
+            let mut after = pickup_contents(3);
+            if let InventoryPacket::Content { slots, carried, .. } = &mut after {
+                match mismatch {
+                    0 => *carried = None,
+                    1 => {
+                        *carried = Some(ItemStack {
+                            item_id: OAK_LOG_ID,
+                            count: 4,
+                        })
+                    }
+                    2 => slots[5] = LOG,
+                    3 => slots[0] = PLANKS,
+                    4 => slots[10] = None,
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(fixture.observe_inventory(&after), Ok(true));
+            assert_eq!(fixture.status(), FixtureCraftStatus::NotConfirmed);
+            assert_eq!(fixture.pickup_cursor(), None);
+        }
+        let mut fixture = ready(0x7ffe);
+        fixture.prepare_fill().unwrap();
+        fixture.observe_inventory(&contents(0x7fff, true)).unwrap();
+        fixture.prepare_pickup().unwrap();
+        assert_eq!(
+            fixture.observe_inventory(&pickup_contents(0x7ffe)),
+            Err(FixtureCraftError::StaleRevision {
+                current: 0x7fff,
+                received: 0x7ffe
+            })
+        );
+        assert_eq!(fixture.status(), FixtureCraftStatus::PickupPending);
+        fixture.observe_inventory(&pickup_contents(0)).unwrap();
+        assert_eq!(fixture.pickup_cursor(), PLANKS);
+    }
+
+    #[test]
+    fn pickup_cannot_use_stale_cursor_or_survive_window_close_or_replacement() {
+        let mut fixture = with_output();
+        fixture
+            .observe_inventory(&InventoryPacket::Cursor(LOG))
+            .unwrap();
+        assert_eq!(fixture.prepare_pickup(), Err(FixtureCraftError::NotReady));
+        let mut occupied = contents(3, true);
+        if let InventoryPacket::Content { carried, .. } = &mut occupied {
+            *carried = LOG;
+        }
+        fixture.observe_inventory(&occupied).unwrap();
+        assert_eq!(fixture.prepare_pickup(), Err(FixtureCraftError::NotReady));
+
+        for shutdown in 0..5 {
+            let mut fixture = with_output();
+            fixture.prepare_pickup().unwrap();
+            match shutdown {
+                0 => fixture.observe_close(2),
+                1 => fixture.disconnect(),
+                2 => {
+                    let open = decode_open_screen(b"\x03\x0c\x08\x00\x01X").unwrap();
+                    assert_eq!(
+                        fixture.observe_open(&open),
+                        Err(FixtureCraftError::UnexpectedScreen)
+                    );
+                }
+                3 => {
+                    let mut wrong_window = pickup_contents(3);
+                    if let InventoryPacket::Content { container_id, .. } = &mut wrong_window {
+                        *container_id = 3;
+                    }
+                    assert_eq!(
+                        fixture.observe_inventory(&wrong_window),
+                        Err(FixtureCraftError::ForeignContainer(3))
+                    );
+                }
+                4 => {
+                    // A caller's timeout or uncertain write terminates
+                    // observation, not the history of an unproven action.
+                    fixture.invalidate();
+                    assert_eq!(fixture.status(), FixtureCraftStatus::NotConfirmed);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(fixture.observe_inventory(&pickup_contents(4)), Ok(false));
+            assert_eq!(fixture.pickup_cursor(), None);
+            assert_eq!(
+                fixture.prepare_pickup(),
+                Err(FixtureCraftError::PickupAlreadyRequested)
+            );
+        }
     }
 
     #[test]

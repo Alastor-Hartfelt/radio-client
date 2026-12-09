@@ -409,6 +409,26 @@ impl OfflineSession {
         }
     }
 
+    /// Native/test-only hook for the explicitly armed crafting table.
+    /// Browser transports do not call this. The pickup remains unconfirmed
+    /// until a newer authoritative fixture snapshot; never force a resync.
+    pub fn pickup_fixture_craft_output(&mut self) -> Result<Vec<u8>, SessionError> {
+        if self.phase != Phase::Play {
+            return Err(SessionError::WrongPhase);
+        }
+        let (id, payload) = self
+            .fixture_craft
+            .prepare_pickup()
+            .map_err(SessionError::FixtureCraft)?;
+        match self.framing.encode(id, &payload) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                self.fixture_craft.invalidate();
+                Err(SessionError::Framing(error))
+            }
+        }
+    }
+
     /// Arm a controlled loopback fixture whose active window is known to be
     /// the player menu. Never called implicitly by login or a menu-0 packet.
     /// Call after initial spawn and before the fixture's full menu snapshot.
@@ -1339,7 +1359,10 @@ mod tests {
     }
 
     fn swap_fixture_session() -> OfflineSession {
-        let mut state = begin();
+        spawned_fixture_session(begin())
+    }
+
+    fn spawned_fixture_session(mut state: OfflineSession) -> OfflineSession {
         let wire = FrameCodec::new();
         state.step(&login_finished()).unwrap();
         let dimension = b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
@@ -1363,6 +1386,86 @@ mod tests {
     fn feed_swap_fixture(state: &mut OfflineSession, id: i32, fields: &[u8]) -> Step {
         let frame = FrameCodec::new().encode(id, fields).unwrap();
         state.step(&frame).unwrap()
+    }
+
+    #[test]
+    fn bounded_crafting_pickup_framing_and_full_snapshot_proof() {
+        let mut state = OfflineSession::default();
+        assert_eq!(
+            state.pickup_fixture_craft_output(),
+            Err(SessionError::WrongPhase)
+        );
+        let mut ordinary = swap_fixture_session();
+        assert_eq!(
+            ordinary.pickup_fixture_craft_output(),
+            Err(SessionError::FixtureCraft(FixtureCraftError::NotReady))
+        );
+        state.arm_fixture_craft().unwrap();
+        state.begin("127.0.0.1", 25565, "Radio", PROFILE).unwrap();
+        let mut state = spawned_fixture_session(state);
+        feed_swap_fixture(&mut state, 0x3b, b"\x02\x0c\x08\x00\x05Craft");
+        assert_eq!(
+            state.swap_fixture_hotbar(9, 8),
+            Err(SessionError::FixtureMenuUnsafe)
+        );
+        let contents = |revision: u8, filled: bool, picked: bool| {
+            let mut fields = vec![2, revision, 46];
+            for slot in 0..46 {
+                match slot {
+                    0 if filled => fields.extend([4, 63, 0, 0]),
+                    5 if filled => fields.extend([1, 0xa1, 1, 0, 0]),
+                    10 => fields.extend([if filled || picked { 1 } else { 2 }, 0xa1, 1, 0, 0]),
+                    _ => fields.push(0),
+                }
+            }
+            if picked {
+                fields.extend([4, 63, 0, 0]);
+            } else {
+                fields.push(0);
+            }
+            fields
+        };
+        feed_swap_fixture(&mut state, 0x12, &contents(1, false, false));
+        assert_eq!(state.fill_fixture_recipe(), Ok(vec![4, 0x27, 2, 7, 0]));
+        feed_swap_fixture(&mut state, 0x12, &contents(2, true, false));
+        let pickup = state.pickup_fixture_craft_output().unwrap();
+        assert_eq!(
+            pickup,
+            [19, 0x12, 2, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 5, 0, 1, 63, 4, 0, 0]
+        );
+        assert_eq!(
+            state.fixture_craft().status(),
+            FixtureCraftStatus::PickupPending
+        );
+        assert_eq!(state.fixture_craft().pickup_cursor(), None);
+        feed_swap_fixture(&mut state, 0x14, &[2, 3, 0, 5, 0]);
+        feed_swap_fixture(&mut state, 0x60, &[4, 63, 0, 0]);
+        assert_eq!(
+            state.fixture_craft().status(),
+            FixtureCraftStatus::PickupPending
+        );
+        assert_eq!(state.fixture_craft().pickup_cursor(), None);
+        feed_swap_fixture(&mut state, 0x12, &contents(3, false, true));
+        assert_eq!(
+            state.fixture_craft().status(),
+            FixtureCraftStatus::PickupConfirmed
+        );
+        assert_eq!(
+            state.fixture_craft().pickup_cursor(),
+            Some(ItemStack {
+                item_id: 63,
+                count: 4
+            })
+        );
+        assert_eq!(
+            state.pickup_fixture_craft_output(),
+            Err(SessionError::FixtureCraft(
+                FixtureCraftError::PickupAlreadyRequested
+            ))
+        );
+        feed_swap_fixture(&mut state, 0x11, &[2]);
+        assert_eq!(state.fixture_craft().status(), FixtureCraftStatus::Closed);
+        assert_eq!(state.fixture_craft().pickup_cursor(), None);
     }
 
     /// Independent snapshot vectors with one source slot and an optional
