@@ -369,7 +369,9 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
         try {
           const deadline = performance.now() + WALL_HOLD_MS;
           while (!wire.counts.anomaly && wire.counts.teleports === corrections && performance.now() < deadline) {
-            if (wire.counts.horizontalCollisions > before && await canvas.getAttribute('data-collision') === 'blocked') {
+            const remaining = Math.max(1, Math.min(150, Math.ceil(deadline - performance.now())));
+            if (wire.counts.horizontalCollisions > before &&
+                await canvas.getAttribute('data-collision', { timeout: remaining }) === 'blocked') {
               wallCollision = { horizontalCollisionReports: wire.counts.horizontalCollisions - before };
               break;
             }

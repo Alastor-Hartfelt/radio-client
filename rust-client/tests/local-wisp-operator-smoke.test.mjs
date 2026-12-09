@@ -211,8 +211,14 @@ test('explicit read-only wall probe confirms horizontal blocking on both synthet
       const first = peer.movement[0];
       const hit = peer.movement.find(({ collided }) => collided);
       assert.ok(first.z > 9, 'first move precedes the controlled stone wall');
-      assert.ok(hit && Math.abs(hit.z - 8.3) < 0.015, 'synthetic wall must stop real incoming wire feet at its face');
-      assert.ok(peer.movement.every(({ z }) => z >= 8.29), 'no reported position crossed the wall');
+      // Wall face z=8 and avatar radius=.30. The Wisp preview rejects a
+      // penetrant integration substep (max .20), rather than snapping to contact.
+      const contact = 8 + 0.30;
+      const substep = 0.20;
+      assert.ok(hit && hit.z >= contact - 0.001 && hit.z <= contact + substep + 0.001,
+        'blocked feet must stay outside the wall and within one bounded integration step');
+      assert.ok(peer.movement.every(({ z }) => z >= contact - 0.001), 'no reported position crossed the wall');
+      assert.ok(Math.abs(peer.movement.at(-1).z - hit.z) < 0.001, 'release leaves the same supported blocked position');
       const result = report.observations[i];
       assert.ok(result.wallCollision.horizontalCollisionReports >= 1 && result.voluntaryClose);
       assert.deepEqual(peer.actions, []);
