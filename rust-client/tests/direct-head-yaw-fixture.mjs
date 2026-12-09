@@ -275,6 +275,20 @@ try {
   assert.equal(Number(await canvas.getAttribute('data-vertices')), occupiedVertices - 2 * 7 * 36);
   assert.deepEqual((await uploads()).slice(emptyStart), [], 'removing the whole suffix only changes the draw count');
 
+  // Restore one proxy, which still fits the original allocation. Its half
+  // must become visible without resurrecting the removed control actor.
+  const regrowStart = (await uploads()).length;
+  await barrier(spawn(target, targetX, 0x77));
+  await until(async () => {
+    if (Number(await canvas.getAttribute('data-entities')) !== 1) return false;
+    const colors = pinkMasks(await image());
+    return colors.left.length > 200 && !colors.right.length;
+  }, 'regrown suffix displays only the current actor');
+  assert.equal(Number(await canvas.getAttribute('data-vertices')), occupiedVertices - 7 * 36);
+  assert.deepEqual((await uploads()).slice(regrowStart), [
+    { kind: 'suffix', offset: prefixBytes, bytes: suffixBytes / 2 },
+  ], 'regrowing within the retained buffer must upload just one current proxy');
+
   await canvas.focus();
   await page.keyboard.down('w');
   try { await until(() => peer.movement.length, 'game movement still uses the normal active canvas'); }
