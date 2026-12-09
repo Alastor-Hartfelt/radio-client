@@ -10,11 +10,15 @@ import { expectedDirectPlayTrace } from './direct-play-peer.mjs';
 import {
   createPlayMetadataPeer, expectedMetadata, playMetadataPath, malformedMetadataPath, playMetadataUsername,
 } from './play-metadata-peer.mjs';
+import {
+  createPresentationPeer, presentationFrames, presentationPath, presentationRoutes, presentationText,
+} from './play-presentation-peer.mjs';
 
 const host = '127.0.0.1';
 const js = '/pkg/radio_rust_web.js';
 const wasm = '/pkg/radio_rust_web_bg.wasm';
-const routes = [playMetadataPath, malformedMetadataPath];
+const presentation = process.argv.includes('--presentation');
+const routes = presentation ? [playMetadataPath, ...presentationRoutes] : [playMetadataPath, malformedMetadataPath];
 const site = createServer(async ({ url }, res) => {
   if (url === '/') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     .end('<!doctype html><p id="status"></p><canvas id="game" tabindex="0" style="width:480px;height:320px"></canvas>');
@@ -33,7 +37,8 @@ site.on('upgrade', (req, connection, head) => {
   relay.handleUpgrade(req, connection, head, ws => relay.emit('connection', ws, req.url));
 });
 relay.on('connection', (socket, path) => {
-  const peer = createPlayMetadataPeer({ path, send: bytes => socket.send(bytes) });
+  const build = presentationRoutes.includes(path) ? createPresentationPeer : createPlayMetadataPeer;
+  const peer = build({ path, send: bytes => socket.send(bytes) });
   const closed = new Promise(resolve => socket.once('close', resolve));
   peers.set(path, { peer, closed });
   socket.on('error', error => errors.push(error.message));
@@ -74,6 +79,7 @@ function assertTerrainPixels(bytes) {
     if (r >= 74 && r <= 150 && Math.abs(g - r) < 10 && Math.abs(b - g) < 15) ++stone;
   }
   assert.ok(grass > 100 && stone > 100, `expected first-column grass and stone pixels, got ${grass}/${stone}`);
+  return data;
 }
 
 await new Promise((resolve, reject) => {
@@ -84,9 +90,11 @@ let browser;
 try {
   browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
   const origin = `http://${host}:${site.address().port}`;
+  let controlPixels;
   for (const path of routes) {
     const page = await browser.newPage({ viewport: { width: 550, height: 410 } });
     const frames = [];
+    const sent = [];
     let socketCount = 0;
     const endpoint = origin.replace(/^http:/, 'ws:') + path;
     page.on('pageerror', error => errors.push(error.message));
@@ -94,6 +102,13 @@ try {
       ++socketCount;
       if (socket.url() !== endpoint) errors.push('unexpected non-fixture websocket');
       socket.on('framereceived', ({ payload }) => frames.push(payload));
+      socket.on('framesent', ({ payload }) => sent.push(payload));
+    });
+    await page.route('**/*', route => {
+      const url = route.request().url();
+      if (new URL(url).origin === origin || url === endpoint) return route.continue();
+      errors.push('unexpected non-fixture request');
+      return route.abort();
     });
     await page.goto(origin);
     await page.evaluate(async ({ endpoint, username }) => {
@@ -105,7 +120,9 @@ try {
     await until(() => peers.get(path)?.peer.metadataPhase === 'holding-terrain', 'exact spawn reply not observed');
     const { peer, closed } = peers.get(path);
     const canvas = page.locator('#game');
-    const expected = expectedMetadata(path);
+    const expected = presentationRoutes.includes(path) ? presentationFrames(path) : expectedMetadata(path);
+    const labels = expected.map(frame => frame[0]);
+    const sentBefore = sent.length;
     const start = () => frames.findIndex(body => Buffer.isBuffer(body) && body.equals(expected[0]));
 
     peer.sendMetadata();
@@ -114,31 +131,40 @@ try {
     assert.equal(await canvas.getAttribute('data-terrain-source'), null);
     assert.equal(await canvas.getAttribute('data-frame'), null);
 
-    if (path === playMetadataPath) {
+    if (path === playMetadataPath || path === presentationPath) {
       peer.releaseTerrain();
       assert.deepEqual(await within(page.evaluate(() => globalThis.playMetadataFixture), 'first terrain never resolved'),
         { ok: 'Synthetic direct EaglerX terrain loaded' });
       await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
         null, { timeout: 4000 });
       assert.equal(await page.locator('#status').getAttribute('data-renderer'), 'webgl2');
-      assertTerrainPixels(await canvas.screenshot());
-      assert.deepEqual(peer.metadataEvents, [0x10, 0x46, 0x45, 0x85, 0x2d]);
+      const pixels = assertTerrainPixels(await canvas.screenshot());
+      if (path === playMetadataPath) controlPixels = pixels;
+      else assert.deepEqual(pixels, controlPixels, 'active presentation packets did not obscure/render over terrain');
+      assert.deepEqual(peer.metadataEvents, [...labels, 0x2d]);
     } else {
       const result = await within(page.evaluate(() => globalThis.playMetadataFixture), 'known truncated packet did not reject');
       assert.match(result.error ?? '', /invalid direct Eagler terrain exchange/i);
       assert.doesNotMatch(result.error, /Radio|help/);
       assert.equal(await canvas.getAttribute('data-frame'), null);
-      assert.deepEqual(peer.metadataEvents, [0x10]);
+      for (const value of presentationText) assert.ok(!result.error.includes(value));
+      assert.deepEqual(peer.metadataEvents, labels);
+      assert.throws(() => peer.releaseTerrain(), /never releases/);
     }
     await within(closed, 'fixture websocket did not tear down');
     assert.equal(socketCount, 1);
+    assert.equal(sent.length, sentBefore, 'metadata or initial terrain produced no additional outgoing frames');
+    for (const value of presentationText) {
+      assert.ok(!(await page.locator('body').innerText()).includes(value), 'packet text must stay out of the fixture UI');
+    }
     assert.deepEqual(peer.trace, expectedDirectPlayTrace('/terrain'), 'no replies beyond exact login, config and spawn');
     assert.equal(await page.locator('input, textarea, button, a, [role="combobox"], [role="listbox"]').count(), 0,
       'receiving metadata must not create an interactive command, profile or recipe surface');
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('Chromium/WASM strict Play validated commands, player info and recipes before first terrain without replies/UI; known truncated metadata rejected before rendering.');
+  if (presentation) console.log('Chromium/WASM strict Direct validated scoreboard, team and boss metadata before visible terrain with unchanged pixels and no new sends or UI. Bad variants failed before drawing.');
+  else console.log('Chromium/WASM strict Play validated commands, player info and recipes before first terrain without replies/UI; known truncated metadata rejected before rendering.');
 } finally {
   await browser?.close();
   for (const ws of relay.clients) ws.terminate();

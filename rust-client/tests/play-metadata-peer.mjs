@@ -23,8 +23,14 @@ export function expectedMetadata(path) {
 }
 
 export function createPlayMetadataPeer({ send, path = playMetadataPath }) {
+  return createHeldTerrainPeer({ send, frames: expectedMetadata(path), allowTerrain: path === playMetadataPath });
+}
+
+export function createHeldTerrainPeer({ send, frames, allowTerrain }) {
   assert.equal(typeof send, 'function');
-  const frames = expectedMetadata(path);
+  assert.ok(Array.isArray(frames) && frames.length > 0 && frames.length <= 16 &&
+    frames.every(frame => Buffer.isBuffer(frame) && frame.length > 0 && frame.length <= 4096));
+  frames = frames.map(frame => Buffer.from(frame));
   let terrain;
   let phase = 'joining';
   const events = [];
@@ -51,7 +57,7 @@ export function createPlayMetadataPeer({ send, path = playMetadataPath }) {
     },
     releaseTerrain() {
       assert.equal(phase, 'metadata-sent');
-      assert.equal(path, playMetadataPath, 'malformed metadata fixture never releases the first column');
+      assert.equal(allowTerrain, true, 'malformed metadata fixture never releases the first column');
       const body = terrain;
       terrain = undefined;
       phase = 'terrain-sent';
