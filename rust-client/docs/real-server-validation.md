@@ -1012,3 +1012,27 @@ world, not vanilla portals or terrain generation. The End label
 was tested in portable Chromium only. Browser Leave was clean to
 the adapter; normal upstream closure and physical devices were
 not asserted.
+
+## Native Health, Food and Experience in Local Preview
+
+The ordinary fixed preview shows fresh validated server vitals after
+the current world's readiness and render. Health and food appear
+together from one complete native health receipt. Experience is
+independent and stays hidden until its own receipt. Old world values
+never survive a respawn, even into the same world. Leave, renderer
+failure, or invalid packets retire the panel. The display does not
+infer maximum health or render server-provided labels.
+
+On the owned Direct fixture, the browser rendered health 20 and
+food 20/20. The native server then sent controlled health 13.5 and
+food 15/20, plus level 4 at 37.5% progress; the HUD displayed whole
+percent progress. Native recovery returned health and food to 20
+and 20/20 without resetting XP. Stock saturation was validated on
+the wire, not shown as a guessed UI value. Fresh trusted grounded
+movement still worked. Signed keepalives matched, and the server
+independently checked unchanged terrain and inventory. There were
+no optional gameplay writes.
+
+The server used controlled native setters on a disposable player,
+not combat, death, hunger simulation or a physical device result.
+Browser Leave closed normally only to the local adapter.
