@@ -364,6 +364,9 @@ fn network_color(state: u32) -> [f32; 3] {
             ShapeLookup::Solid(shape) if shape.material == ShapeMaterial::DirtPath => {
                 [0.64, 0.49, 0.30]
             }
+            ShapeLookup::Solid(shape) if shape.material == ShapeMaterial::SnowLayer => {
+                [0.86, 0.92, 0.95]
+            }
             _ => [0.75, 0.36, 0.75],
         },
     }
@@ -946,5 +949,54 @@ mod tests {
         let path = [0.64, 0.49, 0.30].map(|v| v * 0.32);
         assert_eq!(tops.iter().filter(|v| v[6..9] == farmland).count(), 12);
         assert_eq!(tops.iter().filter(|v| v[6..9] == path).count(), 6);
+    }
+    #[test]
+    fn snow_top_uses_exact_visual_height_for_local_vs_upper_section_light() {
+        use crate::{
+            chunk_lighting::{ChunkLighting, LightSection, LIGHT_BYTES_PER_SECTION},
+            dimension::DimensionLayout,
+            light_cache::LightCache,
+            network_nbt::decode_prefix,
+        };
+        let raw = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(raw).unwrap().0).unwrap();
+        let mut light = LightCache::new(layout, 1).unwrap();
+        let bright = [0xff; LIGHT_BYTES_PER_SECTION];
+        light
+            .apply(
+                [0, 0],
+                &ChunkLighting {
+                    sky: vec![
+                        LightSection::Empty,
+                        LightSection::Empty,
+                        LightSection::Data(&bright),
+                    ],
+                    block: vec![LightSection::Unchanged; 3],
+                },
+            )
+            .unwrap();
+        let mut world = World::default();
+        world.set_block(1, 15, 2, 6_919);
+        world.set_block(3, 15, 2, 6_926);
+        let mesh = network_vertices(&world, Some(&light), [0, 0], 0, 1).unwrap();
+        let tops: Vec<_> = mesh
+            .chunks_exact(9)
+            .filter(|vertex| vertex[4] == 1.0)
+            .collect();
+        assert_eq!(tops.len(), 12);
+        let snow = [0.86, 0.92, 0.95];
+        let dim_snow = snow.map(|value| value * 0.32);
+        assert_eq!(
+            tops.iter()
+                .filter(|v| v[1] == 15.125 && v[6..9] == dim_snow)
+                .count(),
+            6
+        );
+        assert_eq!(
+            tops.iter()
+                .filter(|v| v[1] == 16.0 && v[6..9] == snow)
+                .count(),
+            6
+        );
     }
 }

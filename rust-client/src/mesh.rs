@@ -366,4 +366,27 @@ mod tests {
             vertex.position[0] == 0.0 && (-15.0625..=-15.0).contains(&vertex.position[1])
         }));
     }
+    #[test]
+    fn snow_edges_use_visual_height_not_physical_height() {
+        let mut world = World::default();
+        world.set_block(-1, -16, 0, 6_919);
+        world.set_block(0, -16, 0, 6_926);
+        let low = mesh_section(&world, [-1, -1, 0]);
+        let high = mesh_section(&world, [0, -1, 0]);
+        assert_eq!((low.len(), high.len()), (5, 6));
+        assert!(!low.iter().any(|face| face.face.direction == 0));
+        let low_top = *low.iter().find(|face| face.face.direction == 2).unwrap();
+        assert_eq!(low_top.light_position(), [-1, -16, 0]);
+        assert!(triangles(&[low_top])
+            .iter()
+            .all(|v| v.position[1] == -15.875));
+
+        let seam = *high.iter().find(|face| face.face.direction == 1).unwrap();
+        assert_eq!(seam.y_span(), [2.0 / 16.0, 1.0]);
+        let high_top = *high.iter().find(|face| face.face.direction == 2).unwrap();
+        assert_eq!(high_top.light_position(), [0, -15, 0]);
+        assert!(triangles(&[high_top])
+            .iter()
+            .all(|v| v.position[1] == -15.0));
+    }
 }
