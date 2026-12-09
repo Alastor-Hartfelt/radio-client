@@ -27,7 +27,13 @@ verified supported held blocks and an adjacent, loaded air cell clear of the
 player. A Use Item On request does not change terrain or inventory. Chromium
 checks literal outgoing request and swing, a server-provided block and stack
 update, and a second acknowledgement-only case that leaves the scene unchanged.
-This is not general placement, a public-server confirmation, or block-state parity.
+The opt-in Direct creative placement witness also uses held stone slab item
+311 on the top of a verified full block. A dry bottom slab, its removal, and
+replacement appear only after server block updates. The trusted three-action
+loop uses separate acknowledgements and preserves the server's held count.
+Side placement, merging, fluid replacement, and optimistic state changes
+remain outside this path. This is not general placement, public-server
+confirmation, or block-state parity.
 
 The synthetic crafting table preview requests one fill for the fixture's oak
 planks recipe. Only a newer authoritative full menu snapshot unlocks its
