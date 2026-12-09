@@ -323,7 +323,28 @@ fn same_boundary(
 const UNVERIFIED_PREVIEW_COLOR: [f32; 3] = [0.90, 0.20, 0.72];
 
 fn network_color(state: u32) -> [f32; 3] {
+    use crate::block_registry::{full_terrain_material, FullTerrainMaterial::*};
     use crate::block_shapes::{lookup_block_shape, ShapeLookup, ShapeMaterial};
+
+    // Original flat preview colors. No vanilla texture, axis appearance or
+    // material simulation is implied by this solid display approximation.
+    if let Some(material) = full_terrain_material(state) {
+        return match material {
+            Granite => [0.62, 0.38, 0.30],
+            Diorite => [0.72, 0.72, 0.69],
+            Andesite => [0.46, 0.49, 0.52],
+            CoarseDirt => [0.54, 0.37, 0.24],
+            Bedrock => [0.27, 0.28, 0.30],
+            Sand => [0.88, 0.79, 0.51],
+            RedSand => [0.84, 0.42, 0.20],
+            Gravel => [0.48, 0.45, 0.43],
+            Clay => [0.58, 0.64, 0.72],
+            Tuff => [0.42, 0.48, 0.40],
+            Calcite => [0.84, 0.83, 0.76],
+            Deepslate => [0.30, 0.35, 0.41],
+            CobbledDeepslate => [0.36, 0.37, 0.43],
+        };
+    }
 
     match state {
         5 => [0.58, 0.60, 0.64], // stone
@@ -501,7 +522,7 @@ mod tests {
     fn network_vertex_stream_keeps_placeholder_identifiable_without_changing_palette() {
         let mut world = World::default();
         world.set_block(2, 0, 2, 2); // local soil, not raw 26.2 state 2
-        world.set_block(4, 0, 2, 0x8000 | 2); // tagged raw state 2
+        world.set_block(4, 0, 2, 0x8000 | 7); // tagged unverified raw state 7
         world.set_block(6, 0, 2, 0x8000 | 1); // erroneous tag of known stone
         let vertices = network_vertices(&world, None, [0, 0], 0, 1).unwrap();
         assert_eq!(vertices.len(), 2 * 6 * 6 * 9);
@@ -823,5 +844,58 @@ mod tests {
         );
         assert!(!mesh.full_fallback());
         assert_eq!(mesh.last_built(), [small]);
+    }
+
+    #[test]
+    fn projected_full_terrain_uses_distinct_colors_and_culls_real_shared_seams() {
+        use crate::{
+            block_registry::FullTerrainMaterial::*,
+            terrain_view::{
+                network_preview_voxel, network_preview_voxel_with_policy, ProjectionPolicy,
+            },
+        };
+        let mut world = World::default();
+        let granite = network_preview_voxel(2).unwrap().world_state();
+        let sand = network_preview_voxel(118).unwrap().world_state();
+        let gravel = network_preview_voxel(124).unwrap().world_state();
+        assert_eq!(
+            [granite, sand, gravel],
+            [
+                Granite.world_state(),
+                Sand.world_state(),
+                Gravel.world_state()
+            ]
+        );
+        assert_ne!(granite, 2, "raw granite cannot alias local soil");
+        assert_eq!(
+            network_preview_voxel_with_policy(7, ProjectionPolicy::IncludeUnverified)
+                .unwrap()
+                .world_state(),
+            0x8000 | 7,
+        );
+        world.set_block(-1, 0, 0, granite);
+        world.set_block(0, 0, 0, sand);
+        world.set_block(1, 0, 0, gravel);
+        let left = network_vertices(&world, None, [-1, 0], 0, 1).unwrap();
+        let right = network_vertices(&world, None, [0, 0], 0, 1).unwrap();
+        assert_eq!(left.len(), 5 * 6 * 9);
+        assert_eq!(right.len(), 9 * 6 * 9);
+        assert!(left.chunks_exact(9).all(|v| v[6..9] == [0.62, 0.38, 0.30]));
+        assert_eq!(
+            right
+                .chunks_exact(9)
+                .filter(|v| v[6..9] == [0.88, 0.79, 0.51])
+                .count(),
+            24
+        );
+        assert_eq!(
+            right
+                .chunks_exact(9)
+                .filter(|v| v[6..9] == [0.48, 0.45, 0.43])
+                .count(),
+            30
+        );
+        assert!(!left.chunks_exact(9).any(|v| v[3] == 1.0));
+        assert!(!right.chunks_exact(9).any(|v| v[0] == 0.0 && v[3] == -1.0));
     }
 }
