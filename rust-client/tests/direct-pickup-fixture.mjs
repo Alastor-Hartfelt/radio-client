@@ -87,9 +87,9 @@ async function bounded(promise, label) {
   } finally { abort.abort(); }
 }
 
-function masks(image) {
+function masks(image, firstRow = 32) {
   let gold = 0, goldX = 0, pink = 0, grass = 0;
-  for (let y = 32; y < image.height; y++) {
+  for (let y = firstRow; y < image.height; y++) {
     for (let x = 0; x < image.width; x++) {
       const [r, g, b] = image.data.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 3);
       if (r > 130 && r > g + 20 && g > b + 22) { ++gold; goldX += x; }
@@ -98,6 +98,39 @@ function masks(image) {
     }
   }
   return { gold, goldX: gold ? goldX / gold : NaN, pink, grass };
+}
+
+function sameSize(reference, sample) {
+  assert.deepEqual([sample.width, sample.height], [reference.width, reference.height], 'canvas crop geometry changed');
+}
+
+function differs(reference, sample, i) {
+  return [0, 1, 2, 3].some(channel => reference.data[i + channel] !== sample.data[i + channel]);
+}
+
+function itemPixels(pigOnly, withItem) {
+  sameSize(pigOnly, withItem);
+  const offsets = [];
+  let x = 0;
+  for (let i = 0; i < withItem.data.length; i += 4) {
+    const r = withItem.data[i], g = withItem.data[i + 1], b = withItem.data[i + 2];
+    if (r > 130 && r > g + 20 && g > b + 22 && differs(pigOnly, withItem, i)) {
+      offsets.push(i);
+      x += (i / 4) % withItem.width;
+    }
+  }
+  return { offsets, x: offsets.length ? x / offsets.length : NaN };
+}
+
+function cropDiff(pigOnly, screenshot, itemOffsets) {
+  sameSize(pigOnly, screenshot);
+  let pixels = 0;
+  for (let i = 0; i < screenshot.data.length; i += 4) pixels += Number(differs(pigOnly, screenshot, i));
+  return {
+    pixels,
+    footprint: itemOffsets.filter(i => differs(pigOnly, screenshot, i)).length,
+    ...masks(screenshot, 0),
+  };
 }
 
 await new Promise((resolve, reject) => {
@@ -181,8 +214,16 @@ try {
     null, { timeout: 4000 });
   assert.equal(await page.locator('#status').getAttribute('data-renderer'), 'webgl2');
   const builds = await canvas.getAttribute('data-terrain-column-builds');
-  peer.sendPlay(spawn(item, 71, startX, 0x44)); // minecraft:item, gold preview proxy.
+  const canvasImage = async () => PNG.sync.read(await canvas.screenshot());
   peer.sendPlay(spawn(collector, 100, collectorX, 0x55)); // known remote pig preview proxy.
+  await page.waitForFunction(() => document.querySelector('#game').dataset.entities === '1', null, { timeout: 4000 });
+  const pigOnly = await until(async () => {
+    const image = await canvasImage();
+    const { pink, grass } = masks(image, 0);
+    return pink > 100 && grass > 100 ? image : null;
+  }, 'pig-only canvas baseline has to contain actual collector and terrain pixels');
+  const referenceCamera = await canvas.getAttribute('data-camera');
+  peer.sendPlay(spawn(item, 71, startX, 0x44)); // minecraft:item, gold preview proxy.
   await page.waitForFunction(() => document.querySelector('#game').dataset.entities === '2', null, { timeout: 4000 });
   const baseline = masks(PNG.sync.read(await page.screenshot()));
   assert.ok(baseline.pink > 100 && baseline.grass > 100 && baseline.gold > 40,
@@ -270,6 +311,11 @@ try {
     return { frame: Number(frame), entities: Number(entities), x: Number(entityRenderX), leadX: Number(entityLeadX), vertices: Number(vertices),
       terrainRevision, terrainColumnBuilds };
   });
+  const footprint = await until(async () => {
+    const found = itemPixels(pigOnly, await canvasImage());
+    return found.offsets.length > 30 && found.x < pigOnly.width / 2 && found;
+  }, 'the pre-removal canvas must visibly differ from pig-only at the actual item location');
+  assert.equal(await canvas.getAttribute('data-camera'), referenceCamera);
   const beforeDom = await readDom();
   assert.equal(beforeDom.entities, 2);
   assert.equal(beforeDom.x, startX);
@@ -279,6 +325,7 @@ try {
   let removed;
   let afterDom;
   let drawFacts;
+  let afterCrop;
   let failure;
   const itemProxyVertices = 72; // Two cuboids, six faces with six vertices each.
   try {
@@ -299,8 +346,19 @@ try {
   } finally {
     drawFacts = await page.evaluate(() => window.pickupDrawProbe.stop());
   }
+  if (!failure) {
+    try {
+      assert.equal(await canvas.getAttribute('data-camera'), referenceCamera);
+      await until(async () => {
+        afterCrop = cropDiff(pigOnly, await canvasImage(), footprint.offsets);
+        return afterCrop.pixels === 0 && afterCrop.footprint === 0 && afterCrop.pink > 100 && afterCrop.grass > 100;
+      }, 'after removal the real canvas image must exactly recover the same-camera pig-only baseline');
+    } catch (error) {
+      failure = error;
+    }
+  }
   // The screencast can suppress a final static frame. Report it separately
-  // from the actual framebuffer and standalone page capture on this runner.
+  // from the actual framebuffer and independently compared canvas crop.
   for (const frame of captures) {
     if (frame.when >= itemRemovalStarted)
       frame.pixels ??= masks(PNG.sync.read(Buffer.from(frame.data, 'base64')));
@@ -310,6 +368,9 @@ try {
   const removalProof = {
     beforeDom, afterDom: afterDom ?? await readDom(), beforeDraw, drawFacts,
     oldCompositor: beforeRemoval.pixels,
+    pigOnly: masks(pigOnly, 0),
+    itemFootprint: { pixels: footprint.offsets.length, x: footprint.x },
+    afterCrop,
     compositor: {
       frames: compositorAfter.length, masks: compositorAfter,
       minGold: compositorAfter.length ? Math.min(...compositorAfter.map(frame => frame.gold)) : null,
