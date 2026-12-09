@@ -125,8 +125,10 @@ custom formatting, or links, and scoreboard packets send no replies.
 The fixture sorts by descending score, then a deterministic owner comparison,
 hides internal owners, and caps visible rows at fifteen. Objective deletion,
 specific and all-objective score removal, sidebar clearing, and disconnect
-have separate lifecycles. This demonstrates a narrow preview, not exact
-vanilla rendering or a check on any live scoreboard.
+have separate lifecycles. The Chromium regression verifies immediate detach
+and then a fresh page and connection; the fixture does not support a second
+render loop in the same document. This is not exact vanilla rendering or a
+check on any live scoreboard.
 
 ## Evidence to collect
 

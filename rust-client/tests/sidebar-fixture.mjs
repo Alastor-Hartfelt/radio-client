@@ -183,7 +183,9 @@ try {
   await movement(plain);
   await close(plain);
 
-  // Same document, distinct WebSockets self-contained; no stale sidebar across connections.
+  // The fixture renderer owns one frame loop per document. Use a fresh page
+  // load for each connection, and separately assert old DOM teardown in place.
+  await page.goto(origin);
   const selected = await open('/sidebar', true);
   await empty();
   await canvas.focus();
@@ -215,6 +217,7 @@ try {
   await close(selected);
   assert.equal(await box.count(), 0, 'disconnect detaches the previously visible sidebar');
 
+  await page.goto(origin);
   const reconnect = await open('/sidebar-reconnect', true);
   await empty();
   await barrier(reconnect, [select()]); // Old objective not present in this session.
