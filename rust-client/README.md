@@ -94,6 +94,22 @@ python3 -m http.server 8080 --directory site
 
 Open http://localhost:8080/. The package is ordinary static HTML, JS and Wasm. It is suitable for a separate static preview, not a Vercel production deployment. The Rust workflow uploads a preview artifact; it does not publish Pages or move the production alias.
 
+### Optional combined local Play test
+
+The package also includes a separate `local-play.html` test page. It waits
+for a trusted Join click and only works with the disposable Direct test
+harness at the same numeric loopback origin. It does not accept a custom
+server address or account. Run `node tests/combined-local-play-fixture.mjs`
+with the packaged browser artifacts to exercise it; a static file server
+alone does not provide the WebSocket fixture.
+
+One browser session shows rendered terrain, verified player movement,
+literal system text and read-only inventory together. Each piece must be
+observed before the session can finish successfully; a same-page rejoin
+starts with fresh state. It neither sends chat nor modifies inventory or
+terrain. This is an integrated synthetic preview, not real-server support.
+The normal `index.html` does not load these optional page assets.
+
 ### Reading build-size and startup measurements
 
 Run `node scripts/report-preview-size.mjs` after packaging, or open the Rust CI job summary. The report counts startup files the browser actually needs, not TypeScript declarations or the artifact ZIP. It lists forced WebGL2 and the additional WebGPU-attempt cost separately. Gzip sizes are estimates, not measured network transfer.
