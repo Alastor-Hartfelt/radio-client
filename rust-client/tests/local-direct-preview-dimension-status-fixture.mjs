@@ -221,11 +221,29 @@ try {
   }
   await cross('minecraft:overworld', 'Overworld'); // Same name still invalidates until fresh readiness.
   await cross('minecraft:the_nether', 'Nether');
+  await cross('minecraft:the_end', 'The End');
+  await cross('radio:overworld', '');
+  await cross('minecraft:overworld', 'Overworld');
   await page.locator('#local-preview-leave').click();
   await awaitLabel('');
   await page.locator('#local-preview-status[data-state=closed]').waitFor({ state: 'attached', timeout: 6000 });
   await until(() => sessions[0].closed, 2000);
   assert.equal(sockets, 1);
+  await page.locator('#local-preview-status[data-can-join=true]').waitFor({ state:'attached', timeout:7000 });
+  await page.locator('#local-preview-join').click();
+  await page.locator('#local-preview-status[data-state=active]').waitFor({ state:'attached', timeout:8500 });
+  await until(() => sessions[1]?.peer.keepAliveReplies === 1, 2000);
+  const next = sessions[1];
+  await awaitLabel('');
+  assert.equal(next.readies, 0, 'fresh Join cannot inherit the previous world receipt');
+  next.allowedReadies++;
+  next.peer.sendPlay(loadStart);
+  await until(() => next.readies === 1, 3000);
+  await awaitLabel('Overworld');
+  assert.equal(sockets, 2);
+  await page.locator('#local-preview-leave').click();
+  await awaitLabel('');
+  await until(() => next.closed, 2000);
   assert.equal(faults, 0);
   console.log('Packaged Local Preview world label: only canonical names after exact served readiness + current rendered terrain, including same-name reset and rejoin.');
 
