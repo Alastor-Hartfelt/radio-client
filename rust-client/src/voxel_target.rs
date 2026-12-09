@@ -238,4 +238,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn snow_is_targeted_by_outline_even_when_baseline_collision_is_empty_or_shorter() {
+        let mut world = World::default();
+        for (state, height) in [(6_919, 2.0 / 16.0), (6_920, 4.0 / 16.0), (6_926, 1.0)] {
+            world.set_block(-2, -1, -2, state);
+            let top = target(&world, [-1.5, 1.5, -1.5], [0.0, -1.0, 0.0], 4.0).unwrap();
+            assert_eq!(top.block, [-2, -1, -2]);
+            assert_eq!(top.face, Face::Up);
+            assert_eq!(top.cursor[1], height);
+        }
+    }
+
 }

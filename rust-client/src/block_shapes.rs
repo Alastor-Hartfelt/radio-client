@@ -8,7 +8,12 @@
 //! zero-based shape index 194. Visual height verified separately from the
 //! official 26.2 client models (SHA-1 2dc72797acbc1b63fc16a11c4ac393605f453754):
 //! dirt_path and template_farmland (inherited by dry and moist farmland)
-//! each have one full-footprint element of height 15/16. No assets copied.
+//! each have one full-footprint element of height 15/16. Snow 6919..=6926:
+//! outline and baseline collision are separately recorded in the same pinned
+//! behaviour report. Visual geometry verified independently in the same
+//! checksummed 26.2 client: layers 1 through 7 use full-footprint elements
+//! of heights 2 through 14 in steps of two; layer 8 uses the full-cube model.
+//! No assets copied; no context-dependent collision or weather simulated.
 
 use crate::block_registry::{preview_block, FullTerrainMaterial, PreviewBlock};
 
@@ -57,13 +62,14 @@ pub enum ShapeMaterial {
     FullTerrain(FullTerrainMaterial),
     Farmland,
     DirtPath,
+    SnowLayer,
     OakSlab,
     StoneSlab,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SolidOcclusion {
-    /// Occupies and occludes the entire cell. A whole-cell cull is valid.
+    /// Visually occupies and occludes the whole cell in this opaque preview.
     FullBlock,
     /// Opaque solid part, but the entire cell must not be treated as occluded.
     PartialBlock,
@@ -87,6 +93,8 @@ pub struct SlabState {
 pub struct BlockShape {
     /// Selection outline local to the block origin, in unit-block coordinates.
     pub bounds: Aabb,
+    collision: Option<Aabb>,
+    visual: Aabb,
     pub material: ShapeMaterial,
     pub occlusion: SolidOcclusion,
     pub slab: Option<SlabState>,
@@ -99,30 +107,24 @@ impl BlockShape {
         self.slab.is_some()
             || matches!(
                 self.material,
-                ShapeMaterial::Farmland | ShapeMaterial::DirtPath
+                ShapeMaterial::Farmland | ShapeMaterial::DirtPath | ShapeMaterial::SnowLayer
             )
     }
 
-    pub fn collision_bounds(self) -> Aabb {
-        match self.material {
-            ShapeMaterial::Farmland | ShapeMaterial::DirtPath => LOW_SURFACE_COLLISION,
-            _ => self.bounds,
-        }
+    /// Physical bounds for the independently verified baseline. An empty
+    /// collision volume is a known result, not an unknown block shape.
+    pub fn collision_bounds(self) -> Option<Aabb> {
+        self.collision
     }
 
     pub fn visual_bounds(self) -> Aabb {
-        match self.material {
-            ShapeMaterial::Farmland | ShapeMaterial::DirtPath => LOW_SURFACE_VISUAL,
-            _ => self.bounds,
-        }
+        self.visual
     }
 
     pub fn overlaps_world(self, block_pos: [i32; 3], query: Aabb) -> Option<bool> {
-        Some(
-            self.collision_bounds()
-                .translated(block_pos.map(f64::from))?
-                .overlaps(query),
-        )
+        self.collision.map_or(Some(false), |local| {
+            Some(local.translated(block_pos.map(f64::from))?.overlaps(query))
+        })
     }
 }
 
@@ -132,6 +134,7 @@ pub enum ShapeLookup {
     /// In-registry, but no supported shape or transparency classification.
     Unverified,
     Empty,
+    /// Known visible/selectable geometry; check collision independently.
     Solid(BlockShape),
 }
 
@@ -162,8 +165,43 @@ const LOW_SURFACE_VISUAL: Aabb = Aabb {
     max: [1.0, 15.0 / 16.0, 1.0],
 };
 
+// Visual, outline, baseline collision in sixteenths. Each column has
+// separately verified provenance. Raw state 6919 has a truly empty collision.
+const SNOW_HEIGHTS: [(u8, u8, u8); 8] = [
+    (2, 2, 0),
+    (4, 4, 2),
+    (6, 6, 4),
+    (8, 8, 6),
+    (10, 10, 8),
+    (12, 12, 10),
+    (14, 14, 12),
+    (16, 16, 14),
+];
+
+fn full_width_height(height: u8) -> Aabb {
+    Aabb {
+        min: [0.0; 3],
+        max: [1.0, f64::from(height) / 16.0, 1.0],
+    }
+}
+
 /// Resolve a raw Java 26.2 state ID, not the renderer's local material IDs.
 pub fn lookup_block_shape(state: u32) -> ShapeLookup {
+    if let 6_919..=6_926 = state {
+        let (visual, outline, collision) = SNOW_HEIGHTS[(state - 6_919) as usize];
+        return ShapeLookup::Solid(BlockShape {
+            bounds: full_width_height(outline),
+            collision: (collision != 0).then(|| full_width_height(collision)),
+            visual: full_width_height(visual),
+            material: ShapeMaterial::SnowLayer,
+            occlusion: if visual == 16 {
+                SolidOcclusion::FullBlock
+            } else {
+                SolidOcclusion::PartialBlock
+            },
+            slab: None,
+        });
+    }
     let low_surface = match state {
         5_319..=5_326 => Some(ShapeMaterial::Farmland),
         14_815 => Some(ShapeMaterial::DirtPath),
@@ -172,6 +210,8 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
     if let Some(material) = low_surface {
         return ShapeLookup::Solid(BlockShape {
             bounds: LOW_SURFACE_OUTLINE,
+            collision: Some(LOW_SURFACE_COLLISION),
+            visual: LOW_SURFACE_VISUAL,
             material,
             occlusion: SolidOcclusion::PartialBlock,
             slab: None,
@@ -202,6 +242,8 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
             };
             return ShapeLookup::Solid(BlockShape {
                 bounds: FULL,
+                collision: Some(FULL),
+                visual: FULL,
                 material,
                 occlusion: SolidOcclusion::FullBlock,
                 slab: None,
@@ -215,6 +257,8 @@ pub fn lookup_block_shape(state: u32) -> ShapeLookup {
     };
     ShapeLookup::Solid(BlockShape {
         bounds,
+        collision: Some(bounds),
+        visual: bounds,
         material,
         occlusion,
         slab: Some(SlabState { half, waterlogged }),
@@ -362,12 +406,54 @@ mod tests {
             assert_eq!(surface.material, material);
             assert_eq!(surface.bounds.max(), [1.0, 0.9375, 1.0]);
             assert_eq!(surface.visual_bounds().max(), [1.0, 0.9375, 1.0]);
-            assert_eq!(surface.collision_bounds().max(), [1.0, 0.9375, 1.0]);
+            assert_eq!(
+                surface.collision_bounds().unwrap().max(),
+                [1.0, 0.9375, 1.0]
+            );
             assert_eq!(surface.occlusion, SolidOcclusion::PartialBlock);
             assert!(surface.preserves_raw_state());
         }
         for unsupported in [5_318, 5_327, 14_814, 14_816] {
             assert_eq!(lookup_block_shape(unsupported), ShapeLookup::Unverified);
         }
+    }
+    #[test]
+    fn all_snow_layers_keep_three_distinct_boundary_queries() {
+        let visual = [2, 4, 6, 8, 10, 12, 14, 16];
+        let physical = [
+            None,
+            Some(2),
+            Some(4),
+            Some(6),
+            Some(8),
+            Some(10),
+            Some(12),
+            Some(14),
+        ];
+        for (index, state) in (6_919..=6_926).enumerate() {
+            let model = shape(state);
+            let h = f64::from(visual[index]) / 16.0;
+            assert_eq!(model.material, ShapeMaterial::SnowLayer);
+            assert!(model.preserves_raw_state());
+            assert_eq!(model.bounds.max(), [1.0, h, 1.0]);
+            assert_eq!(model.visual_bounds().max(), [1.0, h, 1.0]);
+            assert_eq!(
+                model.collision_bounds().map(Aabb::max),
+                physical[index].map(|units| [1.0, f64::from(units) / 16.0, 1.0]),
+            );
+            assert_eq!(
+                model.occlusion,
+                if h == 1.0 {
+                    SolidOcclusion::FullBlock
+                } else {
+                    SolidOcclusion::PartialBlock
+                }
+            );
+        }
+        let probe = Aabb::new([0.1, 0.01, 0.1], [0.2, 0.02, 0.2]).unwrap();
+        assert_eq!(shape(6_919).overlaps_world([0, 0, 0], probe), Some(false));
+        assert_eq!(shape(6_920).overlaps_world([0, 0, 0], probe), Some(true));
+        assert_eq!(lookup_block_shape(6_927), ShapeLookup::Unverified);
+        assert_eq!(lookup_block_shape(6_928), ShapeLookup::Unverified);
     }
 }

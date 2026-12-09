@@ -210,7 +210,7 @@ fn loaded_bounds(
         match lookup_block_shape(world.block(x, y, z)) {
             ShapeLookup::Empty => return None,
             ShapeLookup::Solid(shape) => {
-                return Some((shape.collision_bounds().translated(pos.map(f64::from))?, HorizontalBlocker::Solid));
+                return Some((shape.collision_bounds()?.translated(pos.map(f64::from))?, HorizontalBlocker::Solid));
             }
             ShapeLookup::Unverified | ShapeLookup::InvalidState => {}
         }
@@ -224,7 +224,7 @@ fn loaded_bounds(
 /// and invalid non-air states keep the preview's conservative cube fallback.
 pub(crate) fn solid_bounds(state: BlockState, block: [i32; 3]) -> Option<Aabb> {
     let local = match lookup_block_shape(state) {
-        ShapeLookup::Solid(shape) => shape.collision_bounds(),
+        ShapeLookup::Solid(shape) => shape.collision_bounds()?,
         ShapeLookup::Empty => return None,
         ShapeLookup::Unverified | ShapeLookup::InvalidState => Aabb::new([0.0; 3], [1.0; 3])?,
     };
@@ -615,6 +615,24 @@ mod tests {
             let bounds = solid_bounds(state, [-2, -1, -2]).unwrap();
             assert_eq!(bounds.max()[1], -0.0625);
         }
+    }
+
+    #[test]
+    fn snow_first_layer_does_not_act_as_floor_but_eighth_layer_stops_at_fourteen_sixteenths() {
+        let mut world = World::default();
+        let snow = [-2, -1, -2];
+        world.set_block(-2, -2, -2, 5);
+        world.set_block(-2, -1, -2, 6_919);
+        assert_eq!(solid_bounds(6_919, snow), None);
+        assert!(loaded_bounds(&world, snow, &mut |_| true).is_none());
+        let bottom = move_vertical(&world, [-1.5, 2.0, -1.5], -2.0, |_| true);
+        assert_eq!(bottom.contact, VerticalContact::Floor);
+        assert!((bottom.eye[1] - (EYE_HEIGHT - 1.0)).abs() < 0.001);
+
+        world.set_block(-2, -1, -2, 6_926);
+        let rest = move_vertical(&world, [-1.5, 2.0, -1.5], -2.0, |_| true);
+        assert_eq!(rest.contact, VerticalContact::Floor);
+        assert!((rest.eye[1] - (EYE_HEIGHT - 0.125)).abs() < 0.001);
     }
 
 }
