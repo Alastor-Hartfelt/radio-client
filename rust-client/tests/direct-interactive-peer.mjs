@@ -12,14 +12,37 @@ const cap = 4096;
 const movementLimit = 1024;
 const heartbeatBase = -0x4312ab1098765432n;
 
-export function createDirectInteractivePeer({ send }) {
+function defaultValidateMovement({ x, y, z }) {
+  const [spawnX, spawnY, spawnZ] = terrainSpawn;
+  return Math.abs(x - spawnX) < 0.01 && Math.abs(y - spawnY) < 0.001 &&
+    z >= 8.29 && z < spawnZ + 0.01;
+}
+
+function varint(value) {
+  const bytes = [];
+  do {
+    bytes.push((value & 127) | (value > 127 ? 128 : 0));
+    value >>>= 7;
+  } while (value);
+  return Buffer.from(bytes);
+}
+
+export function createDirectInteractivePeer({
+  send, column = fixtureChunk, validateMovement = defaultValidateMovement, onPlayMessage = null,
+}) {
   assert.equal(typeof send, 'function');
+  assert.equal(typeof column, 'function');
+  assert.equal(typeof validateMovement, 'function');
+  assert.ok(onPlayMessage === null || typeof onPlayMessage === 'function');
   const movement = [];
   let chunkAcks = 0;
   let keepAliveReplies = 0;
   let loaded = false;
   let pendingBatch = false;
   let pendingHeartbeat = null;
+  let pendingTeleport = null;
+  let nextTeleportId = 301;
+  let teleportAcks = 0;
   let closed = null;
 
   function sendMessage(message) {
@@ -28,12 +51,15 @@ export function createDirectInteractivePeer({ send }) {
     send(Buffer.from(message));
   }
 
-  function sendColumn(column = fixtureChunk()) {
+  function sendColumn() {
     assert.ok(!loaded && !pendingBatch, 'duplicate or outstanding fixture column');
+    const body = column();
+    assert.ok(Buffer.isBuffer(body) && body.length > 9 && body.length <= cap && body[0] === 0x2d &&
+      body.readBigInt64BE(1) === 0n, 'fixture column must be one raw 776 packet at (0,0)');
     pendingBatch = true;
     loaded = true;
     sendMessage(Buffer.from([0x0c])); // Start a chunk batch.
-    sendMessage(column);
+    sendMessage(body);
     sendMessage(Buffer.from([0x0b, 1])); // Finish: one accepted column expected.
   }
 
@@ -46,11 +72,36 @@ export function createDirectInteractivePeer({ send }) {
     sendMessage(message);
   }
 
+  function sendTeleport({ position, yaw = 180, pitch = 0 }) {
+    assert.ok(bootstrap.complete && loaded && !pendingBatch && !closed && pendingTeleport === null,
+      'fixture teleport requires an active loaded Play stream with no pending teleport');
+    assert.ok(Array.isArray(position) && position.length === 3 &&
+      position.every(value => Number.isFinite(value) && value >= 0 && value < 16),
+    'fixture teleport must stay inside the loaded column and section');
+    assert.ok(Number.isFinite(yaw) && Math.abs(yaw) <= 360 &&
+      Number.isFinite(pitch) && Math.abs(pitch) <= 90, 'invalid fixture teleport angles');
+    assert.ok(nextTeleportId <= 0x7fffffff, 'fixture ran out of teleport IDs');
+    const id = nextTeleportId++;
+    const idBytes = varint(id);
+    const poseFields = Buffer.alloc(60);
+    position.forEach((value, axis) => poseFields.writeDoubleBE(value, 8 * axis));
+    poseFields.writeFloatBE(yaw, 48);
+    poseFields.writeFloatBE(pitch, 52);
+
+    const echo = Buffer.alloc(34);
+    echo[0] = 0x1f;
+    poseFields.copy(echo, 1, 0, 24);
+    poseFields.copy(echo, 25, 48, 56);
+    pendingTeleport = { ack: Buffer.concat([Buffer.from([0]), idBytes]), echo, acknowledged: false };
+    sendMessage(Buffer.concat([Buffer.from([0x48]), idBytes, poseFields]));
+    return id;
+  }
+
   const bootstrap = createDirectPlayPeer({
     mode: '/terrain',
     send(message) {
       if (bootstrap.complete && message[0] === 0x2d) {
-        sendColumn(message);
+        sendColumn();
         keepAlive();
       } else {
         sendMessage(message);
@@ -65,6 +116,11 @@ export function createDirectInteractivePeer({ send }) {
     assert.ok(Buffer.isBuffer(message) && message.length > 0 && message.length <= cap,
       'invalid direct interactive inbound message size');
     switch (message[0]) {
+      case 0: // Acknowledge an explicitly sent fixture teleport.
+        assert.ok(pendingTeleport && !pendingTeleport.acknowledged, 'unsolicited teleport ACK');
+        assert.deepEqual(message, pendingTeleport.ack, 'raw matching fixture teleport ACK');
+        pendingTeleport.acknowledged = true;
+        break;
       case 0x0b: // Chunk Batch Received, distinct from clientbound Batch Finish.
         assert.ok(pendingBatch, 'unsolicited chunk batch ACK');
         assert.deepEqual(message, Buffer.from([0x0b, 0x40, 0x80, 0, 0]), 'raw 4.0 chunk batch ACK');
@@ -86,15 +142,22 @@ export function createDirectInteractivePeer({ send }) {
         const flags = message[33];
         assert.ok(Number.isFinite(yaw) && Number.isFinite(pitch) && (flags & ~3) === 0,
           'invalid rotation or movement flags');
-        const [spawnX, spawnY, spawnZ] = terrainSpawn;
-        assert.ok(Math.abs(x - spawnX) < 0.01 && Math.abs(y - spawnY) < 0.001 &&
-          z >= 8.29 && z < spawnZ + 0.01, 'position bypassed fixture terrain or left its walking lane');
+        if (pendingTeleport?.acknowledged) {
+          assert.deepEqual(message, pendingTeleport.echo, 'exact fixture teleport position/rotation echo');
+          pendingTeleport = null;
+          ++teleportAcks;
+          break;
+        }
+        const sample = { x, y, z, yaw, pitch, onGround: Boolean(flags & 1), collided: Boolean(flags & 2) };
+        assert.ok(Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) &&
+          validateMovement({ ...sample }) === true, 'position bypassed fixture terrain or left its walking lane');
         if (movement.length === movementLimit) movement.shift();
-        movement.push({ x, y, z, yaw, pitch, onGround: Boolean(flags & 1), collided: Boolean(flags & 2) });
+        movement.push(sample);
         break;
       }
       default:
-        assert.fail(`unexpected direct Play message: 0x${message[0].toString(16)}`);
+        assert.ok(onPlayMessage?.(Buffer.from(message)) === true,
+          `unexpected direct Play message: 0x${message[0].toString(16)}`);
     }
   }
 
@@ -105,8 +168,14 @@ export function createDirectInteractivePeer({ send }) {
     get movement() { return movement.slice(); },
     get keepAliveReplies() { return keepAliveReplies; },
     get chunkAcks() { return chunkAcks; },
+    get teleportAcks() { return teleportAcks; },
     get closed() { return closed; },
     keepAlive,
+    sendTeleport,
+    sendPlay(message) {
+      assert.ok(bootstrap.complete, 'Play must be ready before sending a fixture packet');
+      sendMessage(message);
+    },
     forget() {
       assert.ok(bootstrap.complete && loaded && !pendingBatch, 'fixture column must be fully received before forgetting');
       loaded = false;
@@ -117,7 +186,8 @@ export function createDirectInteractivePeer({ send }) {
       sendColumn();
     },
     observeClose(code, reason = '') {
-      assert.ok(!closed && bootstrap.complete && !pendingBatch && pendingHeartbeat === null,
+      assert.ok(!closed && bootstrap.complete && !pendingBatch &&
+        pendingHeartbeat === null && pendingTeleport === null,
         'socket closed before the expected exchange finished');
       assert.equal(code, 1000, 'expected a normal WebSocket closing handshake');
       closed = { code, reason: String(reason) };
