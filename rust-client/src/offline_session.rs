@@ -813,6 +813,11 @@ impl OfflineSession {
         self.interactions.idle()
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn fixture_pending_action_sequence(&self) -> Option<u32> {
+        self.interactions.pending()
+    }
+
     pub fn position_revision(&self) -> u64 {
         self.position_revision
     }

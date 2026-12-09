@@ -23,6 +23,9 @@ impl InteractionAck {
         self.pending.is_none()
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn pending(&self) -> Option<u32> { self.pending }
+
     pub fn issue(&mut self) -> Result<Option<u32>, AckError> {
         if self.pending.is_some() {
             return Ok(None);
