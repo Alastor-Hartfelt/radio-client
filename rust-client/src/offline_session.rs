@@ -1976,6 +1976,16 @@ impl OfflineSession {
     }
 
     fn step_play(&mut self, packet: &Packet, direct: bool) -> Result<Vec<u8>, SessionError> {
+        // Java 26.2 CB Tab List is two TEXT fields. The proxy can reset
+        // them before Play Login; accept only two anonymous empty TAG_Strings.
+        const TAB_LIST_ID: i32 = 0x7a;
+        if direct && self.phase == Phase::AwaitingPlayLogin && packet.id == TAB_LIST_ID {
+            return if packet.payload == [8, 0, 0, 8, 0, 0] {
+                Ok(Vec::new())
+            } else {
+                Err(SessionError::Play(PlayError::UnsupportedPacket(TAB_LIST_ID)))
+            };
+        }
         if direct && self.phase == Phase::AwaitingPlayLogin && packet.id == play_metadata::CUSTOM_PAYLOAD_ID {
             play_metadata::discard_early_channel_registration(&packet.payload)
                 .map_err(|error| match error {
@@ -3557,6 +3567,38 @@ mod tests {
             unrelated.step_direct_packet(Packet { id: 0x18, payload: b"\x0fminecraft:brand\x01X".to_vec() }),
             Err(SessionError::Play(PlayError::UnsupportedPacket(0x18))),
         );
+    }
+
+
+    #[test]
+    fn direct_early_tab_reset_accepts_only_the_captured_pair_of_empty_components() {
+        let empty = [8, 0, 0, 8, 0, 0];
+        let mut direct = direct_registration_awaiting_play();
+        assert!(direct_close_test_packet(&mut direct, 0x18, b"\x12minecraft:registerlegacy:eag18-synthetic").is_empty());
+        assert!(direct_close_test_packet(&mut direct, 0x7a, &empty).is_empty());
+        assert_eq!(direct.phase, Phase::AwaitingPlayLogin);
+        assert!(direct.play_entry().is_none());
+        assert!(direct.take_scene_updates().is_empty());
+        let login = b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00";
+        assert!(direct_close_test_packet(&mut direct, 0x31, login).is_empty());
+        assert_eq!(direct.phase, Phase::Play);
+        let error = SessionError::Play(PlayError::UnsupportedPacket(0x7a));
+        assert_eq!(direct.step_direct_packet(Packet { id: 0x7a, payload: empty.to_vec() }), Err(error));
+
+        let mut java = direct_registration_awaiting_play();
+        assert_eq!(prepose_test_step(&mut java, 0x7a, &empty),
+            Err(SessionError::Play(PlayError::UnsupportedPacket(0x7a))));
+        for payload in [
+            &empty[..5], // truncated
+            &b"\x08\0\0\x08\0\0\x00"[..], // trailing data
+            &b"\x08\0\x01A\x08\0\0"[..], // nonempty literal header
+            &b"\x08\0\0\x08\0\x01B"[..], // nonempty literal footer
+            &b"\x0a\0\x08\0\0"[..],      // alternate compound form not admitted
+        ] {
+            let mut direct = direct_registration_awaiting_play();
+            assert_eq!(direct.step_direct_packet(Packet { id: 0x7a, payload: payload.to_vec() }),
+                Err(SessionError::Play(PlayError::UnsupportedPacket(0x7a))));
+        }
     }
 
     fn prepose_test_session() -> OfflineSession {
