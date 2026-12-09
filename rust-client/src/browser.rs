@@ -350,7 +350,7 @@ struct Controls {
     action: Option<FixtureAction>,
     selection: Option<u8>,
     jump_held: bool,
-    desktop_jump: ScopedPreviewJump,
+    preview_jump: ScopedPreviewJump,
     mining_contact: Option<u64>,
     mining_serial: u64,
 }
@@ -423,7 +423,7 @@ fn clear_fixture_controls(control: &RefCell<Controls>) -> Option<u8> {
     control.action = None;
     control.selection = None;
     control.jump_held = false;
-    control.desktop_jump.clear();
+    control.preview_jump.clear();
     control.fixture_intent.clear()
 }
 
@@ -481,7 +481,7 @@ fn attach_controls(
                 }
                 if desktop_preview_jump && code == "Space" {
                     let plain = !event.alt_key() && !event.ctrl_key() && !event.meta_key() && !event.shift_key();
-                    if control.borrow_mut().desktop_jump.key(pressed, event.repeat(), plain) {
+                    if control.borrow_mut().preview_jump.key(pressed, event.repeat(), plain) {
                         event.prevent_default();
                     }
                     return;
@@ -816,7 +816,7 @@ struct FixtureResources {
     canvas: HtmlCanvasElement,
     controls: Rc<RefCell<Controls>>,
     mouse_look: Option<Rc<PreviewLook>>,
-    desktop_preview_jump: bool,
+    preview_jump_diagnostics: Option<(&'static str, &'static str)>,
     audio: Option<(Element, Rc<RefCell<PreviewAudio>>)>,
     system_chat: Option<Rc<RefCell<SystemChatPanel>>>,
     craft_pickup: Option<Rc<CraftPanel>>,
@@ -954,11 +954,16 @@ impl LiveFixtureHandle {
         let owned = FRAME.with(|slot| {
             let slot = slot.borrow();
             let frame = slot.as_ref().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
-            let resources = frame.fixture.as_ref().filter(|r| r.desktop_preview_jump)?;
-            Some((resources.canvas.clone(), resources.controls.clone()))
+            let resources = frame.fixture.as_ref()?;
+            let diagnostics = resources.preview_jump_diagnostics?;
+            let input = frame.touch.as_ref().map(TouchControls::handle);
+            Some((resources.canvas.clone(), resources.controls.clone(), diagnostics, input))
         });
-        if let Some((canvas, controls)) = owned {
-            retire_desktop_preview_jump(&canvas, &controls);
+        if let Some((canvas, controls, diagnostics, input)) = owned {
+            if let Some(input) = input {
+                input.retire_preview_jump();
+            }
+            retire_scoped_preview_jump(&canvas, &controls, diagnostics);
         }
     }
 
@@ -995,10 +1000,12 @@ fn frame_is_current(owner: &Rc<()>) -> bool {
     })
 }
 
-fn retire_desktop_preview_jump(canvas: &HtmlCanvasElement, controls: &RefCell<Controls>) {
-    controls.borrow_mut().desktop_jump.retire();
-    let _ = canvas.set_attribute("data-desktop-jump-enabled", "false");
-    let _ = canvas.set_attribute("data-desktop-jump-active", "false");
+fn retire_scoped_preview_jump(canvas: &HtmlCanvasElement, controls: &RefCell<Controls>,
+    (enabled, active): (&str, &str))
+{
+    controls.borrow_mut().preview_jump.retire();
+    let _ = canvas.set_attribute(enabled, "false");
+    let _ = canvas.set_attribute(active, "false");
 }
 
 fn retire_fixture(owner: &Rc<()>) {
@@ -1022,8 +1029,8 @@ fn retire_fixture(owner: &Rc<()>) {
     retired.listeners.clear();
     drop(retired.touch.take());
     let fixture = retired.fixture.take().unwrap();
-    if fixture.desktop_preview_jump {
-        retire_desktop_preview_jump(&fixture.canvas, &fixture.controls);
+    if let Some(diagnostics) = fixture.preview_jump_diagnostics {
+        retire_scoped_preview_jump(&fixture.canvas, &fixture.controls, diagnostics);
     }
     let controls = std::mem::take(&mut *fixture.controls.borrow_mut());
     let _ = fixture
@@ -1667,6 +1674,14 @@ fn start(
     let desktop_preview_jump = jump_enabled && preview_look_kind == Some(PreviewLookKind::Mouse)
         && window.navigator().max_touch_points() == 0
         && media("(hover: hover) and (pointer: fine)") && !media("(any-pointer: coarse)");
+    let touch_preview_jump = jump_enabled && readonly_preview_touch;
+    let preview_jump_diagnostics = if desktop_preview_jump {
+        Some(("data-desktop-jump-enabled", "data-desktop-jump-active"))
+    } else if touch_preview_jump {
+        Some(("data-touch-jump-enabled", "data-touch-jump-active"))
+    } else {
+        None
+    };
     let scoped_survival_hotbar = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { scoped_survival_hotbar: true, .. }));
     let scoped_survival_stone = preview.as_ref().is_some_and(|p|
@@ -1838,8 +1853,8 @@ fn start(
     let mut last_touch_active = None;
     let mut last_preview_look_enabled = None;
     let mut last_preview_look_active = None;
-    let mut last_desktop_jump_enabled = None;
-    let mut last_desktop_jump_active = None;
+    let mut last_preview_jump_enabled = None;
+    let mut last_preview_jump_active = None;
     let mut last_bundle_open = None;
     let mut last_diagnostic_revision = None;
     let mut last_diagnostic_mesh_builds = None;
@@ -1856,7 +1871,7 @@ fn start(
         canvas: canvas.clone(),
         controls: Rc::clone(&controls),
         mouse_look: preview_look.as_ref().filter(|look| look.kind() == PreviewLookKind::Mouse).cloned(),
-        desktop_preview_jump,
+        preview_jump_diagnostics,
         audio: audio.clone(),
     });
     let owner = live_owner.unwrap_or_else(|| Rc::new(()));
@@ -2030,10 +2045,21 @@ fn start(
                 input.clear();
             }
         }
-        if desktop_preview_jump {
-            let enabled = controls.borrow_mut().desktop_jump.set_ready(look_ready, grounded == Some(true));
-            publish_changed(&canvas, "data-desktop-jump-enabled", &mut last_desktop_jump_enabled,
-                enabled, bool_attr);
+        if let Some((enabled, _)) = preview_jump_diagnostics {
+            let can_advance = controls.borrow_mut().preview_jump.set_ready(look_ready,
+                grounded == Some(true));
+            let eligible = if touch_preview_jump {
+                let looking = preview_look.as_ref().is_some_and(|look| look.is_active());
+                touch_input.as_ref().is_some_and(|input| {
+                    let ready = can_advance && grounded == Some(true) && !looking && !input.sample().active;
+                    let width = browser.inner_width().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
+                    let height = browser.inner_height().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
+                    input.set_preview_jump_ready(ready, [width, height])
+                })
+            } else {
+                can_advance
+            };
+            publish_changed(&canvas, enabled, &mut last_preview_jump_enabled, eligible, bool_attr);
         }
         let hotbar_motion_ready = scoped_survival_hotbar && observer_focused && motion_ready && matches!(&terrain,
             Some(TerrainPreview::Live { state, .. }) if {
@@ -2322,8 +2348,20 @@ fn start(
                                 element.is_same_node(Some(canvas.as_ref()))
                             }));
                     let previous_height = camera.position[1];
-                    let jump_held = if desktop_preview_jump {
-                        controls.borrow_mut().desktop_jump.sample(vertical)
+                    let jump_held = if preview_jump_diagnostics.is_some() {
+                        let mut control = controls.borrow_mut();
+                        let jump = &mut control.preview_jump;
+                        if touch_preview_jump {
+                            let (tap, cancel) = touch_input.as_ref().map_or((false, false),
+                                TouchInput::take_preview_jump);
+                            if cancel || motion_held {
+                                jump.cancel_unstarted();
+                            }
+                            if tap && !motion_held {
+                                jump.touch_tap();
+                            }
+                        }
+                        jump.sample(vertical)
                     } else {
                         jump_held
                     };
@@ -2340,8 +2378,8 @@ fn start(
                     let lower_support = frame.settled_on_lower_support(previous_height, grounded);
                     let changed_ground = grounded != Some(frame.on_ground);
                     let report_ground = changed_ground && (frame.on_ground || grounded.is_some());
-                    let trusted_preview_jump_motion = if desktop_preview_jump {
-                        controls.borrow_mut().desktop_jump.observe(frame, previous_height, grounded)
+                    let trusted_preview_jump_motion = if preview_jump_diagnostics.is_some() {
+                        controls.borrow_mut().preview_jump.observe(frame, previous_height, grounded)
                     } else {
                         false
                     };
@@ -2376,10 +2414,9 @@ fn start(
         if !frame_is_current(&frame_owner) {
             return;
         }
-        if desktop_preview_jump {
-            let active = controls.borrow().desktop_jump.active();
-            publish_changed(&canvas, "data-desktop-jump-active", &mut last_desktop_jump_active,
-                active, bool_attr);
+        if let Some((_, name)) = preview_jump_diagnostics {
+            let active = controls.borrow().preview_jump.active();
+            publish_changed(&canvas, name, &mut last_preview_jump_active, active, bool_attr);
         }
         // Motion reports above intentionally retain their standing-equivalent
         // anchor. Camera and local rays use the separate view height.
@@ -2934,6 +2971,8 @@ fn start(
             "data-mouse-look-active",
             "data-desktop-jump-enabled",
             "data-desktop-jump-active",
+            "data-touch-jump-enabled",
+            "data-touch-jump-active",
             "data-selected",
             "data-residency-blocked",
             "data-grounded",
