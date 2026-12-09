@@ -114,6 +114,14 @@ server transfers a player or that its movement remains in sync. See [dimension
 load and readiness limits](docs/dimension-load-protocol-26.2.md) and the
 [controlled real-server acceptance checklist](docs/real-server-validation.md).
 
+An explicit local Direct survival test accepts a trusted held mouse press on
+plain dirt or stone only with a confirmed empty hand and grounded, dry input.
+Dirt can send STOP after the START acknowledgement and a 750 ms continued
+hold; stone exercises early cancellation only. Release or focus loss cancels
+the attempt, and restoring focus does not replay the held press. Neither
+request changes terrain or inventory without a server update. This does not
+implement full survival mining, tool modifiers, drops, or touch controls.
+
 ## References and license boundaries
 
 - [Incari’s Rust browser architecture](https://github.com/incari-client/incari-client/blob/main/rust/README.md) and [pinned versions](https://github.com/incari-client/incari-client/blob/main/incari.properties): useful for shared modules and backend structure, but targets 26.3. [Incari’s license](https://github.com/incari-client/incari-client/blob/main/LICENSE) is GPL; its [Minecraft exception](https://github.com/incari-client/incari-client/blob/main/LICENSE-EXCEPTION.txt) is not an asset redistribution grant. No source copied.
