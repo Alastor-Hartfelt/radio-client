@@ -207,10 +207,10 @@ impl<'a> Reader<'a> {
                     self.take(16)?;
                 }
             } // living entity UUID
-            kind @ (14 | 15) => {
-                // BlockState ID (14) or optional BlockState code (15, n + 1).
-                let limit = BLOCK_STATE_ID_LIMIT + u32::from(kind == 15);
-                if !u32::try_from(self.varint()?).is_ok_and(|id| id < limit) {
+            14 | 15 => {
+                // Official 26.2 EntityDataSerializers$2 writes raw Block.getId
+                // for serializer 15; zero means absent and there is no +1.
+                if !u32::try_from(self.varint()?).is_ok_and(|id| id < BLOCK_STATE_ID_LIMIT) {
                     return Err(InvalidBlockState);
                 }
             }
@@ -368,6 +368,13 @@ mod tests {
             Err(InvalidBlockState)
         );
         out_of_range_block[2] = 15;
-        assert_eq!(discard_entity_metadata(&out_of_range_block), Ok(()));
+        assert_eq!(
+            discard_entity_metadata(&out_of_range_block),
+            Err(InvalidBlockState)
+        );
+        let mut last_optional_block = vec![42, 9, 15];
+        encode_varint((BLOCK_STATE_ID_LIMIT - 1) as i32, &mut last_optional_block);
+        last_optional_block.push(255);
+        assert_eq!(discard_entity_metadata(&last_optional_block), Ok(()));
     }
 }
