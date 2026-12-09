@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Radio Client | Local Preview</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.55 system-ui, sans-serif; background:#0a1220; color:#eef5ff; }
+    * { box-sizing:border-box; }
+    body { margin:0; }
+    main { margin-inline:auto; padding:clamp(1rem, 4vw, 2.5rem); max-inline-size:68rem; }
+    h1 { font-size:clamp(1.75rem, 5vw, 2.75rem); line-height:1.15; margin:.3rem 0 .7rem; }
+    .eyebrow { color:#81ddd4; font-weight:750; margin:0; }
+    .detail { color:#bdcde1; max-inline-size:60ch; }
+    .panel { background:#142338; border:1px solid #304464; border-radius:1rem; padding:clamp(.9rem, 3vw, 1.5rem); }
+    .buttons { display:flex; flex-wrap:wrap; gap:.6rem; }
+    button { min-block-size:2.75rem; padding:.5rem 1rem; border:1px solid #6b86a4; border-radius:.55rem; background:#233852; color:#eef5ff; font:inherit; font-weight:650; }
+    button:enabled { cursor:pointer; }
+    #local-preview-join:enabled { background:#81ddd4; color:#08212a; border-color:#81ddd4; }
+    button:disabled { color:#afc0d6; background:#1b2b41; }
+    button:focus-visible, #game:focus-visible { outline:3px solid #fbd788; outline-offset:3px; }
+    #local-preview-status { min-block-size:1.6em; margin:.9rem 0 0; }
+    #game { display:block; margin-block-start:1rem; inline-size:100%; aspect-ratio:16/9; background:#101d30; border:1px solid #304464; border-radius:.65rem; }
+    #status { display:none; }
+    kbd { border:1px solid #6b86a4; border-radius:.25rem; padding:0 .25em; color:#eef5ff; }
+    @media (max-width:28rem) { .buttons > button { flex:1 1 8rem; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Radio Client · Rust preview</p>
+      <h1>Local Play Preview</h1>
+      <p class="detail">Explore the local test world without changing blocks or inventory. This page needs the Radio test harness on this computer and does not connect to online servers.</p>
+    </header>
+    <section class="panel" aria-label="Local session">
+      <div class="buttons">
+        <button id="local-preview-join" type="button" aria-controls="game" aria-describedby="local-preview-status" disabled>Join preview</button>
+        <button id="local-preview-leave" type="button" aria-controls="game" aria-describedby="local-preview-status" disabled>Leave preview</button>
+      </div>
+      <p id="local-preview-status" role="status" aria-live="polite" aria-atomic="true" data-state="idle" data-can-join="false">Waiting for the local preview controls.</p>
+      <p id="status" aria-hidden="true"></p>
+      <canvas id="game" tabindex="0" aria-label="Radio local test world" aria-describedby="local-preview-controls">This preview needs a browser with WebGL2.</canvas>
+      <p class="detail" id="local-preview-controls">Keyboard only. Focus the game and use <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> to move. Touch controls are not enabled on this route.</p>
+    </section>
+    <noscript>Enable JavaScript to join the local preview.</noscript>
+  </main>
+  <script type="module" src="./local-preview.js"></script>
+</body>
+</html>
