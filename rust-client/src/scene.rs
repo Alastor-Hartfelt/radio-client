@@ -46,6 +46,42 @@ pub(crate) fn demo_vertices() -> Vec<f32> {
     data
 }
 
+/// Generates a bounded mesh for one projected column. Each section sees the
+/// same World, so boundaries shared with the next section cull correctly.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn network_vertices(
+    world: &World,
+    column: [i32; 2],
+    min_y: i32,
+    section_count: usize,
+) -> Option<Vec<f32>> {
+    const MAX_PREVIEW_SECTIONS: usize = 8;
+    const MAX_PREVIEW_FACES: usize = 65_536;
+    if section_count == 0 || section_count > MAX_PREVIEW_SECTIONS {
+        return None;
+    }
+    let base_y = min_y.div_euclid(16);
+    let mut data = Vec::new();
+    for layer in 0..section_count {
+        let faces = mesh::mesh_section(world, [column[0], base_y + layer as i32, column[1]]);
+        if faces.len() > MAX_PREVIEW_FACES - data.len() / 54 {
+            return None;
+        }
+        for vertex in geometry::triangles(&faces) {
+            let color = match vertex.state {
+                5 => [0.58, 0.60, 0.64], // stone
+                1 => [0.28, 0.68, 0.34], // grass
+                2 => [0.44, 0.31, 0.22], // dirt
+                _ => [0.75, 0.36, 0.75],
+            };
+            data.extend_from_slice(&vertex.position);
+            data.extend_from_slice(&vertex.normal);
+            data.extend_from_slice(&color);
+        }
+    }
+    (!data.is_empty()).then_some(data)
+}
+
 /// Column-major affine transform matching `Camera::view` (positive depth).
 pub(crate) fn view_matrix(camera: &Camera) -> [f32; 16] {
     let origin = camera.view([0.0; 3]);

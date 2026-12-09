@@ -1,11 +1,13 @@
 //! Synthetic Java 26.2 Login, Configuration and initial Play packet exchange.
 //! Does not implement authentication, full registries, world updates or gameplay.
 use crate::{
+    chunk_wire::CLIENTBOUND_CHUNK_WITH_LIGHT,
     config_extras::{self, ClientboundConfigExtra, ConfigExtraError},
     configuration::{self, ConfigurationError, ConfigurationPacket},
     dimension::{DimensionError, DimensionLayout},
     framing::{FrameCodec, FrameError, Packet},
     login::{self, ClientboundLogin, LoginError, WireUuid},
+    network_chunk::{NetworkChunk, NetworkChunkError},
     play::{self, Movement, PlayError, PlayPacket, PlayerPosition},
     protocol::{decode_uncompressed_frame, decode_varint, encode_login_handshake, StatusError},
     registry_catalog::{CatalogError, RegistryCatalog},
@@ -34,6 +36,8 @@ pub enum SessionError {
     Dimension(DimensionError),
     TooManyDimensions,
     UnknownDimension(i32),
+    MissingBiomeRegistry,
+    NetworkChunk(NetworkChunkError),
     RelativePositionUnsupported(u32),
     Play(PlayError),
     WrongPhase,
@@ -67,6 +71,7 @@ pub struct OfflineSession {
     catalog: RegistryCatalog,
     dimensions: Vec<Option<DimensionLayout>>,
     play_entry: Option<PlayEntry>,
+    terrain: Option<NetworkChunk>,
 }
 
 impl OfflineSession {
@@ -94,6 +99,11 @@ impl OfflineSession {
 
     pub fn play_entry(&self) -> Option<&PlayEntry> {
         self.play_entry.as_ref()
+    }
+
+    /// The latest bounded preview column received by this fixture session.
+    pub fn take_terrain(&mut self) -> Option<NetworkChunk> {
+        self.terrain.take()
     }
 
     /// Wire-only: the caller must obtain movement from its gameplay simulation.
@@ -271,6 +281,22 @@ impl OfflineSession {
     }
 
     fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
+        if packet.id == CLIENTBOUND_CHUNK_WITH_LIGHT {
+            let entry = self
+                .play_entry()
+                .filter(|entry| entry.position.is_some())
+                .ok_or(SessionError::WrongPhase)?;
+            let biomes = self
+                .catalog
+                .registry("minecraft:worldgen/biome")
+                .filter(|registry| !registry.entries.is_empty())
+                .ok_or(SessionError::MissingBiomeRegistry)?;
+            let terrain =
+                NetworkChunk::decode(&packet.payload, entry.layout, biomes.entries.len() as u32)
+                    .map_err(SessionError::NetworkChunk)?;
+            self.terrain = Some(terrain);
+            return Ok(Vec::new());
+        }
         let event = play::decode_clientbound_packet(packet.id, &packet.payload)
             .map_err(SessionError::Play)?;
         match event {
@@ -295,6 +321,7 @@ impl OfflineSession {
                 entry.dimension = respawn.spawn.dimension.to_owned();
                 entry.layout = layout;
                 entry.position = None;
+                self.terrain = None;
                 Ok(Vec::new())
             }
             PlayPacket::Position(position) if self.phase == Phase::Play => {

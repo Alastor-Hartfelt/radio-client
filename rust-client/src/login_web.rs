@@ -17,6 +17,7 @@ const WISP_FIXTURE_PORT: u16 = 25565;
 const DEADLINE_MS: i32 = 5_000;
 const MESSAGE_LIMIT: usize = MAX_FRAME_BYTES + 3;
 const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
+const TERRAIN: &str = "Synthetic network terrain loaded";
 const SPAWNED: &str = "Synthetic Play spawn acknowledged";
 const FINISHED: &str = "Configuration finished (not in play)";
 const FIXTURE_PROFILE: [u8; 16] = [
@@ -38,6 +39,7 @@ fn wisp_error(error: WispError) -> JsValue {
 struct Probe {
     transport: Transport,
     test_spawn: bool,
+    test_terrain: bool,
     session: OfflineSession,
     socket: WebSocket,
     window: Window,
@@ -80,7 +82,13 @@ impl Probe {
             Ok(()) => {
                 let _ = self.resolve.call1(
                     &JsValue::UNDEFINED,
-                    &JsValue::from_str(if self.test_spawn { SPAWNED } else { FINISHED }),
+                    &JsValue::from_str(if self.test_terrain {
+                        TERRAIN
+                    } else if self.test_spawn {
+                        SPAWNED
+                    } else {
+                        FINISHED
+                    }),
                 );
             }
             Err(error) => {
@@ -165,6 +173,27 @@ impl Probe {
                     }
                 }
             }
+            if self.test_terrain {
+                if let Some(chunk) = self.session.take_terrain() {
+                    let entry = self
+                        .session
+                        .play_entry()
+                        .ok_or_else(|| JsValue::from_str("fixture is missing a world entry"))?;
+                    let spawn = entry
+                        .position
+                        .ok_or_else(|| JsValue::from_str("fixture is missing a spawn"))?;
+                    crate::browser::start_network_fixture(
+                        chunk.world,
+                        chunk.column,
+                        entry.layout.min_y(),
+                        entry.layout.section_count(),
+                        spawn.position,
+                        spawn.rotation.yaw,
+                        spawn.rotation.pitch,
+                    )?;
+                    return Ok(true);
+                }
+            }
             match self.session.phase {
                 Phase::ConfigurationFinished if self.test_spawn => {
                     self.session.enter_play().map_err(|error| {
@@ -173,11 +202,12 @@ impl Probe {
                 }
                 Phase::ConfigurationFinished => return Ok(true),
                 Phase::Play
-                    if self
-                        .session
-                        .play_entry()
-                        .and_then(|entry| entry.position)
-                        .is_some() =>
+                    if !self.test_terrain
+                        && self
+                            .session
+                            .play_entry()
+                            .and_then(|entry| entry.position)
+                            .is_some() =>
                 {
                     return Ok(true);
                 }
@@ -195,21 +225,28 @@ impl Probe {
 /// Eaglercraft transport, or entering Play. This is a fixture API, not a server list.
 #[wasm_bindgen]
 pub fn probe_local_login(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_login(url, username, false, false)
+    local_login(url, username, false, false, false)
 }
 
 /// Test the Wisp v1 transport with a loopback relay and fixed synthetic target.
 /// This does not resolve or connect to a public relay or Minecraft server.
 #[wasm_bindgen]
 pub fn probe_wisp_local_login(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_login(url, username, true, false)
+    local_login(url, username, true, false, false)
 }
 
 /// Smoke-test an absolute spawn in a local synthetic Play exchange. This
 /// does not load world terrain or establish playable connectivity.
 #[wasm_bindgen]
 pub fn probe_wisp_local_spawn(url: &str, username: &str) -> Result<Promise, JsValue> {
-    local_login(url, username, true, true)
+    local_login(url, username, true, true, false)
+}
+
+/// Render one server-provided local fixture column, then close the exchange.
+/// Keyboard controls operate on the captured terrain, not a live session.
+#[wasm_bindgen]
+pub fn probe_wisp_local_terrain(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_login(url, username, true, true, true)
 }
 
 fn local_login(
@@ -217,6 +254,7 @@ fn local_login(
     username: &str,
     wisp: bool,
     test_spawn: bool,
+    test_terrain: bool,
 ) -> Result<Promise, JsValue> {
     let port = fixture_port(url)
         .ok_or_else(|| JsValue::from_str("login fixture requires ws://127.0.0.1:<port>"))?;
@@ -252,6 +290,7 @@ fn local_login(
         let probe = Rc::new(RefCell::new(Probe {
             transport,
             test_spawn,
+            test_terrain,
             session,
             socket: socket.clone(),
             window: window.clone(),

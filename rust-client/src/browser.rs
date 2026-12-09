@@ -5,7 +5,13 @@ use web_sys::{
     WebGl2RenderingContext as Gl, WebGlBuffer, WebGlProgram, WebGlShader, WebGlUniformLocation,
 };
 
-use crate::{camera::Camera, input::Input, scene};
+use crate::{
+    camera::Camera,
+    input::Input,
+    scene,
+    voxel_collision::{self, EYE_HEIGHT},
+    world::World,
+};
 
 const VERTEX_SHADER: &str = r#"#version 300 es
 layout(location=0) in vec3 position;
@@ -65,7 +71,7 @@ struct WebGlRenderer {
 }
 
 impl WebGlRenderer {
-    fn new(canvas: &HtmlCanvasElement) -> Result<Self, JsValue> {
+    fn new(canvas: &HtmlCanvasElement, data: &[f32]) -> Result<Self, JsValue> {
         let gl = canvas
             .get_context("webgl2")?
             .ok_or_else(|| err("WebGL2 is unavailable."))?
@@ -95,13 +101,12 @@ impl WebGlRenderer {
         };
         let (view, scale, depth) = (location("view")?, location("scale")?, location("depth")?);
 
-        let data = scene::demo_vertices();
         let count = i32::try_from(data.len() / 9).map_err(|_| err("Terrain mesh is too large."))?;
         let vertices = gl
             .create_buffer()
             .ok_or_else(|| err("Could not allocate the terrain buffer."))?;
         gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&vertices));
-        let typed_data = js_sys::Float32Array::from(data.as_slice());
+        let typed_data = js_sys::Float32Array::from(data);
         gl.buffer_data_with_array_buffer_view(Gl::ARRAY_BUFFER, &typed_data, Gl::STATIC_DRAW);
         for index in 0..3 {
             gl.enable_vertex_attrib_array(index);
@@ -168,7 +173,9 @@ impl Renderer {
                 if first {
                     let error = renderer.gl.get_error();
                     if error != Gl::NO_ERROR {
-                        return Err(err(&format!("WebGL2 could not draw the terrain (error 0x{error:04x}).")));
+                        return Err(err(&format!(
+                            "WebGL2 could not draw the terrain (error 0x{error:04x})."
+                        )));
                     }
                 }
             }
@@ -203,7 +210,7 @@ pub fn terrain_vertices() -> Vec<f32> {
 
 #[wasm_bindgen]
 pub fn start_webgl() -> Result<(), JsValue> {
-    start(None)
+    start(None, None)
 }
 
 #[wasm_bindgen]
@@ -211,7 +218,7 @@ pub fn start_webgpu(draw: js_sys::Function, count: u32) -> Result<(), JsValue> {
     if count == 0 || count % 3 != 0 {
         return Err(err("WebGPU terrain mesh must contain complete triangles."));
     }
-    start(Some(Renderer::WebGpu(draw, count)))
+    start(Some(Renderer::WebGpu(draw, count)), None)
 }
 
 #[derive(Default)]
@@ -308,7 +315,49 @@ thread_local! {
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
 }
 
-fn start(renderer: Option<Renderer>) -> Result<(), JsValue> {
+struct NetworkPreview {
+    world: World,
+    vertices: Vec<f32>,
+    camera: Camera,
+}
+
+pub(crate) fn start_network_fixture(
+    world: World,
+    column: [i32; 2],
+    min_y: i32,
+    section_count: usize,
+    spawn: [f64; 3],
+    yaw_degrees: f32,
+    pitch_degrees: f32,
+) -> Result<(), JsValue> {
+    if spawn
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > 1_000_000.0)
+    {
+        return Err(err("Network fixture spawn is outside preview bounds."));
+    }
+    let vertices = scene::network_vertices(&world, column, min_y, section_count)
+        .ok_or_else(|| err("Network fixture terrain is missing or exceeds preview limits."))?;
+    let camera = Camera {
+        position: [
+            spawn[0] as f32,
+            spawn[1] as f32 + EYE_HEIGHT,
+            spawn[2] as f32,
+        ],
+        yaw: std::f32::consts::PI + yaw_degrees.to_radians(),
+        pitch: -pitch_degrees.to_radians(),
+    };
+    start(
+        None,
+        Some(NetworkPreview {
+            world,
+            vertices,
+            camera,
+        }),
+    )
+}
+
+fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<(), JsValue> {
     if FRAME.with(|frame| frame.borrow().is_some()) {
         return Err(err("Terrain preview is already running."));
     }
@@ -325,16 +374,32 @@ fn start(renderer: Option<Renderer>) -> Result<(), JsValue> {
         .dyn_into::<HtmlCanvasElement>()?;
     let renderer = match renderer {
         Some(renderer) => renderer,
-        None => Renderer::WebGl(WebGlRenderer::new(&canvas)?),
+        None => {
+            let owned;
+            let vertices = if let Some(data) = preview.as_ref() {
+                &data.vertices
+            } else {
+                owned = scene::demo_vertices();
+                &owned
+            };
+            Renderer::WebGl(WebGlRenderer::new(&canvas, vertices)?)
+        }
     };
     let controls = Rc::new(RefCell::new(Controls::default()));
     attach_controls(&canvas, &controls)?;
 
-    let mut camera = Camera {
-        position: [11.0, 9.0, 18.0],
-        yaw: -0.55,
-        pitch: -0.30,
+    let (collision_world, mut camera) = match preview {
+        Some(preview) => (Some(preview.world), preview.camera),
+        None => (
+            None,
+            Camera {
+                position: [11.0, 9.0, 18.0],
+                yaw: -0.55,
+                pitch: -0.30,
+            },
+        ),
     };
+    let mut blocked = false;
     let mut last_time = None::<f64>;
     let mut frame_index = 0_u64;
     let browser = window.clone();
@@ -352,9 +417,22 @@ fn start(renderer: Option<Renderer>) -> Result<(), JsValue> {
         let moved = (dt > 0.0 && (side != 0.0 || forward != 0.0)) || dx != 0.0 || dy != 0.0;
         if moved {
             camera.look(dx as f32, dy as f32);
-            camera.move_horizontal(side, forward, 5.0 * dt);
-            for axis in &mut camera.position {
-                *axis = axis.clamp(-48.0, 48.0);
+            if let Some(world) = &collision_world {
+                let mut target = camera;
+                target.move_horizontal(side, forward, 5.0 * dt);
+                (camera.position, blocked) = voxel_collision::move_horizontal(
+                    world,
+                    camera.position,
+                    [
+                        target.position[0] - camera.position[0],
+                        target.position[2] - camera.position[2],
+                    ],
+                );
+            } else {
+                camera.move_horizontal(side, forward, 5.0 * dt);
+                for axis in &mut camera.position {
+                    *axis = axis.clamp(-48.0, 48.0);
+                }
             }
         }
         let ratio = browser.device_pixel_ratio().clamp(1.0, 2.0);
@@ -369,7 +447,10 @@ fn start(renderer: Option<Renderer>) -> Result<(), JsValue> {
             if let Err(error) = renderer.draw(&camera, width, height, frame_index == 0) {
                 set_failed(
                     &status,
-                    &format!("Terrain rendering stopped: {} Reload to retry.", error.as_string().unwrap_or_default()),
+                    &format!(
+                        "Terrain rendering stopped: {} Reload to retry.",
+                        error.as_string().unwrap_or_default()
+                    ),
                 );
                 return;
             }
@@ -378,10 +459,20 @@ fn start(renderer: Option<Renderer>) -> Result<(), JsValue> {
                 let _ = canvas.set_attribute("data-vertices", &renderer.count().to_string());
                 let _ = status.set_attribute("data-renderer", backend);
                 let _ = status.set_attribute("data-state", "ready");
-                status.set_text_content(Some(&format!("Rust/WebAssembly terrain running on {label}. Multiplayer is pending.")));
+                let source = if collision_world.is_some() {
+                    "synthetic-network"
+                } else {
+                    "generated-demo"
+                };
+                let _ = canvas.set_attribute("data-terrain-source", source);
+                status.set_text_content(Some(&format!(
+                    "Rust/WebAssembly terrain running on {label}. Multiplayer is pending."
+                )));
             }
             frame_index += 1;
             let _ = canvas.set_attribute("data-frame", &frame_index.to_string());
+            let _ =
+                canvas.set_attribute("data-collision", if blocked { "blocked" } else { "clear" });
             let _ = canvas.set_attribute(
                 "data-camera",
                 &format!(
