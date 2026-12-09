@@ -110,15 +110,22 @@ Use Item On (Java 26.2 `0x42`), only after authoritative player inventory
 shows an empty selected slot. No swing, local menu, or optimistic
 inventory change is generated. An ACK does not open anything.
 
-The test requires the expected server Open Screen (`0x3b`), the exact
-fixture container 2 and crafting menu type 12, and a fresh whole-menu
-snapshot before recipe fill is enabled. One oak-plank pickup still needs
-a newer authoritative whole-menu snapshot showing the matching result,
-cleared inputs and carried stack. Slot updates and cursor updates alone
-lack a common transaction identifier and cannot prove acceptance.
+After the trusted request, the first matching server Open Screen (`0x3b`)
+must use crafting menu type 12 and a stock container ID in 1 through 100.
+Java 26.2 cycles through this range, so the ID is bound to this one menu
+lifetime, not reusable authorization. A second open, a foreign positive
+menu update, or teardown retires the attempt. The older dedicated recipe
+probes still require fixture container 2.
+
+The new local page requires a fresh whole-menu snapshot for the bound ID
+before recipe fill is enabled. One oak-plank pickup still needs a newer
+authoritative whole-menu snapshot showing matching result, cleared inputs
+and carried stack. Slot updates and cursor updates alone lack a common
+transaction identifier and cannot prove acceptance. The test does not send
+a Close Container packet to try to recover from a replaced menu.
 
 This is a desktop WebGL2 synthetic fixture, not proof of compatibility with
-a live world, arbitrary menu IDs, other recipes, or touch interactions.
+a live world, arbitrary menu types, other recipes, or touch interactions.
 The ordinary Rust preview and the separate read-only Local Play page are
 not made into crafting clients by this test.
 
