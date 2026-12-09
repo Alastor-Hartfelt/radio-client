@@ -188,8 +188,7 @@ function feedFrames(pending, bytes, accept) {
 function observationWire(evidence) {
   let loginPending = Buffer.alloc(0);
   let clientPending = Buffer.alloc(0);
-  let loginSeen = false;
-  let compression = false;
+  let negotiated = null;
   let armed = false;
   let lastPosition;
   const counts = {
@@ -198,7 +197,7 @@ function observationWire(evidence) {
   };
   function handle(body) {
     if (!armed) return;
-    if (compression) {
+    if (negotiated?.mode === 'threshold') {
       const expanded = readVarInt(body);
       if (!expanded || expanded[0] < 0 || expanded[0] > FRAME_LIMIT) throw new Error('invalid Java compression length');
       const data = body.subarray(expanded[1]);
@@ -229,6 +228,7 @@ function observationWire(evidence) {
   }
   return {
     counts,
+    get javaCompression() { return negotiated; },
     arm(position) {
       if (!Array.isArray(position) || position.length !== 3 || !position.every(Number.isFinite))
         throw new Error('invalid rendered spawn position');
@@ -239,16 +239,17 @@ function observationWire(evidence) {
       inspectWisp(body, evidence);
       if (Buffer.isBuffer(body) && body.length === 9 && body[0] === 3 &&
           body.readUInt32LE(1) === 1 && body.readUInt32LE(5) > 0) counts.writePending = false;
-      if (loginSeen || !Buffer.isBuffer(body) || body.length < 6 || body[0] !== 2 || body.readUInt32LE(1) !== 1) return;
+      if (negotiated || !Buffer.isBuffer(body) || body.length < 6 || body[0] !== 2 || body.readUInt32LE(1) !== 1) return;
       try {
         loginPending = feedFrames(loginPending, body.subarray(5), frame => {
-          if (frame[0] === 3 || frame[0] === 2) {
-            if (frame[0] === 3) {
-              const threshold = readVarInt(frame, 1);
-              if (!threshold || threshold[1] !== frame.length) throw new Error('invalid compression negotiation');
-              compression = threshold[0] >= 0;
-            }
-            loginSeen = true;
+          if (frame[0] === 3) {
+            const threshold = readVarInt(frame, 1);
+            if (!threshold || threshold[1] !== frame.length) throw new Error('invalid compression negotiation');
+            negotiated = threshold[0] < 0 ? { mode: 'explicitly-disabled' } : { mode: 'threshold', threshold: threshold[0] };
+            return false;
+          }
+          if (frame[0] === 2) {
+            negotiated = { mode: 'uncompressed' }; // Login success without Set Compression.
             return false;
           }
         });
@@ -329,6 +330,9 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
       stage = 'observe-transport-scope';
       reason = 'unexpected browser routing or socket count';
       if (socketCount !== 1 || wrongSocket || unexpected()) throw new Error(reason);
+      stage = 'observe-framing';
+      reason = 'no independently observed Java login framing mode on this WebSocket';
+      if (!wire.javaCompression || wire.counts.anomaly) throw new Error(reason);
       stage = 'observe-spawn';
       reason = 'could not establish a finite rendered position baseline';
       wire.arm(await page.locator('#game').evaluate(canvas =>
@@ -419,7 +423,7 @@ async function observeOperator({ context, relay, origin, evidence, duration, syn
       observations.push({
         stage: index ? 'fresh-reconnect' : 'sustained-play',
         observedMs: elapsed, movementReports: wire.counts.movement, heartbeatReplies: wire.counts.keepAlive,
-        voluntaryClose: true,
+        voluntaryClose: true, javaCompression: wire.javaCompression,
         ...(wallCollision ? { wallCollision } : {}),
       });
     } catch {

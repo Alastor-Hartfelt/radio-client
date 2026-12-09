@@ -112,18 +112,34 @@ test('synthetic backend closing before login makes CLI exit 1 with a bounded fai
 
 // A disposable marker to prove that neither valid nor bad components leak.
 const privateDisconnectReason = 'Synthetic secret reason for disconnect';
-function playDisconnect(kind) {
+const thresholds = new Map([
+  ['/compression-mixed', 8], ['/compression-zero', 0], ['/uncompressed', null],
+]);
+
+function frameForMode(body, mode) {
+  assert.ok(thresholds.has(mode));
+  const threshold = thresholds.get(mode);
+  const payload = threshold === null ? body : body.length < threshold
+    ? Buffer.concat([Buffer.from([0]), body])
+    : Buffer.concat([Buffer.from([body.length]), deflateSync(body)]);
+  assert.ok(body.length < 128 && payload.length < 128, 'synthetic helper only writes short frames');
+  return Buffer.concat([Buffer.from([payload.length]), payload]);
+}
+
+function playDisconnect(kind, mode) {
   const literal = Buffer.from(privateDisconnectReason, 'ascii');
   const len = Buffer.alloc(2);
   len.writeUInt16BE(literal.length + Number(kind === 'malformed'));
   const body = kind === 'compound' ? Buffer.concat([
     Buffer.from([0x20, 10, 8, 0, 4]), Buffer.from('text'), len, literal, Buffer.from([0]),
   ]) : Buffer.concat([Buffer.from([0x20, 8]), len, literal]);
-  const payload = deflateSync(body);
-  return Buffer.concat([Buffer.from([payload.length + 1, body.length]), payload]); // compression threshold=8
+  return frameForMode(body, mode);
 }
 
-async function liveSyntheticTcp(t, { closeEarly = false, soak = false, disconnect = null } = {}) {
+async function liveSyntheticTcp(t, {
+  closeEarly = false, soak = false, disconnect = null,
+  modes = ['/compression-mixed', '/compression-mixed'], splitLogin = false,
+} = {}) {
   const connections = [];
   const errors = [];
   // This peer actively sends heartbeats during stationary Play, independently
@@ -131,8 +147,6 @@ async function liveSyntheticTcp(t, { closeEarly = false, soak = false, disconnec
   const body = Buffer.alloc(9);
   body[0] = 0x2c;
   body.writeBigInt64BE(-0x4312ab1098765432n, 1);
-  const compressed = deflateSync(body);
-  const heartbeat = Buffer.concat([Buffer.from([compressed.length + 1, body.length]), compressed]);
   const peerServer = createServer(socket => {
     if (socket.remoteAddress !== '127.0.0.1' || connections.length >= 2) return socket.destroy();
     socket.setNoDelay(true);
@@ -140,11 +154,23 @@ async function liveSyntheticTcp(t, { closeEarly = false, soak = false, disconnec
     let heartbeats = 0;
     let sentTermination = false;
     let finishTimer;
+    let loginParts = 0;
+    const loginTimers = [];
+    const mode = modes[connections.length];
+    const heartbeat = frameForMode(body, mode);
     const write = bytes => { if (!socket.destroyed && !socket.writableEnded) socket.write(bytes); };
-    const peer = createLoginPeer('/compression-mixed', 25565, write, 'radio-fixture.invalid', true, true, true);
+    const peer = createLoginPeer(mode, 25565, bytes => {
+      if (!splitLogin || peer.trace.length !== 2) { write(bytes); return; }
+      // The peer emits two negotiated-compression fragments, or three raw
+      // fragments that split the multi-byte login-success length. Schedule them
+      // as separate TCP writes, including the initial Set Compression + prefix.
+      const part = loginParts++;
+      assert.ok(part < 3);
+      loginTimers.push(setTimeout(() => write(bytes), part * 35));
+    }, 'radio-fixture.invalid', true, true, true);
     const closed = once(socket, 'close');
     const soakConnection = soak && connections.length === 0;
-    connections.push({ socket, peer, closed, get heartbeats() { return heartbeats; } });
+    connections.push({ socket, peer, closed, get heartbeats() { return heartbeats; }, get loginParts() { return loginParts; } });
     const interval = setInterval(() => {
       if (peer.trace.at(-1) !== 'play-spawn-position') return;
       ++heartbeats;
@@ -159,6 +185,7 @@ async function liveSyntheticTcp(t, { closeEarly = false, soak = false, disconnec
     socket.once('close', () => {
       clearInterval(interval);
       clearTimeout(finishTimer);
+      for (const timer of loginTimers) clearTimeout(timer);
     });
     socket.on('error', error => errors.push(error.message));
     socket.on('data', bytes => {
@@ -171,7 +198,7 @@ async function liveSyntheticTcp(t, { closeEarly = false, soak = false, disconnec
           clearInterval(interval);
           if (!disconnect) socket.end();
           else {
-            const packet = playDisconnect(disconnect);
+            const packet = playDisconnect(disconnect, mode);
             write(packet.subarray(0, 3));
             // Intentionally split the compressed Java frame before closing.
             finishTimer = setTimeout(() => { if (!socket.destroyed) socket.end(packet.subarray(3)); }, 30);
@@ -221,6 +248,35 @@ test('read-only observation proves trusted W and independent Play heartbeats on 
     assert.deepEqual(errors, []);
   });
 
+
+test('actual Wisp reconnect renegotiates independent threshold-zero and raw Java streams',
+  { skip: !packaged, timeout: 20_000 }, async t => {
+    const modes = ['/compression-zero', '/uncompressed'];
+    const { port, connections, errors } = await liveSyntheticTcp(t, { modes, splitLogin: true });
+    const report = await runOperatorSmoke({
+      backendPort: port, authorized: true, mode: 'observe', syntheticObservationMs: 1600,
+    });
+    assert.equal(report.ok, true, JSON.stringify({ report, errors }));
+    assert.match(report.result, /synthetic.*no real server tested/);
+    assert.equal(report.stage, 'observe-reconnect');
+    assert.deepEqual(report.observations.map(item => item.javaCompression),
+      [{ mode: 'threshold', threshold: 0 }, { mode: 'uncompressed' }]);
+    assert.equal(connections.length, 2);
+    for (const [index, { peer, closed, loginParts }] of connections.entries()) {
+      await closed;
+      const proof = report.observations[index];
+      assert.equal(loginParts, index ? 3 : 2);
+      assert.deepEqual(peer.trace, expectedTrace(modes[index], true));
+      assert.ok(proof.heartbeatReplies >= 1 && peer.playPongs >= 2, 'both formats must carry actual TCP heartbeat replies');
+      assert.ok(proof.movementReports >= 2 && peer.movement.length >= 2 &&
+        peer.movement.at(-1).z < peer.movement[0].z, 'actual W movement required in both modes');
+      assert.ok(proof.voluntaryClose);
+      assert.deepEqual(peer.actions, []);
+      assert.deepEqual(peer.selections, []);
+      assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0);
+    }
+    assert.deepEqual(errors, []);
+  });
 
 test('explicit read-only wall probe confirms horizontal blocking on both synthetic TCP sessions',
   { skip: !packaged, timeout: 20_000 }, async t => {
