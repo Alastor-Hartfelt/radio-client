@@ -137,3 +137,7 @@ pub mod scene_revisions;
 mod live_mesh_cache;
 
 pub mod server_links;
+
+pub mod command_tree_wire;
+pub mod player_info_wire;
+pub mod recipe_sync_wire;

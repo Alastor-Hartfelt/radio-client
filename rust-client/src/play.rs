@@ -2,7 +2,10 @@
 //! Packet IDs and layouts: mc26-data v0.262.2 packets.json and packet_schema.json.
 //! These are packet fields only, not movement simulation or server interoperability.
 use crate::{
+    command_tree_wire::{self, CommandTreeError},
     framing::MAX_PACKET_BYTES,
+    player_info_wire::{self, PlayerInfoError},
+    recipe_sync_wire::{self, RecipeSyncError},
     server_links::{self, ServerLinksError},
     protocol::{decode_varint, encode_varint, DecodeError},
 };
@@ -33,6 +36,9 @@ pub enum PlayError {
     NonFiniteMovement,
     TrailingBytes,
     ServerLinks(ServerLinksError),
+    CommandTree(CommandTreeError),
+    PlayerInfo(PlayerInfoError),
+    RecipeSync(RecipeSyncError),
 }
 
 #[derive(Debug, PartialEq)]
@@ -41,6 +47,7 @@ pub enum PlayPacket<'a> {
     Position(PlayerPosition),
     Respawn(Respawn<'a>),
     IgnoredServerLinks,
+    IgnoredStartupMetadata,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -127,6 +134,22 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
         server_links::discard_links(payload).map_err(PlayError::ServerLinks)?;
         return Ok(PlayPacket::IgnoredServerLinks);
     }
+    match id {
+        command_tree_wire::CLIENTBOUND_COMMANDS =>
+            command_tree_wire::validate_commands(payload).map_err(PlayError::CommandTree)?,
+        player_info_wire::PLAY_PLAYER_INFO_UPDATE_ID =>
+            player_info_wire::validate_player_info_update(payload).map_err(PlayError::PlayerInfo)?,
+        player_info_wire::PLAY_PLAYER_INFO_REMOVE_ID =>
+            player_info_wire::validate_player_info_remove(payload).map_err(PlayError::PlayerInfo)?,
+        recipe_sync_wire::CLIENTBOUND_PLAY =>
+            recipe_sync_wire::validate_update_recipes(payload).map_err(PlayError::RecipeSync)?,
+        _ => return decode_player_packet(id, payload),
+    }
+    // Receipt only: don't transfer the payload into session storage or any UI.
+    Ok(PlayPacket::IgnoredStartupMetadata)
+}
+
+fn decode_player_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'_>, PlayError> {
     let mut r = Reader(payload);
     let packet = match id {
         CLIENTBOUND_LOGIN => PlayPacket::Login(r.login()?),

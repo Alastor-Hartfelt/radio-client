@@ -1271,7 +1271,11 @@ impl OfflineSession {
         let event = play::decode_clientbound_packet(packet.id, &packet.payload)
             .map_err(SessionError::Play)?;
         match event {
-            PlayPacket::IgnoredServerLinks if self.phase == Phase::Play => Ok(Vec::new()),
+            PlayPacket::IgnoredServerLinks | PlayPacket::IgnoredStartupMetadata
+                if self.phase == Phase::Play =>
+            {
+                Ok(Vec::new())
+            }
             PlayPacket::Login(login) if self.phase == Phase::AwaitingPlayLogin => {
                 let layout = self
                     .dimension_layout(login.spawn.dimension_type)
