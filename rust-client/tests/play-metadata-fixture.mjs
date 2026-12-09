@@ -11,7 +11,8 @@ import {
   createPlayMetadataPeer, expectedMetadata, playMetadataPath, malformedMetadataPath, playMetadataUsername,
 } from './play-metadata-peer.mjs';
 import {
-  createPresentationPeer, presentationFrames, presentationPath, presentationRoutes, presentationText,
+  createPresentationPeer, invalidBossBarPath, invalidScoreboardPath, invalidTeamsPath,
+  presentationFrames, presentationPath, presentationRoutes, presentationText,
 } from './play-presentation-peer.mjs';
 
 const host = '127.0.0.1';
@@ -19,6 +20,12 @@ const js = '/pkg/radio_rust_web.js';
 const wasm = '/pkg/radio_rust_web_bg.wasm';
 const presentation = process.argv.includes('--presentation');
 const routes = presentation ? [playMetadataPath, ...presentationRoutes] : [playMetadataPath, malformedMetadataPath];
+const decodeFailure = new Map([
+  [malformedMetadataPath, 'CommandTree(Truncated)'],
+  [invalidScoreboardPath, 'Scoreboard(UnsupportedNumberFormat)'],
+  [invalidTeamsPath, 'Team(InvalidAction)'],
+  [invalidBossBarPath, 'BossBar(UnknownFlags)'],
+]);
 const site = createServer(async ({ url }, res) => {
   if (url === '/') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     .end('<!doctype html><p id="status"></p><canvas id="game" tabindex="0" style="width:480px;height:320px"></canvas>');
@@ -145,6 +152,7 @@ try {
     } else {
       const result = await within(page.evaluate(() => globalThis.playMetadataFixture), 'known truncated packet did not reject');
       assert.match(result.error ?? '', /invalid direct Eagler terrain exchange/i);
+      assert.ok(result.error.includes(decodeFailure.get(path)), 'the intended field validator should reject the fixture');
       assert.doesNotMatch(result.error, /Radio|help/);
       assert.equal(await canvas.getAttribute('data-frame'), null);
       for (const value of presentationText) assert.ok(!result.error.includes(value));
@@ -154,8 +162,9 @@ try {
     await within(closed, 'fixture websocket did not tear down');
     assert.equal(socketCount, 1);
     assert.equal(sent.length, sentBefore, 'metadata or initial terrain produced no additional outgoing frames');
+    const visibleText = await page.locator('body').innerText();
     for (const value of presentationText) {
-      assert.ok(!(await page.locator('body').innerText()).includes(value), 'packet text must stay out of the fixture UI');
+      assert.ok(!visibleText.includes(value), 'packet text must stay out of the fixture UI');
     }
     assert.deepEqual(peer.trace, expectedDirectPlayTrace('/terrain'), 'no replies beyond exact login, config and spawn');
     assert.equal(await page.locator('input, textarea, button, a, [role="combobox"], [role="listbox"]').count(), 0,
