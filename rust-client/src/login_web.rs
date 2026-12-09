@@ -52,22 +52,30 @@ fn wisp_error(error: WispError) -> JsValue {
     JsValue::from_str(&format!("invalid Wisp fixture exchange: {error:?}"))
 }
 
+fn send_bounded(socket: &WebSocket, message: &[u8]) -> Result<(), JsValue> {
+    if socket.ready_state() != WebSocket::OPEN {
+        return Err(JsValue::from_str("fixture socket is not open"));
+    }
+    if message.len() > MAX_BROWSER_BUFFER
+        || socket.buffered_amount() as usize > MAX_BROWSER_BUFFER - message.len()
+    {
+        return Err(JsValue::from_str(
+            "fixture browser send buffer exceeded its limit",
+        ));
+    }
+    socket.send_with_u8_array(message)
+}
+
 fn flush_wisp(
     socket: &WebSocket,
     stream: &mut WispTcpStream,
     outbox: &mut WispOutbox,
 ) -> Result<(), JsValue> {
     while stream.credits() > 0 && !outbox.is_empty() {
-        let pending = outbox.next_payload_len().unwrap_or(0).saturating_add(5);
-        if socket.buffered_amount() as usize > MAX_BROWSER_BUFFER.saturating_sub(pending) {
-            return Err(JsValue::from_str(
-                "Wisp browser send buffer exceeded its limit",
-            ));
-        }
         let Some(frame) = outbox.next_message(stream).map_err(wisp_error)? else {
             break;
         };
-        socket.send_with_u8_array(&frame)?;
+        send_bounded(socket, &frame)?;
     }
     Ok(())
 }
@@ -182,7 +190,7 @@ impl Probe {
 
     fn send_tcp(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         match &mut self.transport {
-            Transport::Raw => self.socket.send_with_u8_array(bytes),
+            Transport::Raw => send_bounded(&self.socket, bytes),
             Transport::Wisp { stream, outbox, .. } => {
                 enqueue_wisp(outbox, bytes)?;
                 flush_wisp(&self.socket, stream, outbox)
