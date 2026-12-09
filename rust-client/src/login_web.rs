@@ -456,6 +456,9 @@ impl Probe {
                         .is_some_and(|live| live.started && live.last_motion.is_some())
                         && outbox.is_empty() =>
                 {
+                    self.session.finish_play_input().map_err(|error| {
+                        JsValue::from_str(&format!("incomplete play stream: {error:?}"))
+                    })?;
                     return Ok(true);
                 }
                 WispEvent::Closed(reason) => {

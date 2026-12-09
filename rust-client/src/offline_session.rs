@@ -20,6 +20,7 @@ use crate::{
     login::{self, ClientboundLogin, LoginError, WireUuid},
     network_chunk::{NetworkChunk, NetworkChunkError, NetworkLight},
     play::{self, Movement, MovementChange, PlayError, PlayPacket, PlayerPosition},
+    play_bundle::{BundleError, BundleEvent, PlayBundle},
     play_liveness::{self, LivenessError, PlayLiveness},
     play_metadata::{self, PlayMetadataError},
     play_updates::{self, Transform, UpdateError},
@@ -73,6 +74,7 @@ pub enum SessionError {
     PlayUpdate(UpdateError),
     PlayMetadata(PlayMetadataError),
     PlayLiveness(LivenessError),
+    PlayBundle(BundleError),
     WrongPhase,
     RepeatedCompression,
     EncryptionRequired,
@@ -127,6 +129,7 @@ pub struct OfflineSession {
     position_revision: u64,
     interactions: InteractionAck,
     chunk_pacer: Option<ChunkPacer>,
+    play_bundle: PlayBundle,
     inventory: ClientInventory,
     entities: EntityCache,
     velocity: std::collections::BTreeMap<i32, [f64; 3]>,
@@ -399,7 +402,21 @@ impl OfflineSession {
         let send = match self.phase {
             Phase::Login => self.step_login(&packet)?,
             Phase::Configuration => self.step_configuration(&packet)?,
-            Phase::AwaitingPlayLogin | Phase::Play => self.step_play(&packet)?,
+            Phase::AwaitingPlayLogin | Phase::Play => match self
+                .play_bundle
+                .accept(packet)
+                .map_err(SessionError::PlayBundle)?
+            {
+                BundleEvent::Single(packet) => self.step_play(&packet)?,
+                BundleEvent::Pending => Vec::new(),
+                BundleEvent::Complete(packets) => {
+                    let mut replies = Vec::new();
+                    for packet in packets {
+                        replies.extend(self.step_play(&packet)?);
+                    }
+                    replies
+                }
+            },
 
             _ => return Err(SessionError::WrongPhase),
         };
@@ -408,6 +425,12 @@ impl OfflineSession {
             packet_complete: true,
             send,
         })
+    }
+
+    pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
+        self.play_bundle
+            .finish_stream()
+            .map_err(SessionError::PlayBundle)
     }
 
     fn step_login(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
@@ -659,8 +682,7 @@ impl OfflineSession {
             {
                 return self.step_entity(packet);
             }
-            play_liveness::CLIENTBOUND_BUNDLE_DELIMITER
-            | play_liveness::CLIENTBOUND_PING
+            play_liveness::CLIENTBOUND_PING
             | play_liveness::CLIENTBOUND_SERVER_DATA
             | play_liveness::CLIENTBOUND_SET_TIME
             | play_liveness::CLIENTBOUND_TICKING_STATE
