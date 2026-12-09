@@ -8,16 +8,19 @@ import {
   createDirectInteractivePeer, directInteractiveUsername, expectedDirectInteractiveTrace,
 } from './direct-interactive-peer.mjs';
 import { fixtureSlabChunk, slabFixture } from './slab-terrain-peer.mjs';
+import { createMenuSwapPeer } from './menu-swap-peer.mjs';
+
+const webgpu = process.argv.includes('--webgpu');
 
 const jsPath = '/pkg/radio_rust_web.js';
 const wasmPath = '/pkg/radio_rust_web_bg.wasm';
 const server = http.createServer(async ({ url }, res) => {
   if (url === '/') return res.writeHead(200, { 'Content-Type': 'text/html' })
     .end('<!doctype html><p id="status"></p><canvas id="game" tabindex="0" style="width:480px;height:320px"></canvas>');
-  if (url !== jsPath && url !== wasmPath) return res.writeHead(404).end();
+  if (url !== jsPath && url !== wasmPath && url !== '/webgpu.js') return res.writeHead(404).end();
   try {
     const bytes = await readFile(new URL('../site' + url, import.meta.url));
-    res.writeHead(200, { 'Content-Type': url === jsPath ? 'text/javascript' : 'application/wasm' }).end(bytes);
+    res.writeHead(200, { 'Content-Type': url !== wasmPath ? 'text/javascript' : 'application/wasm' }).end(bytes);
   } catch {
     res.writeHead(500).end();
   }
@@ -25,7 +28,7 @@ const server = http.createServer(async ({ url }, res) => {
 const wsServer = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 const errors = [];
 const sessions = new Map();
-const routes = new Set(['/first', '/reconnect', '/early-close', '/slabs']);
+const routes = new Set(['/first', '/reconnect', '/early-close', '/slabs', '/inventory', '/gpu-fallback', '/gpu-handoff']);
 server.on('upgrade', (req, socket, head) => {
   if (!routes.has(req.url) || req.headers.origin !== 'http://127.0.0.1:' + server.address().port) {
     socket.destroy();
@@ -70,7 +73,7 @@ wsServer.on('connection', (socket, { url }) => {
       return true;
     };
   }
-  const peer = createDirectInteractivePeer(options);
+  const peer = url === '/inventory' ? createMenuSwapPeer(options) : createDirectInteractivePeer(options);
   const session = { peer, socket, slabHits };
   sessions.set(url, session);
   socket.on('message', (bytes, binary) => {
@@ -106,12 +109,48 @@ async function open(route, page = null) {
   page ??= await browser.newPage();
   page.on('pageerror', error => errors.push(error));
   await page.goto(origin);
-  await page.evaluate(async ({ url, username, jsPath }) => {
+  await page.evaluate(async ({ url, username, jsPath, backendMode, route }) => {
     const mod = await import(jsPath);
     await mod.default();
-    globalThis.directResult = Promise.resolve(mod.probe_eagler_local_interactive(url, username))
-      .then(ok => ({ ok }), error => ({ error: String(error) }));
-  }, { url: origin.replace(/^http:/, 'ws:') + route, username: directInteractiveUsername, jsPath });
+    let start = () => mod.probe_eagler_local_interactive(url, username);
+    if (route === '/inventory') {
+      start = () => mod.probe_eagler_local_inventory(url, username);
+    } else if (route === '/gpu-handoff') {
+      // This injected callback checks the Rust/Wasm adapter, not GPU pixels.
+      const calls = { upload: [], draw: 0 };
+      globalThis.gpuFixtureCalls = calls;
+      start = () => mod.probe_eagler_local_interactive_webgpu(url, username,
+        (uniforms, width, height) => {
+          if (!(uniforms instanceof Float32Array) || uniforms.length !== 20 ||
+              !uniforms.every(Number.isFinite) || width < 1 || height < 1) throw new Error('invalid GPU draw input');
+          calls.draw++;
+        },
+        vertices => {
+          if (!(vertices instanceof Float32Array) || vertices.length % 27 !== 0 ||
+              !vertices.every(Number.isFinite)) throw new Error('invalid GPU mesh upload');
+          calls.upload.push(vertices.length / 9);
+        });
+    } else if (backendMode !== 'webgl2') {
+      const canvas = document.querySelector('#game');
+      const status = document.querySelector('#status');
+      if (backendMode === 'gpu-fallback') Object.defineProperty(navigator, 'gpu', { value: undefined });
+      try {
+        const { makeWebGpuRenderer } = await import('/webgpu.js');
+        const backend = await makeWebGpuRenderer(canvas, () => new Float32Array(), reason => {
+          status.dataset.deviceError = reason;
+        });
+        start = () => mod.probe_eagler_local_interactive_webgpu(url, username, backend.draw, backend.replaceMesh);
+        globalThis.fixtureGpu = backend;
+      } catch (error) {
+        if (backendMode === 'webgpu') throw error;
+        status.dataset.fallback = String(error);
+        canvas.replaceWith(canvas.cloneNode(true));
+      }
+    }
+    globalThis.directResult = Promise.resolve(start()).then(ok => ({ ok }), error => ({ error: String(error) }));
+  }, { url: origin.replace(/^http:/, 'ws:') + route, username: directInteractiveUsername, jsPath,
+    route, backendMode: route === '/gpu-fallback' ? 'gpu-fallback' :
+      (webgpu && route !== '/early-close' ? 'webgpu' : 'webgl2') });
   return page;
 }
 async function result(page) {
@@ -120,7 +159,9 @@ async function result(page) {
 
 try {
   browser = await chromium.launch({
-    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+    args: ['--enable-unsafe-swiftshader', '--ignore-gpu-blocklist',
+      ...(webgpu ? ['--use-angle=vulkan', '--enable-features=Vulkan', '--disable-vulkan-surface',
+        '--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader'] : ['--use-angle=swiftshader'])],
   });
   const early = await open('/early-close');
   assert.match((await result(early)).error ?? '', /closed before clean interactive completion/);
@@ -131,6 +172,7 @@ try {
   await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
     null, { timeout: 4000 });
   const { peer, socket } = sessions.get('/first');
+  assert.equal(await page.locator('#status').getAttribute('data-renderer'), webgpu ? 'webgpu' : 'webgl2');
   assert.deepEqual(peer.trace, expectedDirectInteractiveTrace());
   await eventually(() => peer.chunkAcks === 1 && peer.keepAliveReplies === 1);
   await canvas.focus();
@@ -232,8 +274,91 @@ try {
   slabs.socket.close(1000, 'slab fixture complete');
   assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
   await eventually(() => slabs.peer.closed?.code === 1000);
+
+  await open('/inventory', page);
+  await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
+    null, { timeout: 4000 });
+  const inv = sessions.get('/inventory');
+  await eventually(() => inv.peer.keepAliveReplies === 1 && inv.peer.chunkAcks === 1);
+  const swap = page.locator('#fixture-inventory-swap');
+  const hotbar = page.locator('#fixture-hotbar');
+  async function swapState(state) {
+    await page.waitForFunction(state => document.querySelector('#fixture-inventory-swap')?.dataset.state === state,
+      state, { timeout: 4000 });
+  }
+  async function held(label) {
+    await page.waitForFunction(label => document.querySelector('#fixture-hotbar')?.textContent.includes(label),
+      label, { timeout: 4000 });
+  }
+  await swapState('waiting');
+  assert.ok(await swap.isDisabled());
+  await swap.dispatchEvent('click');
+  assert.equal(inv.peer.swapClicks, 0);
+  inv.peer.offerSnapshot();
+  await swapState('ready');
+  await held('[1: item 9 ×3]');
+  await swap.dispatchEvent('click');
+  assert.equal(inv.peer.swapClicks, 0);
+  await swap.click();
+  await eventually(() => inv.peer.swapClicks === 1);
+  await swapState('pending');
+  inv.peer.repeatSnapshot();
+  inv.peer.sendPartialRevision();
+  inv.peer.keepAlive();
+  await eventually(() => inv.peer.keepAliveReplies >= 2);
+  assert.ok(await swap.isDisabled());
+  assert.equal(await swap.getAttribute('data-state'), 'pending');
+  assert.match(await hotbar.textContent(), /item 9 ×3/);
+  await swap.dispatchEvent('click');
+  assert.equal(inv.peer.swapClicks, 1);
+  inv.peer.applyFullSwap();
+  await swapState('ready');
+  await held('[1: item 1 ×2]');
+  inv.peer.openForeignScreen();
+  await swapState('unavailable');
+  assert.ok(await swap.isDisabled());
+  await swap.dispatchEvent('click');
+  assert.equal(inv.peer.swapClicks, 1);
+  await canvas.focus();
+  await page.keyboard.down('w');
+  try { await eventually(() => inv.peer.movement.length > 0); }
+  finally { await page.keyboard.up('w'); }
+  inv.socket.close(1000, 'inventory fixture complete');
+  assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
+  await eventually(() => inv.peer.closed?.code === 1000);
+
+  await open('/gpu-fallback', page);
+  await page.waitForFunction(() => document.querySelector('#status').dataset.renderer === 'webgl2',
+    null, { timeout: 4000 });
+  assert.match(await page.locator('#status').getAttribute('data-fallback'), /WebGPU is unavailable/);
+  const fallback = sessions.get('/gpu-fallback');
+  await canvas.focus();
+  await page.keyboard.down('w');
+  try { await eventually(() => fallback.peer.movement.length > 0 && fallback.peer.keepAliveReplies === 1 && fallback.peer.chunkAcks === 1); }
+  finally { await page.keyboard.up('w'); }
+  fallback.socket.close(1000, 'fallback fixture complete');
+  assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
+  await eventually(() => fallback.peer.closed?.code === 1000);
+
+  await open('/gpu-handoff', page);
+  await page.waitForFunction(() => document.querySelector('#status').dataset.renderer === 'webgpu' &&
+    globalThis.gpuFixtureCalls?.draw > 0, null, { timeout: 4000 });
+  const handoff = sessions.get('/gpu-handoff');
+  await eventually(() => handoff.peer.keepAliveReplies === 1 && handoff.peer.chunkAcks === 1);
+  handoff.peer.forget();
+  await page.waitForFunction(() => gpuFixtureCalls.upload.at(-1) === 0, null, { timeout: 4000 });
+  handoff.peer.resend();
+  await page.waitForFunction(() => gpuFixtureCalls.upload.includes(0) &&
+    gpuFixtureCalls.upload.at(-1) > 0, null, { timeout: 4000 });
+  await canvas.focus();
+  await page.keyboard.down('w');
+  try { await eventually(() => handoff.peer.movement.length > 0 && handoff.peer.chunkAcks === 2); }
+  finally { await page.keyboard.up('w'); }
+  handoff.socket.close(1000, 'gpu handoff complete');
+  assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
+  await eventually(() => handoff.peer.closed?.code === 1000);
   assert.deepEqual(errors, []);
-  console.log('Chromium/WASM sustained direct EaglerX loopback movement, collision, unload/reload, keepalive, fresh rejoin, and slab-specific browser hits.');
+  console.log('Chromium/WASM ' + (webgpu ? 'WebGPU' : 'WebGL2') + ': sustained direct EaglerX, dynamic terrain, authoritative inventory and startup fallback; WebGPU callback handoff checked separately.');
 } finally {
   await browser?.close();
   for (const client of wsServer.clients) client.terminate();
