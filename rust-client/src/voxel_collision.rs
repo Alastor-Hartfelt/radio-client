@@ -504,7 +504,7 @@ mod tests {
         world.set_block(0, 1, 0, 13_331);
         world.set_block(0, -1, 0, 5);
         let feet = [0.5, 0.0, 0.5];
-        let loaded_above_floor = |[_, y, _]| y >= 0;
+        let loaded_above_floor = |[_, y, _]: [i32; 3]| y >= 0;
         assert_eq!(stance_clearance(&world, feet, PlayerStance::Crouching, loaded_above_floor), StanceClearance::Fits);
         assert_eq!(stance_clearance(&world, feet, PlayerStance::Standing, loaded_above_floor), StanceClearance::Obstructed);
         assert_eq!(PlayerStance::Standing.eye_from_feet(feet), Some([0.5, f64::from(1.62_f32), 0.5]));

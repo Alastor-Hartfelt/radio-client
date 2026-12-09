@@ -142,7 +142,8 @@ pub mod entity_visual;
 pub mod scene_revisions;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod live_mesh_cache;
-pub mod mesh_upload;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod mesh_upload;
 
 pub mod server_links;
 
