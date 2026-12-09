@@ -5,17 +5,51 @@ use js_sys::{ArrayBuffer, Function, Promise, Uint8Array};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{BinaryType, Event, MessageEvent, WebSocket, Window};
 
-use crate::{eagler_config_fixture::DirectEaglerFixture, loopback_fixture};
+use crate::{
+    browser, direct_play::DirectPlay, direct_transport, eagler_config_fixture::DirectEaglerFixture,
+    loopback_fixture,
+};
 
 const DEADLINE_MS: i32 = 5_000;
 // Largest version response: opcode, two u16 versions, two u8-length strings,
 // and four no-auth fields. The supported configuration fixture packets fit.
 const MAX_MESSAGE_BYTES: usize = 1 + 2 + 2 + 2 * (1 + 255) + 4;
 const MAX_EXCHANGE_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
+const TERRAIN_READY: &str = "Synthetic direct EaglerX terrain loaded";
 const FINISHED: &str = "Direct EaglerX v5 fixture configuration finished (not in play)";
 
+enum Fixture {
+    Configuration(DirectEaglerFixture),
+    Terrain(DirectPlay),
+}
+
+impl Fixture {
+    fn message_limit(&self) -> usize {
+        match self {
+            Self::Terrain(session) if session.handshake_complete() => {
+                direct_transport::MAX_MESSAGE_BYTES
+            }
+            _ => MAX_MESSAGE_BYTES,
+        }
+    }
+
+    fn exchange_limit(&self) -> usize {
+        match self {
+            Self::Configuration(_) => MAX_EXCHANGE_BYTES,
+            Self::Terrain(_) => 8 * 1024 * 1024,
+        }
+    }
+
+    fn result_label(&self) -> &'static str {
+        match self {
+            Self::Configuration(_) => FINISHED,
+            Self::Terrain(_) => TERRAIN_READY,
+        }
+    }
+}
+
 struct Probe {
-    fixture: DirectEaglerFixture,
+    fixture: Fixture,
     socket: WebSocket,
     window: Window,
     timer: Option<i32>,
@@ -47,7 +81,9 @@ impl Probe {
         let _ = self.socket.close();
         match result {
             Ok(()) => {
-                let _ = self.resolve.call1(&JsValue::UNDEFINED, &err(FINISHED));
+                let _ = self
+                    .resolve
+                    .call1(&JsValue::UNDEFINED, &err(self.fixture.result_label()));
             }
             Err(error) => {
                 let _ = self.reject.call1(&JsValue::UNDEFINED, &error);
@@ -64,21 +100,54 @@ impl Probe {
             .dyn_into::<ArrayBuffer>()
             .map_err(|_| err("direct Eagler fixture sent non-binary data"))?;
         let len = source.byte_length() as usize;
-        if len == 0 || len > MAX_MESSAGE_BYTES || len > MAX_EXCHANGE_BYTES - self.bytes_received {
+        if len == 0
+            || len > self.fixture.message_limit()
+            || len
+                > self
+                    .fixture
+                    .exchange_limit()
+                    .saturating_sub(self.bytes_received)
+        {
             return Err(err(
                 "direct Eagler fixture exceeded its receive limits or sent empty data",
             ));
         }
         self.bytes_received += len;
         let bytes = Uint8Array::new(&source).to_vec();
-        if let Some(outgoing) = self.fixture.receive(&bytes).map_err(|error| {
-            err(&format!(
-                "invalid direct Eagler fixture exchange: {error:?}"
-            ))
-        })? {
-            self.socket.send_with_u8_array(&outgoing)?;
+        match &mut self.fixture {
+            Fixture::Configuration(fixture) => {
+                if let Some(outgoing) = fixture.receive(&bytes).map_err(|error| {
+                    err(&format!(
+                        "invalid direct Eagler fixture exchange: {error:?}"
+                    ))
+                })? {
+                    self.socket.send_with_u8_array(&outgoing)?;
+                }
+                Ok(fixture.finished())
+            }
+            Fixture::Terrain(fixture) => {
+                for outgoing in fixture.receive(&bytes).map_err(|error| {
+                    err(&format!(
+                        "invalid direct Eagler terrain exchange: {error:?}"
+                    ))
+                })? {
+                    self.socket.send_with_u8_array(&outgoing)?;
+                }
+                let Some(result) = fixture.take_terrain() else {
+                    return Ok(false);
+                };
+                browser::start_network_fixture(
+                    result.chunk.world,
+                    result.chunk.column,
+                    result.layout.min_y(),
+                    result.layout.section_count(),
+                    result.pose.position,
+                    result.pose.rotation.yaw,
+                    result.pose.rotation.pitch,
+                )?;
+                Ok(true)
+            }
         }
-        Ok(self.fixture.finished())
     }
 }
 
@@ -86,13 +155,34 @@ impl Probe {
 /// endpoints, the original client, or entering Play on an actual server.
 #[wasm_bindgen]
 pub fn probe_eagler_local_configuration(url: &str, username: &str) -> Result<Promise, JsValue> {
+    open_fixture(url, username, false)
+}
+
+/// Loopback direct v5 Configuration, Play spawn and one terrain column only.
+/// Controls after capture are local, and no public server or account is used.
+#[wasm_bindgen]
+pub fn probe_eagler_local_terrain(url: &str, username: &str) -> Result<Promise, JsValue> {
+    open_fixture(url, username, true)
+}
+
+fn open_fixture(url: &str, username: &str, terrain: bool) -> Result<Promise, JsValue> {
     loopback_fixture::port(url)
         .ok_or_else(|| err("direct Eagler fixture requires ws://127.0.0.1:<port>"))?;
-    let mut fixture = DirectEaglerFixture::new(username)
-        .map_err(|error| err(&format!("invalid direct Eagler fixture request: {error:?}")))?;
-    let first = fixture
-        .first_message()
-        .map_err(|error| err(&format!("could not begin direct Eagler fixture: {error:?}")))?;
+    let (fixture, first) = if terrain {
+        let mut session = DirectPlay::new(username)
+            .map_err(|e| err(&format!("invalid direct play request: {e:?}")))?;
+        let first = session
+            .begin()
+            .map_err(|e| err(&format!("direct play could not begin: {e:?}")))?;
+        (Fixture::Terrain(session), first)
+    } else {
+        let mut session = DirectEaglerFixture::new(username)
+            .map_err(|e| err(&format!("invalid direct Eagler fixture request: {e:?}")))?;
+        let first = session
+            .first_message()
+            .map_err(|e| err(&format!("could not begin direct Eagler fixture: {e:?}")))?;
+        (Fixture::Configuration(session), first)
+    };
     let window = web_sys::window().ok_or_else(|| err("browser window required"))?;
     let socket = WebSocket::new(url)?;
     socket.set_binary_type(BinaryType::Arraybuffer);
