@@ -2370,6 +2370,38 @@ mod tests {
     }
 
     #[test]
+    fn direct_head_yaw_is_generation_bound_and_bundle_atomic() {
+        fn packet(s: &mut OfflineSession, id: i32, payload: &[u8]) -> Result<Vec<u8>, SessionError> {
+            s.step_direct_packet(Packet { id, payload: payload.to_vec() })
+        }
+        let mut s = OfflineSession::default();
+        s.arm_fixture_head_yaw().unwrap();
+        assert_eq!(s.arm_fixture_head_yaw(), Err(SessionError::WrongPhase));
+        s.phase = Phase::Play;
+        let snapshot = EntitySnapshot {
+            id: 42, kind: crate::entity_registry::PIG, position: [1.0, 2.0, 3.0],
+            yaw: 12.0, pitch: 7.0, on_ground: false,
+        };
+        s.entities.insert(snapshot).unwrap();
+        packet(&mut s, 0, &[]).unwrap();
+        packet(&mut s, entity_wire::CLIENTBOUND_ROTATE_HEAD, &[42, 0x40]).unwrap();
+        packet(&mut s, entity_wire::CLIENTBOUND_ROTATE_HEAD, &[42, 0xc0]).unwrap();
+        assert!(s.take_fixture_head_yaw().is_empty());
+        packet(&mut s, 0, &[]).unwrap();
+        let facts = s.take_fixture_head_yaw();
+        assert_eq!(facts, vec![(EntityLifetime {
+            id: 42, generation: s.entities.generation(42).unwrap()
+        }, -90.0)]);
+        assert_eq!(s.entities.get(42), Some(&snapshot));
+        assert!(packet(&mut s, entity_wire::CLIENTBOUND_ROTATE_HEAD, &[99, 0x40]).unwrap().is_empty());
+        assert!(s.take_fixture_head_yaw().is_empty());
+
+        packet(&mut s, entity_wire::CLIENTBOUND_ROTATE_HEAD, &[42, 0]).unwrap();
+        assert!(packet(&mut s, entity_wire::CLIENTBOUND_ROTATE_HEAD, &[42, 0, 0]).is_err());
+        assert!(s.take_fixture_head_yaw().is_empty());
+    }
+
+    #[test]
     fn direct_pickup_notice_is_bounded_and_never_mutates_item_or_inventory() {
         fn direct(s: &mut OfflineSession, id: i32, payload: &[u8]) -> Result<Vec<u8>, SessionError> {
             s.step_direct_packet(Packet { id, payload: payload.to_vec() })
