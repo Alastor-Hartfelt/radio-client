@@ -281,6 +281,15 @@ mod tests {
             (118, Material::Sand),
             (123, Material::RedSand),
             (124, Material::Gravel),
+            (578, Material::Sandstone),
+            (579, Material::Sandstone),
+            (580, Material::Sandstone),
+            (6_928, Material::CompactSnow),
+            (13_247, Material::RedSandstone),
+            (13_248, Material::RedSandstone),
+            (13_249, Material::RedSandstone),
+            (13_481, Material::Sandstone),
+            (13_483, Material::RedSandstone),
             (6_946, Material::Clay),
             (23_452, Material::Tuff),
             (27_160, Material::Calcite),
@@ -406,7 +415,7 @@ mod tests {
             );
             assert_eq!(cache.world().block(3, 4, 5), raw);
         }
-        for raw in [562, 5_318, 5_327, 6_927, 6_928, 14_814, 14_816] {
+        for raw in [562, 5_318, 5_327, 6_927, 14_814, 14_816] {
             assert!(matches!(
                 NetworkChunk::decode(&column(raw), layout, 1),
                 Err(NetworkChunkError::Projection(TerrainViewError::UnknownState { state, .. })) if state == raw

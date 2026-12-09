@@ -454,6 +454,14 @@ mod tests {
         assert_eq!(shape(6_919).overlaps_world([0, 0, 0], probe), Some(false));
         assert_eq!(shape(6_920).overlaps_world([0, 0, 0], probe), Some(true));
         assert_eq!(lookup_block_shape(6_927), ShapeLookup::Unverified);
-        assert_eq!(lookup_block_shape(6_928), ShapeLookup::Unverified);
+        let compact = shape(6_928);
+        assert_eq!(compact.bounds, FULL);
+        assert_eq!(compact.collision_bounds(), Some(FULL));
+        assert_eq!(compact.visual_bounds(), FULL);
+        assert_eq!(compact.occlusion, SolidOcclusion::FullBlock);
+        assert_eq!(
+            compact.material,
+            ShapeMaterial::FullTerrain(FullTerrainMaterial::CompactSnow)
+        );
     }
 }

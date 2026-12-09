@@ -50,6 +50,9 @@ pub enum FullTerrainMaterial {
     Calcite,
     Deepslate,
     CobbledDeepslate,
+    Sandstone,
+    RedSandstone,
+    CompactSnow,
 }
 
 impl FullTerrainMaterial {
@@ -58,7 +61,7 @@ impl FullTerrainMaterial {
     }
 }
 
-const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 13] = [
+const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 16] = [
     FullTerrainMaterial::Granite,
     FullTerrainMaterial::Diorite,
     FullTerrainMaterial::Andesite,
@@ -72,6 +75,9 @@ const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 13] = [
     FullTerrainMaterial::Calcite,
     FullTerrainMaterial::Deepslate,
     FullTerrainMaterial::CobbledDeepslate,
+    FullTerrainMaterial::Sandstone,
+    FullTerrainMaterial::RedSandstone,
+    FullTerrainMaterial::CompactSnow,
 ];
 
 const _: () = {
@@ -120,6 +126,12 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
         118 => Some(PreviewBlock::FullTerrain(Sand)),
         123 => Some(PreviewBlock::FullTerrain(RedSand)),
         124 => Some(PreviewBlock::FullTerrain(Gravel)),
+        // 26.2 block behavior uses unit-cube collision/outline index 1.
+        // Client models at mcmeta a4151022c4c3870ac75e8d3a90e5c28e81137b60
+        // independently inherit the six-faced 16x16x16 block/cube model.
+        578..=580 | 13_481 => Some(PreviewBlock::FullTerrain(Sandstone)),
+        13_247..=13_249 | 13_483 => Some(PreviewBlock::FullTerrain(RedSandstone)),
+        6_928 => Some(PreviewBlock::FullTerrain(CompactSnow)),
         6_946 => Some(PreviewBlock::FullTerrain(Clay)),
         23_452 => Some(PreviewBlock::FullTerrain(Tuff)),
         27_160 => Some(PreviewBlock::FullTerrain(Calcite)),
@@ -181,6 +193,15 @@ mod tests {
             (118, Sand),
             (123, RedSand),
             (124, Gravel),
+            (578, Sandstone),
+            (579, Sandstone),
+            (580, Sandstone),
+            (6_928, CompactSnow),
+            (13_247, RedSandstone),
+            (13_248, RedSandstone),
+            (13_249, RedSandstone),
+            (13_481, Sandstone),
+            (13_483, RedSandstone),
             (6_946, Clay),
             (23_452, Tuff),
             (27_160, Calcite),
@@ -204,7 +225,10 @@ mod tests {
             );
         }
         assert_eq!(preview_block(7), Some(PreviewBlock::Other)); // polished andesite, not claimed
-        assert_eq!(full_terrain_material(FULL_TERRAIN_LOCAL_BASE + 13), None);
+        for raw in [581, 6_927, 13_250, 13_480, 13_482, 13_484] {
+            assert_eq!(preview_block(raw), Some(PreviewBlock::Other));
+        }
+        assert_eq!(full_terrain_material(FULL_TERRAIN_LOCAL_BASE + 16), None);
         assert_eq!(full_terrain_material(0x8000 | 7), None);
         assert_eq!(full_terrain_material(0x1_7f00), None);
     }

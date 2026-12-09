@@ -287,9 +287,9 @@ mod tests {
             assert!(is_verified_projected_state(state));
             assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | state), None);
         }
-        // Glass, ice, full snow block, and neighboring non-shapes remain
-        // outside this narrow strict slice.
-        for state in [562, 5_318, 5_327, 6_927, 6_928, 14_814, 14_816] {
+        // Glass, ice, and neighboring non-shapes remain outside this
+        // narrow strict slice.
+        for state in [562, 5_318, 5_327, 6_927, 14_814, 14_816] {
             assert_eq!(network_preview_voxel(state), None);
             assert!(!is_verified_projected_state(state));
             let tagged =

@@ -343,6 +343,9 @@ fn network_color(state: u32) -> [f32; 3] {
             Calcite => [0.84, 0.83, 0.76],
             Deepslate => [0.30, 0.35, 0.41],
             CobbledDeepslate => [0.36, 0.37, 0.43],
+            Sandstone => [0.77, 0.69, 0.50],
+            RedSandstone => [0.71, 0.37, 0.19],
+            CompactSnow => [0.89, 0.94, 0.98],
         };
     }
 
@@ -907,6 +910,26 @@ mod tests {
         assert!(!left.chunks_exact(9).any(|v| v[3] == 1.0));
         assert!(!right.chunks_exact(9).any(|v| v[0] == 0.0 && v[3] == -1.0));
     }
+    #[test]
+    fn compact_snow_and_sandstone_families_are_unit_cubes_at_a_column_seam() {
+        use crate::terrain_view::network_preview_voxel;
+        let mut world = World::default();
+        for (x, raw) in [(-1, 6_928), (0, 580), (1, 13_483)] {
+            world.set_block(x, 0, 0, network_preview_voxel(raw).unwrap().world_state());
+        }
+        let left = network_vertices(&world, None, [-1, 0], 0, 1).unwrap();
+        let right = network_vertices(&world, None, [0, 0], 0, 1).unwrap();
+        assert_eq!(left.len(), 5 * 6 * 9);
+        assert_eq!(right.len(), 9 * 6 * 9);
+        assert!(left.chunks_exact(9).all(|v| v[6..9] == [0.89, 0.94, 0.98]));
+        assert!(left.chunks_exact(9).any(|v| v[1] == 1.0 && v[4] == 1.0));
+        assert!(!left.chunks_exact(9).any(|v| v[3] == 1.0));
+        assert!(!right.chunks_exact(9).any(|v| v[0] == 0.0 && v[3] == -1.0));
+        for (color, count) in [([0.77, 0.69, 0.50], 24), ([0.71, 0.37, 0.19], 30)] {
+            assert_eq!(right.chunks_exact(9).filter(|v| v[6..9] == color).count(), count);
+        }
+    }
+
     #[test]
     fn low_terrain_uses_verified_height_and_own_cell_light_on_its_top() {
         use crate::{
