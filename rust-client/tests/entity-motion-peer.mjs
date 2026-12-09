@@ -102,3 +102,81 @@ export function createEntityMotionPeer({ send }) {
     terrainMutated: { enumerable: true, get: () => mutated },
   });
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { test } = await import('node:test');
+  const hex = value => Buffer.from(value.replaceAll(' ', ''), 'hex');
+  const open = [
+    '0102000100050001030805526164696f04746573740000', '0405526164696f000000000000', '08',
+    '0005656e5f75730800017f01000000', '0700', '0580000025', '03', '00ac02',
+    '1f40200000000000003ff00000000000004028000000000000433400000000000000',
+  ].map(hex);
+
+  function start() {
+    const sent = [];
+    const peer = createEntityMotionPeer({ send: body => sent.push(body) });
+    assert.throws(() => peer.spawnEntity(), /acknowledged terrain/);
+    for (const body of open) peer.receive(body, true);
+    const column = sent.at(-3);
+    const storage = column.length - 7 - 2 - 2048;
+    const terrainRow = column.readBigUInt64BE(storage + (16 + 9) * 8);
+    assert.equal(Number((terrainRow >> 40n) & 15n), 0, 'target of terrain update starts as resident air');
+    assert.throws(() => peer.spawnEntity(), /acknowledged terrain/);
+    peer.receive(hex('0b 40800000'), true);
+    const heartbeat = sent.at(-1);
+    assert.equal(heartbeat[0], 0x2c);
+    peer.receive(Buffer.concat([hex('1c'), heartbeat.subarray(1)]), true);
+    return { peer, sent };
+  }
+
+  test('ordered pig spawn, signed relative displacement, unrelated terrain update, absolute teleport, removal', () => {
+    const { peer, sent } = start();
+    const startIndex = sent.length;
+    peer.spawnEntity();
+    peer.moveEntity();
+    assert.equal(peer.entityState, 'moved');
+    peer.mutateTerrain();
+    assert.equal(peer.entityState, 'moved', 'terrain update must not rewrite fixture entity phase');
+    peer.teleportEntity();
+    peer.removeEntity();
+    assert.equal(peer.entityState, 'removed');
+    assert.ok(peer.terrainMutated);
+    assert.deepEqual(peer.entityEvents, ['spawn', 'move', 'terrain', 'teleport', 'remove']);
+    const [spawn, move, terrain, teleport, remove] = sent.slice(startIndex);
+    assert.deepEqual(sent.slice(startIndex).map(body => body[0]), [1, 0x35, 8, 0x7d, 0x4d]);
+    assert.equal(spawn.length, 48);
+    assert.deepEqual(spawn.subarray(0, 2), hex('01 2a'));
+    assert.equal(spawn[18], 100);
+    assert.deepEqual([19, 27, 35].map(offset => spawn.readDoubleBE(offset)), [8.5, 1, 10.75]);
+    assert.deepEqual(spawn.subarray(43), Buffer.alloc(5));
+    assert.deepEqual(move, hex('35 2a 0800 0000 fc00 01'));
+    const deltas = [2, 4, 6].map(offset => move.readInt16BE(offset));
+    const moved = [8.5, 1, 10.75].map((value, axis) => value + deltas[axis] / 4096);
+    assert.deepEqual(moved, f.moved);
+    assert.deepEqual(terrain, hex('08 0000028000009001 01'));
+    assert.equal(teleport.length, 63);
+    const absolute = [2, 10, 18].map(offset => teleport.readDoubleBE(offset));
+    assert.deepEqual(absolute, [5.5, 1, 8.5]);
+    assert.ok(Math.hypot(...absolute.map((value, index) => value - moved[index])) > 4);
+    assert.deepEqual(teleport.subarray(26, 50), Buffer.alloc(24));
+    assert.equal(teleport.readFloatBE(50), 90);
+    assert.deepEqual(teleport.subarray(54), hex('0000 0000 0000 0000 01'));
+    assert.deepEqual(remove, hex('4d 01 2a'));
+    peer.observeClose(1000);
+  });
+
+  test('out-of-order and duplicate commands emit no wire packets', () => {
+    const { peer, sent } = start();
+    const count = sent.length;
+    for (const command of [peer.moveEntity, peer.teleportEntity, peer.mutateTerrain, peer.removeEntity]) {
+      assert.throws(command, /fixture entity|small movement|spawning/);
+    }
+    assert.equal(sent.length, count);
+    peer.spawnEntity();
+    assert.throws(peer.spawnEntity, /once/);
+    peer.mutateTerrain();
+    assert.throws(peer.mutateTerrain, /active fixture entity/);
+    assert.throws(() => peer.receive(hex('00 2a'), true), /unsolicited teleport ACK/);
+    assert.deepEqual(peer.entityEvents, ['spawn', 'terrain']);
+  });
+}
