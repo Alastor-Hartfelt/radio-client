@@ -1061,8 +1061,8 @@ impl Probe {
                     return Ok(self.waiting_for_flush && outbox.is_empty());
                 }
                 WispEvent::Closed(WispServerClose::Voluntary)
-                    if self
-                        .live
+                    if self.observation_minimum_ms.is_none()
+                        && self.live
                         .as_ref()
                         .is_some_and(|live| live.started && live.last_motion.is_some())
                         && outbox.is_empty() =>
