@@ -23,7 +23,7 @@ const cases = new Map([
   ['/split-message', { exchanges: [[hello, [offer.subarray(0, 1), offer.subarray(1)]]], error: /InvalidMessage/i }],
   ['/text', { exchanges: [[hello, ['not binary']]], error: /non-binary/i }],
   ['/empty', { exchanges: [[hello, [Buffer.alloc(0)]]], error: /receive limits|empty/i }],
-  ['/oversized', { exchanges: [[hello, [Buffer.alloc(520)]]], error: /receive limits/i }],
+  ['/oversized', { exchanges: [[hello, [Buffer.alloc(522)]]], error: /receive limits/i }],
   ['/tcp-framed', {
     exchanges: [good[0], good[1], [bytes('08'), [bytes('09'), Buffer.concat([bytes('05'), ping])]]],
     error: /invalid direct Eagler fixture exchange/i,
