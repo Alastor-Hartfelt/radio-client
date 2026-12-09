@@ -297,3 +297,7 @@ removal. It does not establish durability, drops, or full Survival parity.
 The [read-only preview entity witness](docs/real-server-validation.md#native-direct-entity-lifecycle-and-scoped-visual-smoothing)
 demonstrates native create, relative movement, visual smoothing and
 removal without moving the camera or altering authoritative targeting.
+
+The read-only local preview shows [literal server notices](docs/real-server-validation.md#literal-native-server-notices-in-local-preview)
+below the game and clears them on Leave. It does not send chat, run
+commands, or display clickable links.
