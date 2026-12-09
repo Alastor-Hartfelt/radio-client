@@ -135,6 +135,7 @@ pub mod advancement_wire;
 pub mod block_entity_data_wire;
 pub mod tracking_notice_wire;
 pub mod block_event_wire;
+pub mod level_event_wire;
 pub mod item_cooldown_wire;
 pub mod map_data_wire;
 pub mod block_shapes;
