@@ -368,6 +368,10 @@ fn network_color(state: u32) -> [f32; 3] {
             DeepslateDiamondOre => [0.27, 0.50, 0.56],
             RedstoneOre => [0.65, 0.35, 0.37],
             DeepslateRedstoneOre => [0.49, 0.27, 0.31],
+            Netherrack => [0.63, 0.29, 0.29],
+            SoulSoil => [0.42, 0.30, 0.22],
+            Basalt => [0.29, 0.33, 0.39],
+            SmoothBasalt => [0.52, 0.54, 0.61],
         };
     }
 

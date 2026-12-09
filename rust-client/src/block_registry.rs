@@ -154,6 +154,10 @@ pub enum FullTerrainMaterial {
     DeepslateDiamondOre,
     RedstoneOre,
     DeepslateRedstoneOre,
+    Netherrack,
+    SoulSoil,
+    Basalt,
+    SmoothBasalt,
 }
 
 impl FullTerrainMaterial {
@@ -162,7 +166,7 @@ impl FullTerrainMaterial {
     }
 }
 
-const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 38] = [
+const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 42] = [
     FullTerrainMaterial::Granite,
     FullTerrainMaterial::Diorite,
     FullTerrainMaterial::Andesite,
@@ -201,6 +205,10 @@ const FULL_TERRAIN_MATERIALS: [FullTerrainMaterial; 38] = [
     FullTerrainMaterial::DeepslateDiamondOre,
     FullTerrainMaterial::RedstoneOre,
     FullTerrainMaterial::DeepslateRedstoneOre,
+    FullTerrainMaterial::Netherrack,
+    FullTerrainMaterial::SoulSoil,
+    FullTerrainMaterial::Basalt,
+    FullTerrainMaterial::SmoothBasalt,
 ];
 
 const _: () = {
@@ -291,6 +299,13 @@ pub const fn preview_block(id: u32) -> Option<PreviewBlock> {
         5_308 => Some(PreviewBlock::FullTerrain(DeepslateDiamondOre)),
         6_881..=6_882 => Some(PreviewBlock::FullTerrain(RedstoneOre)),
         6_883..=6_884 => Some(PreviewBlock::FullTerrain(DeepslateRedstoneOre)),
+        // JAR-derived v0.262.2 behavior rows 1197–1200 and 2084
+        // verify full collision/outline and ordinary baseline speed.
+        // Soul sand 6998 has a distinct reduced collision and is not mapped.
+        6_997 => Some(PreviewBlock::FullTerrain(Netherrack)),
+        6_999 => Some(PreviewBlock::FullTerrain(SoulSoil)),
+        7_000..=7_002 => Some(PreviewBlock::FullTerrain(Basalt)),
+        32_069 => Some(PreviewBlock::FullTerrain(SmoothBasalt)),
         id if is_valid_state_id(id) => Some(PreviewBlock::Other),
         _ => None,
     }
