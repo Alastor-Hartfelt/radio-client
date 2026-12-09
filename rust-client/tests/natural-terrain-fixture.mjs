@@ -1,0 +1,166 @@
+// Synthetic strict direct Play via the packaged Wasm and actual Chromium WebGL2.
+// Never selects the placeholder probe and never contacts a live server.
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { chromium } from 'playwright';
+import { PNG } from 'pngjs';
+import { WebSocketServer } from 'ws';
+import {
+  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername,
+} from './natural-terrain-peer.mjs';
+
+const host = '127.0.0.1';
+const js = '/pkg/radio_rust_web.js';
+const wasm = '/pkg/radio_rust_web_bg.wasm';
+const site = createServer(async ({ url }, res) => {
+  if (url === '/') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    .end('<!doctype html><p id="status"></p><canvas id="game" tabindex="0" style="width:720px;height:400px"></canvas>');
+  if (url !== js && url !== wasm) return res.writeHead(404).end();
+  try {
+    const bytes = await readFile(new URL('../site' + url, import.meta.url));
+    res.writeHead(200, { 'Content-Type': url === js ? 'text/javascript' : 'application/wasm' }).end(bytes);
+  } catch { res.writeHead(500).end(); }
+});
+const relay = new WebSocketServer({ noServer: true, maxPayload: 4096 });
+const errors = [];
+let socket;
+let peer;
+site.on('upgrade', (request, connection, head) => {
+  if (socket || request.url !== naturalTerrainPath ||
+      request.headers.origin !== `http://${host}:${site.address().port}`) return connection.destroy();
+  relay.handleUpgrade(request, connection, head, ws => relay.emit('connection', ws));
+});
+relay.on('connection', ws => {
+  socket = ws;
+  peer = createNaturalTerrainPeer({ send: bytes => ws.send(bytes) });
+  ws.on('error', error => errors.push(error.message));
+  ws.on('message', (bytes, binary) => {
+    try { peer.receive(bytes, binary); }
+    catch (error) {
+      errors.push(error.message);
+      ws.close(1002, 'invalid natural fixture exchange');
+    }
+  });
+  ws.once('close', (code, reason) => {
+    try { peer.observeClose(code, reason); }
+    catch (error) { errors.push(error.message); }
+  });
+});
+
+async function until(predicate, label) {
+  const end = Date.now() + 5000;
+  while (!predicate()) {
+    assert.deepEqual(errors, []);
+    if (Date.now() >= end) assert.fail(label);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
+function assertMaterialPixels(png) {
+  // Original flat south-face swatches, not vanilla textures.
+  const expected = { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
+  const hits = { sand: 0, gravel: 0, clay: 0, diorite: 0 };
+  let placeholder = 0;
+  for (let i = 0; i < png.data.length; i += 4) {
+    for (const [name, rgb] of Object.entries(expected)) {
+      if (rgb.every((v, c) => Math.abs(v - png.data[i + c]) <= 7)) hits[name]++;
+    }
+    const [r, g, b] = png.data.subarray(i, i + 3);
+    if (r > b + 15 && r > 2 * g && b > 2 * g) placeholder++;
+  }
+  assert.equal(placeholder, 0, 'strict fixture must not use magenta placeholders');
+  for (const [name, count] of Object.entries(hits)) {
+    assert.ok(count > 100, `missing independent ${name} color: ${JSON.stringify(hits)}`);
+  }
+}
+
+function changed(before, after) {
+  assert.deepEqual([before.width, before.height], [after.width, after.height]);
+  let count = 0;
+  for (let i = 0; i < before.data.length; i += 4) {
+    if ([0, 1, 2].some(c => Math.abs(before.data[i + c] - after.data[i + c]) >= 18)) count++;
+  }
+  return count;
+}
+
+await new Promise((resolve, reject) => {
+  site.once('error', reject);
+  site.listen(0, host, resolve);
+});
+let browser;
+try {
+  browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  const page = await browser.newPage({ viewport: { width: 780, height: 480 } });
+  page.on('pageerror', error => errors.push(error.message));
+  const origin = `http://${host}:${site.address().port}`;
+  await page.goto(origin);
+  await page.evaluate(async ({ endpoint, username }) => {
+    const bindings = await import('/pkg/radio_rust_web.js');
+    await bindings.default();
+    globalThis.naturalFixtureResult = bindings.probe_eagler_local_interactive(endpoint, username)
+      .then(ok => ({ ok }), error => ({ error: String(error) }));
+  }, { endpoint: origin.replace(/^http:/, 'ws:') + naturalTerrainPath, username: naturalTerrainUsername });
+  const canvas = page.locator('#game');
+  const screenshot = async () => PNG.sync.read(await canvas.screenshot());
+  const stats = () => canvas.evaluate(({ dataset }) => ({
+    serial: Number(dataset.terrainRemeshSerial),
+    builds: Number(dataset.terrainColumnBuilds),
+    cols: dataset.terrainRemeshedColumns,
+  }));
+  await until(() => peer?.chunkAcks === 1 && peer.keepAliveReplies === 1, 'strict natural column not acknowledged');
+  await page.waitForFunction(() => document.querySelector('#game').dataset.terrainMeshCache === 'cached',
+    null, { timeout: 4000 });
+  assert.equal(await page.locator('#status').getAttribute('data-renderer'), 'webgl2');
+
+  async function center() {
+    const expectedAck = peer.teleportAcks + 1;
+    peer.sendTeleport(naturalCamera);
+    await until(() => peer.teleportAcks === expectedAck, 'camera teleport missing exact position echo');
+    await page.waitForFunction(() => document.querySelector('#game').dataset.camera?.startsWith('8.500,2.620,12.500;'),
+      null, { timeout: 4000 });
+  }
+
+  async function walk(predicate, label) {
+    const count = peer.movement.length;
+    await canvas.focus();
+    await page.keyboard.down('w');
+    try { await until(() => peer.movement.slice(count).some(predicate), label); }
+    finally { await page.keyboard.up('w'); }
+  }
+
+  async function remesh(action) {
+    const old = await stats();
+    action();
+    await page.waitForFunction(n => Number(document.querySelector('#game').dataset.terrainRemeshSerial) > n,
+      old.serial, { timeout: 4000 });
+    assert.deepEqual(await stats(), { serial: old.serial + 1, builds: old.builds + 1, cols: '0,0' });
+  }
+
+  await center();
+  const before = await screenshot();
+  assertMaterialPixels(before);
+  const obstructed = pose => pose.collided && pose.onGround && pose.z >= 8.29 && pose.z < 8.65;
+  await walk(obstructed, 'loaded clay wall did not collide');
+  await center();
+  await remesh(peer.clearCenter);
+  const hole = await screenshot();
+  assert.ok(changed(before, hole) > 100, 'authoritative single air block did not render a visible hole');
+  await walk(obstructed, 'single-cell hole incorrectly permits whole-body passage');
+  await center();
+  await remesh(peer.clearPassage);
+  assert.ok(changed(hole, await screenshot()) > 100, 'authoritative section update did not render the new passage');
+  await walk(pose => pose.onGround && !pose.collided && pose.z < 7.4, 'player did not cross the opened clay lane');
+
+  socket.close(1000, 'natural terrain fixture complete');
+  await until(() => peer.closed?.code === 1000, 'direct fixture did not close cleanly');
+  assert.deepEqual(await page.evaluate(() => globalThis.naturalFixtureResult),
+    { ok: 'Synthetic direct EaglerX interactive session completed' });
+  assert.deepEqual(errors, []);
+  console.log('Chromium/WASM WebGL2 verified strict sand, gravel, clay and diorite pixels, clay collision, and one-column remeshing plus passage after authoritative air updates.');
+} finally {
+  await browser?.close();
+  for (const ws of relay.clients) ws.terminate();
+  await new Promise(resolve => relay.close(resolve));
+  await new Promise(resolve => site.close(resolve));
+}
