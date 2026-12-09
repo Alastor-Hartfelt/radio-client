@@ -310,3 +310,7 @@ Open **Inventory (read-only)** below the game to see the server’s
 [verified hotbar and equipment counts](docs/real-server-validation.md#read-only-authoritative-inventory-in-local-preview).
 The preview waits for a complete snapshot, and inspection does not send
 inventory actions.
+
+**Enable preview sound** is optional and resets on each Join. The
+[local test cue](docs/real-server-validation.md#trusted-sound-control-and-a-native-pig-cue)
+uses original audio generated in the browser.
