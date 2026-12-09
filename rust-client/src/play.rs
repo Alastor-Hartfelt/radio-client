@@ -11,6 +11,7 @@ use crate::{
     gameplay_notice_wire::{self, GameplayNoticeError},
     mob_effect_wire::{self, MobEffectWireError},
     play_startup_wire::{self, PlayStartupError},
+    play_metadata::{self, PlayMetadataError},
     system_chat_wire::{self, SystemChatError},
     scoreboard_wire::{self, ScoreboardWireError},
     teams_wire::{self, TeamError},
@@ -58,6 +59,7 @@ pub enum PlayError {
     MobEffect(MobEffectWireError),
     Attributes(AttributeError),
     StartupMetadata(PlayStartupError),
+    BorderDelta(PlayMetadataError),
     SystemChat(SystemChatError),
     PlayerInfo(PlayerInfoError),
     RecipeSync(RecipeSyncError),
@@ -173,6 +175,10 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             mob_effect_wire::discard_mob_effect(id, payload).map_err(PlayError::MobEffect)?,
         entity_wire::CLIENTBOUND_ROTATE_HEAD | entity_wire::CLIENTBOUND_SET_MOTION =>
             entity_wire::discard_motion_notice(id, payload).map_err(PlayError::MotionNotice)?,
+        play_metadata::SET_BORDER_CENTER_ID | play_metadata::SET_BORDER_LERP_SIZE_ID
+        | play_metadata::SET_BORDER_SIZE_ID | play_metadata::SET_BORDER_WARNING_DELAY_ID
+        | play_metadata::SET_BORDER_WARNING_DISTANCE_ID =>
+            play_metadata::discard_border_delta(id, payload).map_err(PlayError::BorderDelta)?,
         equipment_wire::PLAY_SET_EQUIPMENT_ID =>
             equipment_wire::validate_set_equipment(payload).map_err(PlayError::Equipment)?,
         boss_bar_wire::CLIENTBOUND_PLAY =>
@@ -635,6 +641,23 @@ mod motion_notices {
         assert_eq!(
             decode_clientbound_packet(0x65, &[23, 0xf1]),
             Err(PlayError::MotionNotice(EntityWireError::Truncated)),
+        );
+    }
+}
+
+#[cfg(test)]
+mod border_delta_receipts {
+    use super::*;
+
+    #[test]
+    fn dispatch_validates_border_change_without_exporting_state() {
+        assert_eq!(
+            decode_clientbound_packet(0x5b, &[0x0f]),
+            Ok(PlayPacket::IgnoredMetadata),
+        );
+        assert_eq!(
+            decode_clientbound_packet(0x5c, &[0xff, 0xff, 0xff, 0xff, 0x0f]),
+            Err(PlayError::BorderDelta(PlayMetadataError::InvalidBorder)),
         );
     }
 }

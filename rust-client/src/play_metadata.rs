@@ -14,6 +14,11 @@ pub const CUSTOM_PAYLOAD_ID: i32 = 0x18;
 pub const GAME_EVENT_ID: i32 = 0x26;
 pub const INITIALIZE_BORDER_ID: i32 = 0x2b;
 pub const PLAYER_ABILITIES_ID: i32 = 0x40;
+pub const SET_BORDER_CENTER_ID: i32 = 0x58;
+pub const SET_BORDER_LERP_SIZE_ID: i32 = 0x59;
+pub const SET_BORDER_SIZE_ID: i32 = 0x5a;
+pub const SET_BORDER_WARNING_DELAY_ID: i32 = 0x5b;
+pub const SET_BORDER_WARNING_DISTANCE_ID: i32 = 0x5c;
 
 pub const LEVEL_CHUNKS_LOAD_START: u8 = 13;
 
@@ -232,6 +237,44 @@ pub fn decode_clientbound(id: i32, payload: &[u8]) -> Result<PlayMetadata<'_>, P
     Ok(packet)
 }
 
+/// Validates one of the exact 26.2 border-delta payloads. Like initial border
+/// receipt, this does not retain or enforce any border, display a warning, or
+/// schedule a transition. The caller enforces Play state.
+pub fn discard_border_delta(id: i32, payload: &[u8]) -> Result<(), PlayMetadataError> {
+    let mut reader = Reader(payload);
+    match id {
+        SET_BORDER_CENTER_ID => {
+            reader.f64()?;
+            reader.f64()?;
+        }
+        SET_BORDER_LERP_SIZE_ID => {
+            nonnegative_border_size(reader.f64()?)?;
+            nonnegative_border_size(reader.f64()?)?;
+            if reader.varlong()? < 0 {
+                return Err(PlayMetadataError::InvalidBorder);
+            }
+        }
+        SET_BORDER_SIZE_ID => nonnegative_border_size(reader.f64()?)?,
+        SET_BORDER_WARNING_DELAY_ID | SET_BORDER_WARNING_DISTANCE_ID => {
+            if reader.varint()? < 0 {
+                return Err(PlayMetadataError::InvalidBorder);
+            }
+        }
+        _ => return Err(PlayMetadataError::UnsupportedPacket(id)),
+    }
+    if !reader.0.is_empty() {
+        return Err(PlayMetadataError::TrailingBytes);
+    }
+    Ok(())
+}
+
+fn nonnegative_border_size(size: f64) -> Result<(), PlayMetadataError> {
+    if size < 0.0 {
+        return Err(PlayMetadataError::InvalidBorder);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +391,55 @@ mod tests {
             decode_clientbound(0x2b, &body),
             Err(PlayMetadataError::InvalidBorder)
         );
+    }
+}
+
+
+#[cfg(test)]
+mod border_delta_tests {
+    use super::*;
+
+    #[test]
+    fn receipts_all_five_exact_border_delta_vectors() {
+        let mut center = (-12.5f64).to_be_bytes().to_vec();
+        center.extend(21.25f64.to_be_bytes());
+        let mut lerp = 64.0f64.to_be_bytes().to_vec();
+        lerp.extend(48.0f64.to_be_bytes());
+        lerp.extend([0xc4, 0x13]); // VarLong 2500 milliseconds.
+        let size = 48.0f64.to_be_bytes();
+        for (id, body) in [
+            (0x58, center.as_slice()), (0x59, lerp.as_slice()), (0x5a, size.as_slice()),
+            (0x5b, &[15]), (0x5c, &[0xac, 2]),
+        ] {
+            assert_eq!(discard_border_delta(id, body), Ok(()));
+            for cut in 0..body.len() {
+                assert!(discard_border_delta(id, &body[..cut]).is_err());
+            }
+            let mut trail = body.to_vec();
+            trail.push(0);
+            assert_eq!(discard_border_delta(id, &trail), Err(PlayMetadataError::TrailingBytes));
+        }
+    }
+
+    #[test]
+    fn bounds_variables_without_applying_gameplay_rules_or_timers() {
+        use PlayMetadataError::*;
+        assert_eq!(discard_border_delta(0x2b, &[]), Err(UnsupportedPacket(0x2b)));
+        assert_eq!(discard_border_delta(0x58, &[0xff; 16]), Err(NonFiniteNumber));
+        assert_eq!(discard_border_delta(0x5a, &(-1.0f64).to_be_bytes()), Err(InvalidBorder));
+        assert_eq!(discard_border_delta(0x5a, &f64::INFINITY.to_be_bytes()), Err(NonFiniteNumber));
+        assert_eq!(discard_border_delta(0x5b, &[0xff, 0xff, 0xff, 0xff, 0x0f]), Err(InvalidBorder));
+        assert_eq!(discard_border_delta(0x5c, &[0xff, 0xff, 0xff, 0xff, 0x1f]), Err(InvalidVarInt));
+        // Wire permits nonnegative zero and long positive spans; none become timers.
+        assert_eq!(discard_border_delta(0x5a, &[0; 8]), Ok(()));
+        let mut neg_lerp = vec![0; 16];
+        neg_lerp.extend([0xff; 9]);
+        neg_lerp.push(1);
+        assert_eq!(discard_border_delta(0x59, &neg_lerp), Err(InvalidBorder));
+        *neg_lerp.last_mut().unwrap() = 2;
+        assert_eq!(discard_border_delta(0x59, &neg_lerp), Err(InvalidVarLong));
+        neg_lerp.pop();
+        *neg_lerp.last_mut().unwrap() = 0x7f; // i64::MAX
+        assert_eq!(discard_border_delta(0x59, &neg_lerp), Ok(()));
     }
 }
