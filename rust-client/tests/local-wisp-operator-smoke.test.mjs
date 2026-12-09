@@ -8,7 +8,7 @@ import { deflateSync } from 'node:zlib';
 import { parseOperatorArgs, runOperatorSmoke } from './local-wisp-operator-smoke.mjs';
 import { startLocalWispTcpPeer } from './local-wisp-tcp-peer.mjs';
 import { createLoginPeer, expectedTrace } from './login-relay-peer.mjs';
-import { fixtureOverworldDimension } from './network-terrain-peer.mjs';
+import { fixtureChunk, fixtureOverworldDimension } from './network-terrain-peer.mjs';
 
 const command = fileURLToPath(new URL('./local-wisp-operator-smoke.mjs', import.meta.url));
 
@@ -137,9 +137,41 @@ function playDisconnect(kind, mode) {
   return frameForMode(body, mode);
 }
 
+function lightMask(indices) {
+  const word = Buffer.alloc(8);
+  let bits = 0n;
+  for (const index of indices) bits |= 1n << BigInt(index);
+  word.writeBigUInt64BE(bits);
+  return Buffer.concat([Buffer.from([1]), word]);
+}
+
+function lightArrays(values) {
+  return Buffer.concat([
+    Buffer.from([values.length]),
+    ...values.map(value => Buffer.concat([Buffer.from([0x80, 0x10]), Buffer.alloc(2048, value)])),
+  ]);
+}
+
+function litStockColumn(invalidPadding) {
+  // Protocol 776 uses four VarInt-counted big-endian BitSets. With 24
+  // terrain sections, light index 0 is lower padding; terrain y=0 is index
+  // 5, and light index 25 is upper padding. Index 26 is out of bounds.
+  const column = fixtureChunk(fixtureOverworldDimension);
+  assert.deepEqual(column.subarray(-6), Buffer.alloc(6), 'fixture has six empty lighting fields');
+  return Buffer.concat([
+    column.subarray(0, -6),
+    lightMask([0, 5, 25]), // sky arrays, in increasing index order
+    lightMask([5]), // block array at surface
+    lightMask([1]),
+    lightMask(invalidPadding ? [0, 25, 26] : [0, 25]),
+    lightArrays([0x11, 0xbb, 0xff]),
+    lightArrays([0x33]),
+  ]);
+}
+
 async function liveSyntheticTcp(t, {
   closeEarly = false, soak = false, disconnect = null, withholdFin = false,
-  modes = ['/compression-mixed', '/compression-mixed'], splitLogin = false, dimension,
+  modes = ['/compression-mixed', '/compression-mixed'], splitLogin = false, dimension, stockLighting = null,
 } = {}) {
   const connections = [];
   const errors = [];
@@ -168,7 +200,12 @@ async function liveSyntheticTcp(t, {
       const part = loginParts++;
       assert.ok(part < 3);
       loginTimers.push(setTimeout(() => write(bytes), part * 35));
-    }, 'radio-fixture.invalid', true, true, true, undefined, dimension);
+    }, 'radio-fixture.invalid', true, true, true, stockLighting ? sendBody => {
+      assert.equal(dimension, fixtureOverworldDimension);
+      sendBody(Buffer.from([0x0c])); // Chunk Batch Start
+      sendBody(litStockColumn(stockLighting === 'extra-bit'));
+      sendBody(Buffer.from([0x0b, 1])); // Chunk Batch Finished, one column
+    } : undefined, dimension);
     let sawFin = false;
     socket.once('end', () => {
       sawFin = true;
@@ -327,6 +364,54 @@ test('explicit read-only wall probe confirms y=1 footing and blocking on both st
       assert.deepEqual(peer.selections, []);
       assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0, 'no mutation packets');
     }
+    assert.deepEqual(errors, []);
+  });
+
+test('stock-height nonempty padded sky and block lighting reaches real Wisp Play on both synthetic joins',
+  { skip: !packaged, timeout: 20_000 }, async t => {
+    const { port, connections, errors } = await liveSyntheticTcp(t, {
+      dimension: fixtureOverworldDimension, stockLighting: 'valid',
+    });
+    const report = await runOperatorSmoke({
+      backendPort: port, authorized: true, mode: 'observe', syntheticObservationMs: 1600,
+    });
+    assert.equal(report.ok, true, JSON.stringify({ report, errors }));
+    assert.equal(report.stage, 'observe-reconnect');
+    assert.match(report.result, /synthetic.*no real server tested/);
+    assert.equal(connections.length, 2);
+    assert.equal(report.observations.length, 2);
+    for (const [i, { peer, closed }] of connections.entries()) {
+      assert.deepEqual(await closed, { hadError: false, sawFin: true });
+      assert.equal(peer.chunkAcks, 1);
+      assert.deepEqual(peer.trace, expectedTrace('/compression-mixed', true));
+      assert.ok(peer.movement.length >= 2 && peer.playPongs >= 2);
+      assert.ok(peer.movement.every(({ y }) => Math.abs(y - 1) < 0.0003));
+      assert.ok(report.observations[i].movementReports >= 2 && report.observations[i].orderlyTcp);
+      assert.deepEqual(peer.actions, []);
+      assert.deepEqual(peer.selections, []);
+      assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0);
+    }
+    assert.deepEqual(errors, []);
+  });
+
+test('one active light mask bit beyond stock padding fails before any Wisp column evidence',
+  { skip: !packaged, timeout: 12_000 }, async t => {
+    const { port, connections, errors } = await liveSyntheticTcp(t, {
+      dimension: fixtureOverworldDimension, stockLighting: 'extra-bit',
+    });
+    const report = await runOperatorSmoke({
+      backendPort: port, authorized: true, mode: 'observe', syntheticObservationMs: 1600,
+    });
+    assert.equal(report.ok, false, JSON.stringify({ report, errors }));
+    assert.equal(report.stage, 'java-play-first-column');
+    assert.equal(report.reason, 'NetworkChunk');
+    assert.deepEqual(report.observations, []);
+    assert.equal(connections.length, 1, 'invalid lighting must not permit a second connection');
+    const { peer, closed } = connections[0];
+    await closed;
+    assert.deepEqual(peer.trace, expectedTrace('/compression-mixed', true), 'bootstrap itself was valid');
+    assert.equal(peer.chunkAcks, 0);
+    assert.deepEqual(peer.movement, []);
     assert.deepEqual(errors, []);
   });
 
