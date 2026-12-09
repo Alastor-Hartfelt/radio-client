@@ -11,6 +11,7 @@ import { fixtureSlabChunk, slabFixture } from './slab-terrain-peer.mjs';
 import { createMenuSwapPeer } from './menu-swap-peer.mjs';
 import { blockPlacementPath, createBlockPlacementPeer } from './block-placement-peer.mjs';
 import { craftPreviewPath, createCraftPreviewPeer } from './craft-preview-peer.mjs';
+import { entityMotionPath, createEntityMotionPeer } from './entity-motion-peer.mjs';
 import { createJumpTerrainPeer } from './jump-terrain-peer.mjs';
 import { fixturePlaceholderChunk, placeholderBlock, placeholderNeighbor, replacePlaceholderWithAir } from './placeholder-terrain-peer.mjs';
 
@@ -32,7 +33,7 @@ const server = http.createServer(async ({ url }, res) => {
 const wsServer = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 const errors = [];
 const sessions = new Map();
-const routes = new Set(['/first', '/reconnect', '/early-close', '/slabs', '/inventory', '/gpu-fallback', '/gpu-handoff', '/jump', '/jump-ceiling', '/placeholder', blockPlacementPath, craftPreviewPath, '/craft-rejected']);
+const routes = new Set(['/first', '/reconnect', '/early-close', '/slabs', '/inventory', '/gpu-fallback', '/gpu-handoff', '/jump', '/jump-ceiling', '/placeholder', blockPlacementPath, craftPreviewPath, '/craft-rejected', entityMotionPath]);
 server.on('upgrade', (req, socket, head) => {
   if (!routes.has(req.url) || req.headers.origin !== 'http://127.0.0.1:' + server.address().port) {
     socket.destroy();
@@ -78,7 +79,8 @@ wsServer.on('connection', (socket, { url }) => {
     };
   }
   if (url === '/placeholder') options.column = fixturePlaceholderChunk;
-  const peer = url === craftPreviewPath || url === '/craft-rejected' ? createCraftPreviewPeer(options) :
+  const peer = url === entityMotionPath ? createEntityMotionPeer(options) :
+    url === craftPreviewPath || url === '/craft-rejected' ? createCraftPreviewPeer(options) :
     url === blockPlacementPath ? createBlockPlacementPeer(options) :
     url === '/inventory' ? createMenuSwapPeer(options) :
     (url === '/jump' || url === '/jump-ceiling') ? createJumpTerrainPeer({ ...options, ceiling: url === '/jump-ceiling' }) :
@@ -122,7 +124,9 @@ async function open(route, page = null) {
     const mod = await import(jsPath);
     await mod.default();
     let start = () => mod.probe_eagler_local_interactive(url, username);
-    if (route === '/craft-preview' || route === '/craft-rejected') {
+    if (route === '/entity-motion') {
+      start = () => mod.probe_eagler_local_entities(url, username);
+    } else if (route === '/craft-preview' || route === '/craft-rejected') {
       start = () => mod.probe_eagler_local_craft(url, username);
     } else if (route === '/block-placement') {
       start = () => mod.probe_eagler_local_placement(url, username);
@@ -543,8 +547,59 @@ try {
     assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
     await eventually(() => craft.peer.closed?.code === 1000);
   }
+
+  await open(entityMotionPath, page);
+  await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
+    null, { timeout: 4000 });
+  const animals = sessions.get(entityMotionPath);
+  await eventually(() => animals.peer.chunkAcks === 1 && animals.peer.keepAliveReplies === 1);
+  const terrainBuilds = Number(await canvas.getAttribute('data-terrain-mesh-builds'));
+  assert.equal(terrainBuilds, 1, 'initial upload caches its base terrain without another rebuild');
+  const xView = value => page.waitForFunction(x => {
+    const el = document.querySelector('#game');
+    return el.dataset.entityRenderX && Math.abs(Number(el.dataset.entityRenderX) - x) < 0.00001;
+  }, value, { timeout: 4000 });
+  animals.peer.spawnEntity();
+  await xView(8.5);
+  await page.evaluate(() => {
+    globalThis.fixtureEntityTrace = [];
+    const canvas = document.querySelector('#game');
+    const observer = new MutationObserver(() => {
+      if (canvas.dataset.entityRenderX) globalThis.fixtureEntityTrace.push(Number(canvas.dataset.entityRenderX));
+    });
+    observer.observe(canvas, { attributes: true, attributeFilter: ['data-entity-render-x'] });
+  });
+  animals.peer.moveEntity();
+  await xView(9);
+  const positions = await page.evaluate(() => globalThis.fixtureEntityTrace);
+  assert.ok(positions.some(x => x > 8.51 && x < 8.99),
+    'Chromium must publish a genuine intermediate visual position: ' + JSON.stringify(positions));
+  assert.ok(positions.every(x => x >= 8.5 && x <= 9), 'no extrapolation past the authoritative endpoint');
+  assert.equal(await canvas.getAttribute('data-entity-lead-x'), '9.000', 'gameplay uses authoritative position');
+  assert.equal(Number(await canvas.getAttribute('data-terrain-mesh-builds')), terrainBuilds);
+  await page.evaluate(() => { globalThis.fixtureEntityTrace.length = 0; });
+  animals.peer.teleportEntity();
+  await xView(5.5);
+  assert.deepEqual(await page.evaluate(() => [...new Set(globalThis.fixtureEntityTrace)]), [5.5]);
+  assert.equal(Number(await canvas.getAttribute('data-terrain-mesh-builds')), terrainBuilds);
+  animals.peer.mutateTerrain();
+  await page.waitForFunction(n => Number(document.querySelector('#game').dataset.terrainMeshBuilds) === n + 1,
+    terrainBuilds, { timeout: 4000 });
+  animals.peer.removeEntity();
+  await page.waitForFunction(() => {
+    const data = document.querySelector('#game').dataset;
+    return data.entities === '0' && data.entityRenderX === '';
+  }, null, { timeout: 4000 });
+  assert.equal(Number(await canvas.getAttribute('data-terrain-mesh-builds')), terrainBuilds + 1);
+  await canvas.focus();
+  await page.keyboard.down('w');
+  try { await eventually(() => animals.peer.movement.length > 0); }
+  finally { await page.keyboard.up('w'); }
+  animals.socket.close(1000, 'entity fixture complete');
+  assert.deepEqual(await result(page), { ok: 'Synthetic direct EaglerX interactive session completed' });
+  await eventually(() => animals.peer.closed?.code === 1000);
   assert.deepEqual(errors, []);
-  console.log('Chromium/WASM ' + (webgpu ? 'WebGPU' : 'WebGL2') + ': sustained direct EaglerX, dynamic terrain, inventory, jump/ceiling, authoritative placement and recipe fill, placeholder terrain and fallback; WebGPU callback handoff checked separately.');
+  console.log('Chromium/WASM ' + (webgpu ? 'WebGPU' : 'WebGL2') + ': sustained direct EaglerX, dynamic terrain, inventory, jump/ceiling, authoritative placement and recipe fill, cached terrain and entity motion, placeholder terrain and fallback; WebGPU callback handoff checked separately.');
 } finally {
   await browser?.close();
   for (const client of wsServer.clients) client.terminate();
