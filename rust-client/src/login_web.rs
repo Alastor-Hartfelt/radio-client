@@ -9,6 +9,7 @@ use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{AbortSignal, BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
+    block_registry::{oak_door_state, OakDoorHalf},
     browser::{self, ActionTarget, FixtureAction, LiveFixtureHandle, LiveGpuHooks, LiveTerrain},
     browser_craft::{CraftChoice, CraftPanel, CraftPanelState},
     browser_inventory::{InventorySwapControl, InventorySwapView},
@@ -573,6 +574,12 @@ impl Probe {
                 return Ok(());
             }
         };
+        if self.live.as_ref().is_some_and(|live| {
+            let terrain = live.terrain.borrow();
+            Self::passive_door_blocks_action(&terrain, hit, command)
+        }) {
+            return Ok(());
+        }
         let bytes = self
             .engine
             .session_mut()
@@ -582,6 +589,37 @@ impl Probe {
             self.send_session_frames(&bytes)?;
         }
         Ok(())
+    }
+
+    fn passive_door_blocks_action(terrain: &LiveTerrain, hit: Hit, command: FixtureAction) -> bool {
+        let [x, y, z] = hit.block;
+        let world = terrain.cache.world();
+        if oak_door_state(world.block(x, y, z)).is_some() {
+            return true;
+        }
+        if matches!(command, FixtureAction::Break) {
+            // Removing this block could remove the door's support. Other
+            // neighbors are not silently added to the passive door scope.
+            return y.checked_add(1).is_some_and(|above| {
+                oak_door_state(world.block(x, above, z))
+                    .is_some_and(|door| door.half == OakDoorHalf::Lower)
+            });
+        }
+        let (axis, step) = match hit.face {
+            Face::Down => (1, -1),
+            Face::Up => (1, 1),
+            Face::North => (2, -1),
+            Face::South => (2, 1),
+            Face::West => (0, -1),
+            Face::East => (0, 1),
+        };
+        let mut destination = hit.block;
+        let Some(coordinate) = destination[axis].checked_add(step) else {
+            return false;
+        };
+        destination[axis] = coordinate;
+        let [x, y, z] = destination;
+        oak_door_state(world.block(x, y, z)).is_some()
     }
 
     fn send_fixture_table_use(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
