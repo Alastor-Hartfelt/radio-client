@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::{Rc, Weak}};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{
     Element, Event, EventTarget, HtmlCanvasElement, KeyboardEvent, PointerEvent,
@@ -6,6 +6,7 @@ use web_sys::{
 };
 
 use crate::{
+    browser_system_chat::SystemChatPanel,
     browser_touch::TouchControls,
     camera::Camera,
     dimension::DimensionLayout,
@@ -645,6 +646,7 @@ struct FixtureResources {
     canvas: HtmlCanvasElement,
     controls: Rc<RefCell<Controls>>,
     audio: Option<(Element, Rc<RefCell<PreviewAudio>>)>,
+    system_chat: Option<Rc<RefCell<SystemChatPanel>>>,
 }
 
 struct RunningFrame {
@@ -666,6 +668,24 @@ thread_local! {
 pub(crate) struct LiveFixtureHandle(Rc<()>);
 
 impl LiveFixtureHandle {
+    pub(crate) fn own_system_chat(
+        &self,
+        panel: SystemChatPanel,
+    ) -> Option<Weak<RefCell<SystemChatPanel>>> {
+        FRAME.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let frame = slot.as_mut().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            let resources = frame.fixture.as_mut()?;
+            if resources.system_chat.is_some() {
+                return None;
+            }
+            let panel = Rc::new(RefCell::new(panel));
+            let weak = Rc::downgrade(&panel);
+            resources.system_chat = Some(panel);
+            Some(weak)
+        })
+    }
+
     pub(crate) fn stop(&self) {
         retire_fixture(&self.0);
     }
@@ -1335,6 +1355,7 @@ fn start(
     let mut last_diagnostic_collision = None;
     let mounted_canvas = canvas.clone();
     let fixture = live_owner.as_ref().map(|_| FixtureResources {
+        system_chat: None,
         canvas: canvas.clone(),
         controls: Rc::clone(&controls),
         audio: audio.clone(),
