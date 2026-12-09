@@ -39,3 +39,5 @@ pub mod wisp_v1;
 
 pub mod chunk_palette;
 pub mod chunk_sections;
+
+pub mod voxel_collision;
