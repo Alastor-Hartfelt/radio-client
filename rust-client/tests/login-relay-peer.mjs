@@ -137,15 +137,63 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
   keepAlivePlay.writeBigInt64BE(-0x4312ab1098765432n, 1);
   const movement = [];
   let playPongs = 0;
+  let chunkAcks = 0;
+  let gapOpened = false;
+  let swung = 0;
+  const actions = [];
+
+  const blockPos = (x, y, z) => {
+    const packed = ((BigInt(x) & 0x3ffffffn) << 38n) |
+      ((BigInt(z) & 0x3ffffffn) << 12n) | (BigInt(y) & 0xfffn);
+    const field = Buffer.alloc(8);
+    field.writeBigUInt64BE(packed);
+    return field;
+  };
+  function openGap(sequence) {
+    const center = Buffer.concat([Buffer.from([8]), blockPos(8, 2, 7), Buffer.from([0])]);
+    const neighbors = [];
+    for (let x of [7, 8]) {
+      for (let y of [1, 2, 3]) {
+        if (x !== 8 || y !== 2) neighbors.push(varint((x << 8) | (7 << 4) | y));
+      }
+    }
+    const section = Buffer.concat([Buffer.from([0x54]), Buffer.alloc(8), varint(neighbors.length), ...neighbors]);
+    gapOpened = true;
+    send(Buffer.concat([packet(center, threshold), packet(section, threshold), packet(Buffer.from([4, sequence]), threshold)]));
+  }
+
 
   function sendChunk() {
     const chunk = packet(fixtureChunk(), threshold);
+    if (live) send(packet(Buffer.from([0x0c]), threshold));
     send(chunk.subarray(0, 13));
     send(chunk.subarray(13));
+    if (live) send(packet(Buffer.from([0x0b, 1]), threshold));
   }
 
   function handle(body) {
     if (live && trace.at(-1) === 'play-spawn-position') {
+      if (body[0] === 0x0b) {
+        assert.equal(body.length, 5);
+        assert.equal(body.readFloatBE(1), 4);
+        ++chunkAcks;
+        return;
+      }
+      if (body[0] === 0x29) {
+        assert.equal(body.length, 12);
+        assert.equal(body[1], 0, 'start the creative fixture break');
+        assert.deepEqual(body.subarray(2, 10), blockPos(8, 2, 7));
+        assert.equal(body[10], 3, 'hit south side of the stone wall');
+        assert.equal(body[11], 1);
+        actions.push('break');
+        openGap(1);
+        return;
+      }
+      if (body[0] === 0x3f) {
+        assert.deepEqual(body, Buffer.from([0x3f, 0]));
+        ++swung;
+        return;
+      }
       if (body[0] === 0x1c) {
         assert.deepEqual(body.subarray(1), keepAlivePlay.subarray(1));
         ++playPongs;
@@ -154,7 +202,7 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
       assert.equal(body[0], 0x1f, 'interactive movement is a position+rotation packet');
       assert.equal(body.length, 34);
       const [x, y, z] = [1, 9, 17].map(i => body.readDoubleBE(i));
-      assert.ok(Math.abs(x - 8) < 0.01 && Math.abs(y - 1) < 0.001 && z >= 8.29 && z < 12.01,
+      assert.ok(Math.abs(x - 8) < 0.01 && Math.abs(y - 1) < 0.001 && z >= (gapOpened ? 4 : 8.29) && z < 12.01,
         'reported position must track the player without crossing the wall');
       movement.push({ x, y, z, collided: Boolean(body[33] & 2) });
       return;
@@ -264,6 +312,12 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
         assert.deepEqual([1, 9, 17].map(offset => body.readDoubleBE(offset)), expectedPosition);
         assert.equal(body.readFloatBE(25), terrain ? terrainYaw : 90);
         trace.push('play-spawn-position');
+        if (live) send(Buffer.concat([
+          packet(Buffer.from([0x0a, 2, 0]), threshold),
+          packet(Buffer.from([0x26, 13, 0, 0, 0, 0]), threshold),
+          packet(Buffer.from([0x5e, 0, 0]), threshold),
+          packet(Buffer.from([0x5f, 8]), threshold),
+        ]));
         if (terrain) sendChunk();
         if (live) send(packet(keepAlivePlay, threshold));
         break;
@@ -275,6 +329,9 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
   return {
     trace,
     movement,
+    actions,
+    get chunkAcks() { return chunkAcks; },
+    get swung() { return swung; },
     get playPongs() { return playPongs; },
     forget() { send(packet(Buffer.concat([Buffer.from([0x25]), Buffer.alloc(8)]), threshold)); },
     resend() { sendChunk(); },

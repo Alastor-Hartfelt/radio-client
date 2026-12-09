@@ -232,12 +232,27 @@ try {
     assert.deepEqual(peerErrors, [], "relay rejected interactive data");
     assert.ok(active.peer.movement.length >= 2 && active.peer.movement.some(move => move.collided));
     assert.ok(active.peer.playPongs >= 1, 'server should receive a live Play keepalive response');
+    assert.equal(active.peer.chunkAcks, 1, 'client should acknowledge the initial chunk batch');
+    const wallRevision = Number(await liveCanvas.getAttribute('data-terrain-revision'));
+    await liveCanvas.click();
+    await livePage.waitForFunction(revision => Number(document.querySelector('#game').dataset.terrainRevision) >= revision + 2,
+      wallRevision, { timeout: 3500 });
+    assert.deepEqual(active.peer.actions, ['break'], 'targeted creative fixture dig reached the server');
+    assert.equal(active.peer.swung, 1);
+    await livePage.keyboard.down('w');
+    try {
+      await livePage.waitForFunction(() => Number(document.querySelector('#game').dataset.camera.split(';')[0].split(',')[2]) < 6.9,
+        null, { timeout: 3500 });
+    } finally {
+      await livePage.keyboard.up('w');
+    }
     active.peer.forget();
     await livePage.waitForFunction(() => Number(document.querySelector('#game').dataset.vertices) === 0,
       null, { timeout: 3000 });
     active.peer.resend();
     await livePage.waitForFunction(() => Number(document.querySelector('#game').dataset.vertices) > 0,
       null, { timeout: 3000 });
+    assert.equal(active.peer.chunkAcks, 2, 'reloaded chunk batch should be acknowledged');
     active.finish();
     assert.deepEqual(await timeout(livePage.evaluate(() => globalThis.interactive),
       4500, 'interactive session did not settle'), { value: 'Synthetic interactive session completed' });
@@ -245,7 +260,7 @@ try {
     assert.deepEqual(peerErrors, []);
     await livePage.close();
   }
-  console.log('Chromium/WASM exchanged live loopback movement and keepalives, unloaded and reloaded terrain, and repeated on a fresh connection.');
+  console.log('Chromium/WASM exchanged live loopback movement and keepalives, sent a block action, crossed the server-opened wall, acknowledged chunk batches, and reconnected.');
   assert.deepEqual(pageErrors, [], 'uncaught browser errors');
   console.log('Chromium/WASM passed synthetic protocol-776 login and configuration (compression, split/coalesced frames, and explicit failures).');
 } finally {
