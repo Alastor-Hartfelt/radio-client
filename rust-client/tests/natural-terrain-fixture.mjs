@@ -7,12 +7,15 @@ import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 import { WebSocketServer } from 'ws';
 import {
-  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath,
+  createNaturalTerrainPeer, naturalCamera, naturalTerrainPath, naturalTerrainUsername, oreTerrainPath, netherTerrainPath,
 } from './natural-terrain-peer.mjs';
 
 const host = '127.0.0.1';
 const ore = process.argv.includes('--ore');
-const routePath = ore ? oreTerrainPath : naturalTerrainPath;
+const nether = process.argv.includes('--nether');
+assert.ok(!(ore && nether));
+const kind = ore ? 'ore' : nether ? 'nether' : 'natural';
+const routePath = ore ? oreTerrainPath : nether ? netherTerrainPath : naturalTerrainPath;
 const js = '/pkg/radio_rust_web.js';
 const wasm = '/pkg/radio_rust_web_bg.wasm';
 const site = createServer(async ({ url }, res) => {
@@ -35,7 +38,7 @@ site.on('upgrade', (request, connection, head) => {
 });
 relay.on('connection', ws => {
   socket = ws;
-  peer = createNaturalTerrainPeer({ send: bytes => ws.send(bytes), ore });
+  peer = createNaturalTerrainPeer({ send: bytes => ws.send(bytes), kind });
   ws.on('error', error => errors.push(error.message));
   ws.on('message', (bytes, binary) => {
     try { peer.receive(bytes, binary); }
@@ -63,7 +66,9 @@ function assertMaterialPixels(png) {
   // Original flat south-face swatches, not vanilla textures.
   const expected = ore
     ? { iron: [124, 94, 81], deepIron: [92, 68, 64], diamond: [69, 131, 137], deepDiamond: [51, 94, 105] }
-    : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
+    : nether
+      ? { netherrack: [118, 54, 54], soulSoil: [79, 56, 41], basalt: [54, 62, 73], smoothBasalt: [97, 101, 114] }
+      : { sand: [165, 148, 95], gravel: [90, 84, 80], clay: [109, 120, 135], diorite: [135, 135, 129] };
   const hits = Object.fromEntries(Object.keys(expected).map(name => [name, 0]));
   let placeholder = 0;
   for (let i = 0; i < png.data.length; i += 4) {
@@ -189,7 +194,9 @@ try {
   assert.deepEqual(errors, []);
   console.log(ore
     ? 'Chromium/WASM verified strict iron and diamond ore pixels for stone and deepslate, collision, and passage after authoritative air updates.'
-    : 'Chromium/WASM WebGL2 verified strict sand, gravel, clay and diorite pixels, clay collision, and one-column remeshing plus passage after authoritative air updates.');
+    : nether
+      ? 'Chromium/WASM verified strict netherrack, soul soil, basalt and smooth basalt pixels, collision and authoritative passage.'
+      : 'Chromium/WASM WebGL2 verified strict sand, gravel, clay and diorite pixels, clay collision, and one-column remeshing plus passage after authoritative air updates.');
 } finally {
   await browser?.close();
   for (const ws of relay.clients) ws.terminate();
