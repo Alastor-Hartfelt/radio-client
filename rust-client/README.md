@@ -269,3 +269,14 @@ still only validates and discards these packets.
 - [Starling’s current license](https://github.com/Alastor-Hartfelt/starling/blob/main/LICENSE) is not treated as permissive. A [historical MIT snapshot](https://github.com/Alastor-Hartfelt/starling/blob/97dd36553a67cbd7af3038603464f7725b9efaa0/LICENSE) may be evaluated separately with its third-party notices; source from later revisions is not covered just because that snapshot is. No code imported into this milestone.
 - [Java 26.2 extracted packet schemas](https://github.com/mj41/mc26-data/tree/v0.262.2) and [the o_xer relay](https://github.com/NullClock/eagler-java-relay) are references for protocol/transport verification, not substitutes for a play test.
 - See [the original engine audit](../radio/ENGINE_AUDIT.md) for unresolved legacy origin and redistribution questions. Do not copy or publish legacy proprietary assets with Rust previews.
+
+### Disposable Local Preview movement
+
+The packaged `local-preview.html` is for the same-origin disposable adapter
+described in [real-server validation](docs/real-server-validation.md#user-driven-local-direct-preview).
+After pressing Join and seeing the WebGL2 world, focus the canvas and hold
+W, A, S or D. Chromium devices reporting both touch points and a coarse
+pointer can instead hold one of four on-screen directions while the world
+is visible. The pad stops on release, cancellation, or loss of the active
+canvas. This route does not edit the world, jump, aim, or change inventory.
+It is not a server picker or a production deployment.
