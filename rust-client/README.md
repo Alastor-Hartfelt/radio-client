@@ -280,3 +280,8 @@ pointer can instead hold one of four on-screen directions while the world
 is visible. The pad stops on release, cancellation, or loss of the active
 canvas. This route does not edit the world, jump, aim, or change inventory.
 It is not a server picker or a production deployment.
+
+Native Creative placement and breaking have separate, tightly scoped
+[real Direct witnesses](docs/real-server-validation.md). They do not enable
+world edits in the read-only browser preview or substitute for general
+multiplayer playability.
