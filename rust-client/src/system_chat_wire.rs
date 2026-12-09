@@ -101,7 +101,8 @@ pub(crate) fn decode_fixture_literal_chat(
     };
     if parser.component(text[0], 0).is_none()
         || !parser.remaining.is_empty()
-        || parser.out.bytes().all(|b| b == b' ')
+        || (parser.out.bytes().all(|b| b == b' ')
+            && !(parser.out.is_empty() && surface == ChatSurface::ActionBar))
     {
         return Ok(None);
     }
@@ -230,5 +231,148 @@ mod tests {
             discard_system_chat(b"\x08\x00\x02Hi\x01\x00"),
             Err(TrailingBytes)
         );
+    }
+
+    #[test]
+    fn distinguishes_wire_chat_overlay_and_actionbar_without_relaxing_structure() {
+        let chat = decode_fixture_literal_chat(SYSTEM_CHAT_ID, b"\x08\0\x03<A>\0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(chat.surface, ChatSurface::Chat);
+        assert_eq!(
+            decode_fixture_literal_chat(ACTION_BAR_ID, b"\x08\0\0")
+                .unwrap()
+                .unwrap()
+                .text,
+            ""
+        );
+        assert_eq!(
+            decode_fixture_literal_chat(SYSTEM_CHAT_ID, b"\x08\0\0\0"),
+            Ok(None)
+        );
+        assert_eq!(chat.text, "<A>");
+        assert!(!format!("{chat:?}").contains("<A>"));
+        for (id, wire) in [
+            (SYSTEM_CHAT_ID, &b"\x08\0\x03<A>\x01"[..]),
+            (ACTION_BAR_ID, &b"\x08\0\x03<A>"[..]),
+        ] {
+            let line = decode_fixture_literal_chat(id, wire).unwrap().unwrap();
+            assert_eq!(line.surface, ChatSurface::ActionBar);
+            assert_eq!(line.text, "<A>");
+            assert_eq!(discard_chat(id, wire), Ok(()));
+        }
+        for (id, wire, expected) in [
+            (
+                SYSTEM_CHAT_ID,
+                &b"\x08\0\x03<A>\x02"[..],
+                SystemChatError::InvalidOverlay,
+            ),
+            (
+                ACTION_BAR_ID,
+                &b"\x08\0\x03<A>\0"[..],
+                SystemChatError::TrailingBytes,
+            ),
+            (
+                ACTION_BAR_ID,
+                &b"\x08\0\x03<A"[..],
+                SystemChatError::Truncated,
+            ),
+            (
+                ACTION_BAR_ID,
+                &b"\x08\0\x01\xff"[..],
+                SystemChatError::InvalidText,
+            ),
+            (
+                0x58,
+                &b"\x08\0\x03<A>"[..],
+                SystemChatError::UnsupportedPacket(0x58),
+            ),
+        ] {
+            assert_eq!(decode_fixture_literal_chat(id, wire), Err(expected));
+        }
+        assert_eq!(
+            crate::play::decode_clientbound_packet(ACTION_BAR_ID, b"\x08\0\x03<A>\0"),
+            Err(crate::play::PlayError::SystemChat(
+                SystemChatError::TrailingBytes
+            )),
+        );
+    }
+
+    #[test]
+    fn flattens_nested_literal_extras_in_codec_order_not_compound_key_order() {
+        // extra precedes the parent text on the wire. The final order follows semantics.
+        let nested = b"\x0a\x09\0\x05extra\x0a\0\0\0\x02\
+                        \x08\0\x04text\0\x06nested\0\
+                        \x08\0\x04text\0\x01 \x09\0\x05extra\x08\0\0\0\x01\0\x08<b>x</b>\0\
+                        \x08\0\x04text\0\x08Fixture \0";
+        let line = decode_fixture_literal_chat(ACTION_BAR_ID, nested)
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.text, "Fixture nested <b>x</b>");
+    }
+
+    #[test]
+    fn supported_structural_text_can_be_entirely_inert_under_preview_whitelist() {
+        for body in [
+            &b"\x09\x08\0\0\0\x01\0\x02Hi"[..], // receipt-only root list
+            &b"\x08\0\x02  "[..],
+            &b"\x08\0\x02Hi"[..], // positive control handled below
+            &b"\x08\0\x03H\ni"[..],
+            &b"\x08\0\x02\xc3\xa9"[..], // modified UTF-8 accepted structurally
+            &b"\x08\0\x02\xc0\x80"[..], // Java modified UTF-8 encoded NUL
+            &b"\x0a\x08\0\x04text\0\x02Hi\x08\0\x04text\0\x03bye\0"[..],
+            &b"\x0a\x08\0\x09translate\0\x02Hi\0"[..],
+            &b"\x0a\x08\0\x04text\0\x02Hi\x08\0\x05color\0\x03red\0"[..],
+            &b"\x0a\x08\0\x04text\0\x02Hi\x09\0\x05extra\x0a\0\0\0\x01\
+                 \x08\0\x04text\0\x01X\x0a\0\x0bclick_event\0\0\0"[..],
+            &b"\x0a\x08\0\x04text\0\x02Hi\x09\0\x05extra\x0a\0\0\0\x01\
+                 \x08\0\x04text\0\x01X\x0a\0\x0bhover_event\0\0\0"[..],
+        ] {
+            assert_eq!(discard_chat(ACTION_BAR_ID, body), Ok(()));
+            let projected = decode_fixture_literal_chat(ACTION_BAR_ID, body).unwrap();
+            if body == b"\x08\0\x02Hi" {
+                assert_eq!(projected.unwrap().text, "Hi");
+            } else {
+                assert_eq!(projected, None);
+            }
+        }
+    }
+
+    #[test]
+    fn preview_bytes_nodes_and_depth_do_not_relax_structural_or_display_limits() {
+        let mut body = vec![8, 1, 0];
+        body.extend([b'x'; 256]);
+        assert_eq!(
+            decode_fixture_literal_chat(ACTION_BAR_ID, &body)
+                .unwrap()
+                .unwrap()
+                .text
+                .len(),
+            256
+        );
+        body[2] = 1;
+        body.push(b'x');
+        assert_eq!(decode_fixture_literal_chat(ACTION_BAR_ID, &body), Ok(None));
+
+        let mut children = b"\x0a\x08\0\x04text\0\x01X\x09\0\x05extra\x08\0\0\0\x20".to_vec();
+        for _ in 0..32 {
+            children.extend(b"\0\0");
+        }
+        children.push(0);
+        assert_eq!(discard_chat(ACTION_BAR_ID, &children), Ok(()));
+        assert_eq!(
+            decode_fixture_literal_chat(ACTION_BAR_ID, &children),
+            Ok(None)
+        );
+
+        let leaf = b"\x08\0\x04text\0\x01X\0";
+        let mut deep = vec![10];
+        for _ in 0..9 {
+            deep.extend(b"\x08\0\x04text\0\x01X\x09\0\x05extra\x0a\0\0\0\x01");
+        }
+        deep.extend(leaf);
+        deep.extend([0; 9]);
+        assert_eq!(discard_chat(ACTION_BAR_ID, &deep), Ok(()));
+        assert_eq!(decode_fixture_literal_chat(ACTION_BAR_ID, &deep), Ok(None));
     }
 }
