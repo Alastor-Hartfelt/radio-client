@@ -89,3 +89,20 @@ test proxy to forward only to this exact backend port. The browser connects
 to the proxy's separate loopback listener, never to this Java port. The
 [pinned test topology and operator command](../../docs/real-server-validation.md#independent-direct-eaglerx-first-column)
 are separate from the application runtime and distribution.
+
+## Direct EaglerX one-shot Creative
+
+Launch a new disposable process with its numeric backend port followed by
+`--direct-one-shot-creative-test`. This is mutually exclusive with the
+read-only, Wisp Creative, and dimension modes. It accepts the same isolated
+proxy's fixed synthetic profile, reserves exactly one IPv4 loopback
+connection for this run, and does not rearm after disconnect.
+
+Only the lower stone at `[8,1,8]` approached from the South at the prepared
+grounded pose can change, once. Inventory edits and placement remain denied.
+After the operator exits, verify exactly one
+`MIN_INTEROP_ONE_SHOT_BLOCK_AIR_OK` marker and no failure marker in the
+server log before treating the trial as accepted. This is independent of
+the browser's protocol, terrain and movement proof. If a write was tried,
+do not blindly restart a witness on that world. See the
+[Direct operator and test scope](../../docs/real-server-validation.md#direct-eaglerx-one-shot-creative-passage).
