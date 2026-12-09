@@ -14,6 +14,8 @@ mod browser;
 #[cfg(target_arch = "wasm32")]
 mod browser_inventory;
 #[cfg(target_arch = "wasm32")]
+mod browser_player_presence;
+#[cfg(target_arch = "wasm32")]
 mod browser_readonly_inventory;
 #[cfg(target_arch = "wasm32")]
 mod browser_touch;
@@ -168,6 +170,7 @@ pub mod server_links;
 
 pub mod command_tree_wire;
 pub mod player_info_wire;
+mod preview_player_presence;
 pub mod player_input_wire;
 pub mod recipe_sync_wire;
 
