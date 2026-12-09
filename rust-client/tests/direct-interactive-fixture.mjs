@@ -389,8 +389,12 @@ try {
     try {
       await eventually(() => jumping.peer.jumpState === 'landed');
       const order = jumping.peer.jumpOrder;
+      // The short ceiling jump can report its first sampled descent in the
+      // same packet that lands; still require a distinct earlier airborne rise.
       assert.ok(order && Number.isInteger(order.riseAt) && Number.isInteger(order.descentAt) && Number.isInteger(order.landingAt) &&
-        order.riseAt < order.descentAt && order.descentAt < order.landingAt);
+        order.riseAt < order.descentAt &&
+        (route === '/jump-ceiling' ? order.descentAt <= order.landingAt : order.descentAt < order.landingAt),
+      JSON.stringify({ route, order }));
       if (route === '/jump-ceiling') {
         assert.ok(jumping.peer.peakY <= 1.25, 'head contact must cap jump height');
       } else {
