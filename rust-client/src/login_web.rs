@@ -70,6 +70,7 @@ const DIRECT_CLOSE_GRACE_MS: i32 = 5_000;
 const DIRECT_DOOR: &str = "Synthetic direct EaglerX door passage completed";
 const DIRECT_COMBINED: &str = "Synthetic direct EaglerX combined local play completed";
 const DIRECT_SUSTAINED: &str = "Synthetic direct EaglerX interactive session completed";
+const DIRECT_CREATIVE_PLACEMENT: &str = "Direct loopback one-shot creative placement completed";
 const DIRECT_CREATIVE_PASSAGE: &str = "Direct loopback one-shot creative passage completed";
 const WISP_CREATIVE_PASSAGE: &str = "Synthetic Wisp one-shot creative passage completed";
 const WISP_CREATIVE_BLOCK: BlockPosition = BlockPosition { x: 8, y: 1, z: 8 };
@@ -182,7 +183,8 @@ struct CreativeTrial {
     direct_only: bool,
     blocked_revision: Option<u64>,
     sent_revision: Option<u64>,
-    exact_air_update: bool,
+    exact_mutation_update: bool,
+    placement: bool,
     invalid: bool,
     passage: Option<DoorPassage>,
     finished: bool,
@@ -191,7 +193,7 @@ struct CreativeTrial {
 impl CreativeTrial {
     fn invalidate(&mut self) {
         self.blocked_revision = None;
-        self.invalid |= self.sent_revision.is_some();
+        self.invalid |= self.placement || self.sent_revision.is_some();
         self.passage = None;
     }
 }
@@ -474,7 +476,7 @@ impl Probe {
                     } else if self.observation_minimum_ms.is_some() {
                         OBSERVATION_COMPLETE
                     } else if let Some(trial) = self.live.as_ref().and_then(|live| live.creative_trial.as_ref()).filter(|trial| trial.finished) {
-                        if trial.direct_only { DIRECT_CREATIVE_PASSAGE } else { WISP_CREATIVE_PASSAGE }
+                        if trial.placement { DIRECT_CREATIVE_PLACEMENT } else if trial.direct_only { DIRECT_CREATIVE_PASSAGE } else { WISP_CREATIVE_PASSAGE }
                     } else if self.live.as_ref().is_some_and(|live| live.door_probe) {
                         DIRECT_DOOR
                     } else if self.live.as_ref().is_some_and(|live| live.combined_play) {
@@ -729,7 +731,7 @@ impl Probe {
                     let revision = self.engine.session().position_revision();
                     let terrain = live.terrain.borrow();
                     let [x, eye, z] = camera.position;
-                    if !trial.invalid && trial.sent_revision.is_none() && collided && on_ground
+                    if !trial.placement && !trial.invalid && trial.sent_revision.is_none() && collided && on_ground
                         && (x - 8.5).abs() <= 0.2 && (eye - EYE_HEIGHT - 1.0).abs() <= 0.2
                         && (9.29..=9.7).contains(&z)
                         && terrain.cache.column([0, 0]).is_some()
@@ -740,9 +742,15 @@ impl Probe {
                     if !trial.invalid && trial.sent_revision == Some(revision)
                         && terrain.creative_break_open_ready && terrain.creative_break_open_drawn
                     {
-                        let passage = trial.passage.get_or_insert_with(|| DoorPassage::new(WISP_CREATIVE_BLOCK));
-                        passage.observe(camera, on_ground, collided);
-                        trial.finished = passage.crossed && passage.from_north == Some(false) && z < 7.76;
+                        if trial.placement {
+                            trial.finished = on_ground && collided && trusted_directional_attempt
+                                && (x - 8.5).abs() <= 0.10 && (eye - EYE_HEIGHT - 1.0).abs() <= 0.15
+                                && (9.29..=9.7).contains(&z);
+                        } else {
+                            let passage = trial.passage.get_or_insert_with(|| DoorPassage::new(WISP_CREATIVE_BLOCK));
+                            passage.observe(camera, on_ground, collided);
+                            trial.finished = passage.crossed && passage.from_north == Some(false) && z < 7.76;
+                        }
                         creative_finished = trial.finished;
                     }
                 }
@@ -795,8 +803,12 @@ impl Probe {
         if self.direct_preview_leaving.is_some() {
             return Ok(());
         }
-        if self.live.as_ref().is_some_and(|live| live.creative_trial.is_some()) {
-            return self.send_scoped_creative_break(target, command);
+        if let Some(trial) = self.live.as_ref().and_then(|live| live.creative_trial.as_ref()) {
+            return if trial.placement {
+                self.send_scoped_creative_placement(target, command)
+            } else {
+                self.send_scoped_creative_break(target, command)
+            };
         }
         if self.live.as_ref().is_some_and(|live| live.door_probe) {
             return self.send_fixture_door_use(target, command);
@@ -862,6 +874,50 @@ impl Probe {
             self.send_session_frames(&bytes)?;
         }
         Ok(())
+    }
+
+    fn send_scoped_creative_placement(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+        let ActionTarget::Block(hit) = target else { return Ok(()); };
+        let session = self.engine.session();
+        if self.done || !matches!(&self.transport, Transport::Direct)
+            || !matches!(command, FixtureAction::Use) || hit.block != [8, 0, 8]
+            || hit.face != Face::Up || !hit.distance.is_finite() || hit.distance > 4.5
+            || !(0.47..=0.53).contains(&hit.cursor[0]) || (hit.cursor[1] - 1.0).abs() > 0.0001
+            || !(0.41..=0.59).contains(&hit.cursor[2])
+            || session.status_snapshot().mode != Some(GameMode::Creative) || session.bundle_open()
+            || !session.scoped_placement_has_authoritative_hotbar()
+        {
+            return Ok(());
+        }
+        let Some(pose) = session.play_entry().and_then(|entry| entry.position) else { return Ok(()); };
+        let [x, y, z] = pose.position;
+        if (x - 8.5).abs() > 0.03 || (y - 1.0).abs() > 0.015 || (z - 12.5).abs() > 0.03
+            || ((pose.rotation.yaw - 180.0 + 180.0).rem_euclid(360.0) - 180.0).abs() > 0.25
+            || (pose.rotation.pitch - 22.0).abs() > 0.25
+        {
+            return Ok(());
+        }
+        let revision = session.position_revision();
+        let valid = self.live.as_ref().is_some_and(|live| {
+            let terrain = live.terrain.borrow();
+            live.started && terrain.connected && terrain.motion_anchor_ready && !terrain.bundle_open
+                && terrain.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == terrain.motion_epoch)
+                && terrain.hotbar.selected == 0 && terrain.hotbar.slots[0].is_some_and(|item|
+                    item.item_id == crate::fixture_placement::STONE_ITEM_ID && item.count == 1)
+                && terrain.cache.column([0, 0]).is_some()
+                && terrain.cache.world().block(8, 0, 8) == crate::terrain_view::PreviewMaterial::Stone as u32
+                && terrain.cache.world().block(8, 1, 8) == crate::world::AIR
+                && live.creative_trial.as_ref().is_some_and(|trial| trial.placement && !trial.invalid
+                    && trial.sent_revision.is_none())
+        });
+        if !valid { return Ok(()); }
+        let bytes = self.engine.session_mut().encode_block_action(Self::block_action_hit(hit), false)
+            .map_err(|_| JsValue::from_str("could not issue exact creative fixture placement"))?;
+        if bytes.is_empty() { return Ok(()); }
+        if let Some(trial) = self.live.as_mut().and_then(|live| live.creative_trial.as_mut()) {
+            trial.sent_revision = Some(revision);
+        }
+        self.send_session_frames(&bytes)
     }
 
     fn send_scoped_creative_break(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
@@ -1305,10 +1361,11 @@ impl Probe {
         Self::sync_readonly_inventory(&self.window, self.engine.session(), live)?;
         let updates = self.engine.session_mut().take_scene_updates();
         let reset_scene = updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
-        let creative_air = live.creative_trial.is_some() && updates.iter().any(|update| {
-            matches!(update, SceneUpdate::Blocks(changes) if changes.iter().any(|change|
-                [change.x, change.y, change.z] == [8, 1, 8] && change.state_id == 0))
-        });
+        let creative_authority = live.creative_trial.as_ref().is_some_and(|trial| updates.iter().any(|update| {
+            let state = if trial.placement { crate::block_registry::STONE } else { crate::world::AIR };
+            matches!(update, SceneUpdate::Blocks(changes) if (!trial.placement || changes.len() == 1)
+                && changes.iter().any(|change| [change.x, change.y, change.z] == [8, 1, 8] && change.state_id == state))
+        }));
         if reset_scene {
             if let Some(trial) = live.creative_trial.as_mut() {
                 trial.invalidate();
@@ -1557,16 +1614,20 @@ impl Probe {
                     trial.invalidate();
                 }
                 if trial.sent_revision == Some(revision) && !trial.invalid {
-                    trial.exact_air_update |= creative_air;
-                    // Initial chunk or replaced column never substitutes for
-                    // the exact server block update on this same live world.
-                    let air = terrain.cache.column([0, 0]).is_some()
-                        && terrain.cache.world().block(8, 1, 8) == crate::world::AIR;
-                    if trial.exact_air_update && !air {
+                    trial.exact_mutation_update |= creative_authority;
+                    // A chunk snapshot never substitutes for the exact live block update.
+                    let state = if trial.placement {
+                        crate::terrain_view::PreviewMaterial::Stone as u32
+                    } else {
+                        crate::world::AIR
+                    };
+                    let verified_state = terrain.cache.column([0, 0]).is_some()
+                        && terrain.cache.world().block(8, 1, 8) == state;
+                    if trial.exact_mutation_update && !verified_state {
                         trial.invalidate();
                     }
-                    terrain.creative_break_open_ready = !trial.invalid && trial.exact_air_update
-                        && air && session.fixture_block_action_acknowledged();
+                    terrain.creative_break_open_ready = !trial.invalid && trial.exact_mutation_update
+                        && verified_state && session.fixture_block_action_acknowledged();
                 } else {
                     terrain.creative_break_open_ready = false;
                 }
@@ -1707,7 +1768,7 @@ impl Probe {
                 live.half_step_probe,
                 live.stair_ascent_probe,
                 live.creative_trial.is_some(),
-                false, // no placement entry enabled yet
+                live.creative_trial.as_ref().is_some_and(|trial| trial.placement),
                 self.direct_observation.is_some() || self.direct_preview_leaving.is_some(),
                 self.direct_preview_leaving.is_some()
                     && self.window.navigator().max_touch_points() > 0
@@ -2661,6 +2722,7 @@ pub fn probe_eagler_local_placeholder_terrain(
 #[derive(Default)]
 struct DirectFixtureOptions {
     creative_trial: bool,
+    creative_place: bool,
     gpu: Option<LiveGpuHooks>,
     abort_signal: Option<AbortSignal>,
     inventory_probe: bool,
@@ -2757,11 +2819,11 @@ fn local_direct_live_impl(
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
     let mut live = LiveProbe::new()?;
-    if options.creative_trial {
-        if observation.is_some() || preview.is_some() {
+    if options.creative_trial || options.creative_place {
+        if (options.creative_trial && options.creative_place) || observation.is_some() || preview.is_some() {
             return Err(JsValue::from_str("Direct Creative witness cannot share a read-only operator"));
         }
-        live.creative_trial = Some(CreativeTrial { direct_only: true, ..Default::default() });
+        live.creative_trial = Some(CreativeTrial { direct_only: true, placement: options.creative_place, ..Default::default() });
     }
     live.gpu = options.gpu;
     live.inventory_probe = options.inventory_probe;
