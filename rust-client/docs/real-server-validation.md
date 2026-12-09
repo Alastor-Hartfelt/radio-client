@@ -902,3 +902,26 @@ cleanly. That is not an upstream clean-close guarantee. Portable
 Chromium also tests quick taps, repeat rejection, off-canvas input,
 touch emulation, and contradictory pointer capabilities; none of
 those tests establishes broad server or device compatibility.
+
+## One coarse-touch jump in Android-emulated Local Preview
+
+The exact touch preview keeps four directions and adds a separate
+Jump button. The game needs a current focused render and valid
+ground support. A trusted primary finger has to complete a tap on
+that button. Holding it cannot repeat or trigger before release.
+Dragging out, cancellation, a second finger, focus or authority loss,
+and Leave discard a pending tap. Desktop Space and other preview
+routes keep their existing behavior.
+
+Against the owned Direct-to-protocol-776 test server, Android-emulated
+Chromium received a real touch down, held it without jumping, and
+launched one rendered jump when that same finger released. Scripted
+events, canceled touch, and a second finger did not move it. The
+native server saw one fixed-lane ascent to feet y≈2.252, descent,
+grounded landing, then fresh D-pad movement. Signed keepalives
+matched before and after. The server independently verified terrain
+and inventory, and the client sent no other gameplay writes.
+
+These were trusted Chromium input events in an Android-like viewport,
+not a physical phone or tablet test. The browser-to-adapter Leave
+closed normally; upstream normal termination was not asserted.
