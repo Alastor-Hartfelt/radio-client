@@ -369,3 +369,9 @@ The separate disposable Direct Survival dirt check exercises one bare-hand
 break on the owned loopback fixture. It waits for the acknowledged hold,
 authoritative AIR and a current rendered opening before a fresh W can pass.
 Ordinary Local Preview stays read-only.
+
+After the scoped Dirt test proves passage, it can keep observing the same room
+for up to 315 seconds and then close its local connection through trusted
+Leave. The initial 15 seconds still apply until proof, and the observation
+sends no further gameplay writes. The owned check verified five minutes of
+post-action liveness and a read-only rejoin, not a stable release.
