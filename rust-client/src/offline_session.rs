@@ -12,6 +12,7 @@ use crate::{
     crafting_wire::{self, CraftingWireError},
     dimension::{DimensionError, DimensionLayout},
     entity_cache::{EntityCache, EntityCacheError, EntitySnapshot},
+    entity_combat_wire::{self, CombatPacket, CombatWireError},
     entity_interaction::{self, EntityInteractionError},
     entity_registry::is_valid_entity_type_id,
     entity_wire::{self, EntityPacket, EntityWireError},
@@ -85,6 +86,7 @@ pub enum SessionError {
     RelativePositionUnsupported(u32),
     Play(PlayError),
     EntityWire(EntityWireError),
+    CombatWire(CombatWireError),
     EntityCache(EntityCacheError),
     EntityInteraction(EntityInteractionError),
     UnknownEntityType(i32),
@@ -149,6 +151,23 @@ pub struct SoundCue {
     pub range: f32,
 }
 
+/// Session-local identity captured when an observational packet arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombatVictim {
+    LocalPlayer(i32),
+    RemoteEntity { id: i32, generation: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CombatObservation {
+    pub victim: CombatVictim,
+    pub packet: CombatPacket,
+}
+
+// Optional presentation/debug observations must not grow when undrained.
+// They are not damage counts, an attack acknowledgement, or a health source.
+const MAX_COMBAT_OBSERVATIONS: usize = 32;
+
 // Cap projected storage separately from wire size: a highly compressible
 // flat column may still expand to many loaded voxel sections.
 const MAX_PENDING_SCENE_EVENTS: usize = 32;
@@ -191,6 +210,7 @@ pub struct OfflineSession {
     player_status: StatusSnapshot,
     sounds: Vec<SoundCue>,
     entities: EntityCache,
+    combat_observations: std::collections::VecDeque<CombatObservation>,
     velocity: std::collections::BTreeMap<i32, [f64; 3]>,
     entity_revision: u64,
     entity_snaps: std::collections::BTreeSet<i32>,
@@ -283,6 +303,45 @@ impl OfflineSession {
 
     pub fn entities(&self) -> &EntityCache {
         &self.entities
+    }
+
+    /// Drain observations for identities that still belong to this Play world.
+    /// Unknown victims are never queued. New packets overwrite the oldest
+    /// observations at the fixture cap; no game state is predicted from them.
+    pub fn take_combat_observations(&mut self) -> Vec<CombatObservation> {
+        let pending = std::mem::take(&mut self.combat_observations);
+        if self.phase != Phase::Play {
+            return Vec::new();
+        }
+        pending.into_iter().filter(|observation| match observation.victim {
+            CombatVictim::LocalPlayer(id) =>
+                self.play_entry.as_ref().is_some_and(|entry| entry.player_id == id),
+            CombatVictim::RemoteEntity { id, generation } =>
+                self.entities.generation(id) == Some(generation),
+        }).collect()
+    }
+
+    /// Discard undrained observations on an external transport teardown.
+    pub fn discard_combat_observations(&mut self) {
+        self.combat_observations.clear();
+    }
+
+    fn observe_combat(&mut self, packet: &Packet) -> Result<(), SessionError> {
+        let packet = entity_combat_wire::decode_clientbound_packet(packet.id, &packet.payload)
+            .map_err(SessionError::CombatWire)?;
+        let id = packet.victim_id();
+        let victim = if self.play_entry.as_ref().is_some_and(|entry| entry.player_id == id) {
+            CombatVictim::LocalPlayer(id)
+        } else if let Some(generation) = self.entities.generation(id) {
+            CombatVictim::RemoteEntity { id, generation }
+        } else {
+            return Ok(());
+        };
+        if self.combat_observations.len() >= MAX_COMBAT_OBSERVATIONS {
+            self.combat_observations.pop_front();
+        }
+        self.combat_observations.push_back(CombatObservation { victim, packet });
+        Ok(())
     }
 
     /// Presentation hint for explicit teleports in this dispatch. Gameplay
@@ -654,6 +713,7 @@ impl OfflineSession {
         let result = self.step_active(input);
         if result.is_err() {
             self.phase = Phase::Stopped;
+            self.discard_combat_observations();
         }
         result
     }
@@ -698,6 +758,7 @@ impl OfflineSession {
         let result = self.handle_packet(packet);
         if result.is_err() {
             self.phase = Phase::Stopped;
+            self.discard_combat_observations();
         }
         result
     }
@@ -732,6 +793,7 @@ impl OfflineSession {
     }
 
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
+        self.discard_combat_observations();
         self.play_bundle
             .finish_stream()
             .map_err(SessionError::PlayBundle)
@@ -964,6 +1026,8 @@ impl OfflineSession {
                 self.entity_snaps.insert(teleport.id);
             }
             EntityPacket::Remove(ids) => {
+                self.combat_observations
+                    .retain(|event| !ids.contains(&event.packet.victim_id()));
                 for id in ids {
                     self.entities.remove(id);
                     self.entity_snaps.remove(&id);
@@ -1036,6 +1100,13 @@ impl OfflineSession {
                     PlayerStatusUpdate::GameMode(value) => self.player_status.mode = Some(value),
                     PlayerStatusUpdate::OtherGameEvent { .. } => {}
                 }
+                return Ok(Vec::new());
+            }
+            entity_combat_wire::CLIENTBOUND_DAMAGE_EVENT
+            | entity_combat_wire::CLIENTBOUND_HURT_ANIMATION
+                if self.phase == Phase::Play =>
+            {
+                self.observe_combat(packet)?;
                 return Ok(Vec::new());
             }
             entity_wire::CLIENTBOUND_SPAWN
@@ -1226,6 +1297,7 @@ impl OfflineSession {
                 self.fixture_craft.invalidate();
                 self.queue_scene(SceneUpdate::Reset)?;
                 self.entities.clear();
+                self.discard_combat_observations();
                 self.entity_snaps.clear();
                 self.velocity.clear();
                 self.entity_revision = self.entity_revision.wrapping_add(1);
@@ -1890,5 +1962,90 @@ mod tests {
         let mut state = begin();
         assert!(state.step(&negative_threshold).unwrap().send.is_empty());
         assert_login_reply(&state.step(&login_finished()).unwrap().send, None);
+    }
+
+    fn spawn_combat_peer(session: &mut OfflineSession, id: u8) -> u64 {
+        let mut fields = vec![id];
+        fields.extend_from_slice(&[0x13; 16]); // fixture profile UUID
+        fields.push(0); // in-range entity_type
+        fields.extend_from_slice(&[0; 24 + 5]); // position, LP velocity, angles, data
+        assert!(feed_swap_fixture(session, entity_wire::CLIENTBOUND_SPAWN, &fields).send.is_empty());
+        session.entities.generation(i32::from(id)).unwrap()
+    }
+
+    #[test]
+    fn combat_packets_never_send_or_change_health_or_entity_pose() {
+        use crate::entity_combat_wire::{DamageEvent, HurtAnimation};
+        let mut state = swap_fixture_session();
+        let generation = spawn_combat_peer(&mut state, 42);
+        let status = state.status_snapshot();
+        let entity = *state.entities().get(42).unwrap();
+        let revision = state.entity_revision();
+        let unknown = [6, 0x2a, 99, 0, 0, 0, 0];
+        assert!(state.step(&unknown).unwrap().send.is_empty());
+        assert!(state.take_combat_observations().is_empty());
+
+        // These are literal 776 TCP frames: known local hurt and remote damage.
+        assert!(state.step(&[6, 0x2a, 23, 0xc2, 0xb4, 0, 0]).unwrap().send.is_empty());
+        assert!(state.step(&[6, 0x19, 42, 0, 0x18, 0x2b, 0]).unwrap().send.is_empty());
+        assert_eq!(state.take_combat_observations(), [
+            CombatObservation {
+                victim: CombatVictim::LocalPlayer(23),
+                packet: CombatPacket::Hurt(HurtAnimation { victim_id: 23, yaw: -90.0 }),
+            },
+            CombatObservation {
+                victim: CombatVictim::RemoteEntity { id: 42, generation },
+                packet: CombatPacket::Damage(DamageEvent {
+                    victim_id: 42, source_type_id: 0, source_cause_id: Some(23),
+                    source_direct_id: Some(42), source_position: None,
+                }),
+            },
+        ]);
+        assert!(state.take_combat_observations().is_empty());
+        assert_eq!(state.status_snapshot(), status);
+        assert_eq!(state.entities().get(42), Some(&entity));
+        assert_eq!(state.entity_revision(), revision);
+    }
+
+    #[test]
+    fn combat_queue_does_not_cross_despawn_reuse_respawn_or_disconnect() {
+        let mut state = swap_fixture_session();
+        let old = spawn_combat_peer(&mut state, 42);
+        state.step(&[6, 0x2a, 23, 0, 0, 0, 0]).unwrap();
+        state.step(&[6, 0x2a, 42, 0, 0, 0, 0]).unwrap();
+        state.step(&[3, 0x4d, 1, 42]).unwrap(); // remove remote fixture ID
+        let newest = spawn_combat_peer(&mut state, 42);
+        assert_ne!(old, newest);
+        state.step(&[6, 0x2a, 42, 0x3f, 0x80, 0, 0]).unwrap();
+        let events = state.take_combat_observations();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].victim, CombatVictim::LocalPlayer(23));
+        assert_eq!(events[1].victim, CombatVictim::RemoteEntity { id: 42, generation: newest });
+        state.step(&[6, 0x2a, 23, 0, 0, 0, 0]).unwrap();
+        let respawn = b"\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00";
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, respawn);
+        assert!(state.take_combat_observations().is_empty());
+        state.step(&[6, 0x2a, 23, 0, 0, 0, 0]).unwrap();
+        state.finish_play_input().unwrap();
+        assert!(state.take_combat_observations().is_empty());
+    }
+
+    #[test]
+    fn native_combat_queue_caps_and_malformed_packet_discards_pending_observations() {
+        use crate::entity_combat_wire::HurtAnimation;
+        let mut state = swap_fixture_session();
+        for yaw in 0..MAX_COMBAT_OBSERVATIONS + 2 {
+            let mut wire = vec![6, 0x2a, 23];
+            wire.extend((yaw as f32).to_be_bytes());
+            assert!(state.step(&wire).unwrap().send.is_empty());
+        }
+        let pending = state.take_combat_observations();
+        assert_eq!(pending.len(), MAX_COMBAT_OBSERVATIONS);
+        assert_eq!(pending[0].packet, CombatPacket::Hurt(HurtAnimation { victim_id: 23, yaw: 2.0 }));
+
+        state.step(&[6, 0x2a, 23, 0, 0, 0, 0]).unwrap();
+        assert_eq!(state.step(&[6, 0x19, 42, 0, 0, 0, 2]), Err(SessionError::CombatWire(CombatWireError::InvalidBoolean)));
+        assert_eq!(state.phase, Phase::Stopped);
+        assert!(state.take_combat_observations().is_empty());
     }
 }
