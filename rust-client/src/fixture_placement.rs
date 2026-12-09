@@ -17,6 +17,9 @@ use crate::{
 /// block-state IDs or projected display values.
 pub const STONE_ITEM_ID: u32 = 1;
 pub const DIRT_ITEM_ID: u32 = 55;
+/// minecraft:stone_slab in mc26-data v0.262.2 registries.json and blocks.json.
+pub const STONE_SLAB_ITEM_ID: u32 = 311;
+pub const DRY_BOTTOM_STONE_SLAB_STATE: u32 = 13_399;
 const CURSOR_TOLERANCE: f32 = 0.0001;
 const PLAYER_RADIUS: f64 = 0.30;
 const HEAD_ABOVE_EYES: f64 = 0.18;
@@ -26,7 +29,7 @@ const SAFE_COORDINATE: f32 = 1_000_000.0;
 pub struct PlacementCandidate {
     pub target: BlockPosition,
     pub item_id: u32,
-    /// Java 26.2 registry state for the held full block. The server remains authoritative.
+    /// Expected Java 26.2 registry state for this restricted candidate. The server remains authoritative.
     pub state_id: u32,
 }
 
@@ -61,6 +64,7 @@ pub fn preflight_placement(
     let state_id = match held.item_id {
         STONE_ITEM_ID => STONE,
         DIRT_ITEM_ID => DIRT,
+        STONE_SLAB_ITEM_ID => DRY_BOTTOM_STONE_SLAB_STATE,
         _ => return Err(PlacementBlocked::UnsupportedHeldItem),
     };
     if hit.inside_block || hit.world_border || hit.cursor.iter().any(|v| !(0.0..=1.0).contains(v)) {
@@ -81,6 +85,14 @@ pub fn preflight_placement(
 
     let source_state = cache.world().block(source.x, source.y, source.z);
     let shape = verified_hit_shape(source_state).ok_or(PlacementBlocked::UnverifiedHit)?;
+    // Deliberately cover only a click on a verified full cube's upper face.
+    // Neither the face of an existing slab (including a double slab) nor any
+    // side/underside starts this path. No merging or waterlogging.
+    if held.item_id == STONE_SLAB_ITEM_ID
+        && (hit.face != BlockFace::Up || !verified_supporting_cube(source_state))
+    {
+        return Err(PlacementBlocked::InvalidHit);
+    }
     if !cursor_on_face(hit.cursor, shape, axis, offset) {
         return Err(PlacementBlocked::InvalidHit);
     }
@@ -89,6 +101,7 @@ pub fn preflight_placement(
     if cache.world().block(target.x, target.y, target.z) != AIR {
         return Err(PlacementBlocked::TargetNotVerifiedAir);
     }
+    // Use the whole cell as a conservative player exclusion even for the slab.
     let target_cube = Aabb::new([0.0; 3], [1.0; 3])
         .and_then(|cube| cube.translated(target_pos.map(f64::from)))
         .ok_or(PlacementBlocked::InvalidPosition)?;
@@ -135,14 +148,17 @@ fn check_residency(
     Ok(())
 }
 
-fn verified_hit_shape(state: u32) -> Option<Aabb> {
+fn verified_supporting_cube(state: u32) -> bool {
     // Resident network cubes have projected values, not raw state IDs.
     // Restrict them explicitly; never infer a solid from default colors, raw
     // registry range, legacy wood/foliage, or unverified storage tags.
-    if [PreviewMaterial::Grass, PreviewMaterial::Soil, PreviewMaterial::Stone]
+    [PreviewMaterial::Grass, PreviewMaterial::Soil, PreviewMaterial::Stone]
         .iter()
         .any(|material| *material as u32 == state)
-    {
+}
+
+fn verified_hit_shape(state: u32) -> Option<Aabb> {
+    if verified_supporting_cube(state) {
         return Aabb::new([0.0; 3], [1.0; 3]);
     }
     match lookup_block_shape(state) {
@@ -200,7 +216,7 @@ mod tests {
         }
         cache.insert_with_policy(NetworkChunk {
             column, world, projected: ProjectedColumn {
-                first_section_y: -1, section_count: 2, solid_blocks: cells.len(),
+                first_section_y: -1, section_count: 2, solid_blocks: cells.iter().filter(|(_, state)| crate::block_registry::water_state(*state).is_none()).count(),
             },
         }, ProjectionPolicy::IncludeUnverified).unwrap();
     }
@@ -267,6 +283,37 @@ mod tests {
         assert_eq!(preflight_placement(&cache, layout(), empty_half, STONE_STACK, CLEAR_EYE), Err(PlacementBlocked::InvalidHit));
         let above_limit = hit(block(2, 15, 2), BlockFace::Up, [0.5, 1.0, 0.5]);
         assert_eq!(preflight_placement(&cache, layout(), above_limit, STONE_STACK, CLEAR_EYE), Err(PlacementBlocked::OutsideBuildHeight));
+    }
+
+    #[test]
+    fn stone_slab_requires_a_verified_cube_top_and_returns_only_a_dry_bottom_candidate() {
+        let mut cache = TerrainCache::new(2).unwrap();
+        let held = Some(ItemStack { item_id: STONE_SLAB_ITEM_ID, count: 8 });
+        let support = block(1, 0, 1);
+        let top = hit(support, BlockFace::Up, [0.5, 1.0, 0.5]);
+        let cube = ([1, 0, 1], PreviewMaterial::Stone as u32);
+        assert_eq!(preflight_placement(&cache, layout(), top, held, CLEAR_EYE), Err(PlacementBlocked::Unloaded));
+        add_column(&mut cache, [0, 0], &[cube]);
+        assert_eq!(
+            preflight_placement(&cache, layout(), top, held, CLEAR_EYE),
+            Ok(PlacementCandidate { target: block(1, 1, 1), item_id: 311, state_id: 13_399 }),
+        );
+        assert_eq!(cache.world().block(1, 1, 1), AIR);
+        assert_eq!(held.unwrap().count, 8);
+        let side = hit(support, BlockFace::East, [1.0, 0.75, 0.5]);
+        assert_eq!(preflight_placement(&cache, layout(), side, held, CLEAR_EYE), Err(PlacementBlocked::InvalidHit));
+        let wrong_top = hit(support, BlockFace::Up, [0.5, 0.5, 0.5]);
+        assert_eq!(preflight_placement(&cache, layout(), wrong_top, held, CLEAR_EYE), Err(PlacementBlocked::InvalidHit));
+        assert_eq!(preflight_placement(&cache, layout(), top, held, [1.5, 2.65, 1.5]), Err(PlacementBlocked::PlayerOverlap));
+
+        for target in [13_397, 13_399, 13_400, 86, UNVERIFIED_STATE_TAG | 82] {
+            add_column(&mut cache, [0, 0], &[cube, ([1, 1, 1], target)]);
+            assert_eq!(preflight_placement(&cache, layout(), top, held, CLEAR_EYE), Err(PlacementBlocked::TargetNotVerifiedAir));
+        }
+        for source in [13_397, 13_399, 13_401] {
+            add_column(&mut cache, [0, 0], &[([1, 0, 1], source)]);
+            assert_eq!(preflight_placement(&cache, layout(), top, held, CLEAR_EYE), Err(PlacementBlocked::InvalidHit));
+        }
     }
 
     #[test]
