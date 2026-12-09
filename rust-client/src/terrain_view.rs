@@ -6,7 +6,7 @@ use crate::{
     block_registry::{
         full_terrain_material, is_valid_state_id, preview_block, PreviewBlock, BLOCK_STATE_ID_LIMIT,
     },
-    block_shapes::{lookup_block_shape, ShapeLookup},
+    block_shapes::{dry_straight_oak_stair, lookup_block_shape, ShapeLookup},
     chunk_sections::ChunkSections,
     dimension::DimensionLayout,
     world::{BlockState, World, AIR},
@@ -69,6 +69,9 @@ impl PreviewVoxel {
 /// cubes, and exact raw IDs for explicitly verified slabs and thin states. No
 /// claim about item behavior, textures, or physics is made by this mapping.
 pub fn network_preview_voxel(state: u32) -> Option<PreviewVoxel> {
+    if dry_straight_oak_stair(state).is_some() {
+        return PreviewVoxel::from_world_state(state);
+    }
     let material = match preview_block(state)? {
         PreviewBlock::Air => PreviewMaterial::Empty,
         PreviewBlock::Stone => PreviewMaterial::Stone,
@@ -124,6 +127,10 @@ pub(crate) fn is_verified_projected_state(world_state: BlockState) -> bool {
 pub(crate) fn projected_state_blocks_motion(state: BlockState) -> bool {
     if state <= PreviewMaterial::Stone as u32 {
         return state != AIR;
+    }
+    // This cell contains stair collision; the geometry is not a full cube.
+    if dry_straight_oak_stair(state).is_some() {
+        return true;
     }
     match lookup_block_shape(state) {
         ShapeLookup::Empty | ShapeLookup::Water(_) => false,
@@ -487,5 +494,27 @@ mod tests {
             project_column(&mut world, [0, 0], tall, &sections, fixture_material),
             Err(TerrainViewError::TooManySections { count: 33 }),
         );
+    }
+}
+
+#[cfg(test)]
+mod straight_oak_stair_projection_tests {
+    use super::*;
+
+    #[test]
+    fn projection_preserves_only_verified_stair_states() {
+        for raw in [3908, 3918, 3928, 3938, 3948, 3958, 3968, 3978] {
+            assert_eq!(network_preview_voxel(raw).unwrap().world_state(), raw);
+            assert!(is_verified_projected_state(raw));
+            assert!(projected_state_blocks_motion(raw));
+            assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | raw), None);
+        }
+        for raw in [3907, 3909, 3910, 3917, 3919, 3977, 3979] {
+            assert_eq!(network_preview_voxel(raw), None);
+            let fallback = network_preview_voxel_with_policy(raw, ProjectionPolicy::IncludeUnverified)
+                .unwrap()
+                .world_state();
+            assert_eq!(unverified_raw_state(fallback), Some(raw));
+        }
     }
 }
