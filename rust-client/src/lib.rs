@@ -57,3 +57,7 @@ pub mod network_chunk;
 pub mod eagler_config_fixture;
 
 pub mod terrain_cache;
+
+#[cfg(target_arch = "wasm32")]
+mod direct_web;
+pub mod wisp_outbox;
