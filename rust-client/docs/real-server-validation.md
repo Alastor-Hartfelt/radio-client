@@ -64,8 +64,9 @@ therefore be rendered and selected without supporting the player. The pinned
 [26.2 shape table](https://github.com/mj41/mc26-data/blob/e8fe67509133c2999aaf40fa810f3b6a4a8c2a58/block_behaviour.json#L1188-L1190)
 and [client model mapping](https://github.com/misode/mcmeta/blob/a4151022c4c3870ac75e8d3a90e5c28e81137b60/assets/minecraft/blockstates/snow.json)
 agree on the visible bounds. This does not implement placement, stacking,
-melting or special collision contexts. Ice, glass and standalone compact snow
-remain outside this preview scope.
+melting or special collision contexts. Separate, verified full-block
+proxies cover compact snow and the plain, chiseled, cut and smooth sandstone
+and red sandstone variants. Ice, glass and fluids remain outside scope.
 
 ## Entity feedback scope
 
@@ -86,8 +87,12 @@ outgoing packets. Malformed known packets still stop the strict session.
 
 A command parser outside the pinned registry and a recipe display requiring
 an unsupported component value or trim decoder remain explicit errors.
-This does not populate chat keys, player lists or recipe books, execute
-commands, or prove a real 26.2 server join.
+The Play tests also cover an inert default spawn location, the five verified
+permission announcements, recipe-book settings, finite attribute snapshots
+and structurally valid system chat. None of these moves the player, grants a
+permission, changes a stat, opens a link or renders chat. Other entity-event
+reasons still reject. These compatibility slices do not establish a real
+26.2 server join or implement the associated gameplay and UI.
 
 ## Evidence to collect
 
