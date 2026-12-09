@@ -25,6 +25,24 @@ node tests/local-wisp-relay.mjs --backend-port 25565 --origin-port 8080
 
 Use the printed URL, including `/local-wisp-v1/`, with the existing Wisp smoke probe running in that exact test-page origin. Both the relay and the separate page server must bind to loopback. `localhost`, a file URL, a hosted preview, or another origin will not work. The adapter forwards only the browser probe's fixed `radio-fixture.invalid:25565` wire target to the configured numeric loopback port. It does not resolve DNS, authenticate players, download or start a game server, or accept terms. Stop it after the test. It is test-only and is not part of the packaged browser preview.
 
+## Operator-run Chromium smoke
+
+With an authorized, already-running disposable Java 26.2 instance on this
+machine, package the preview and install the existing test Chromium, then run
+the probe from `rust-client/`:
+
+```sh
+node tests/local-wisp-operator-smoke.mjs --backend-port 25565 --authorized-disposable-backend --mode configuration
+```
+
+For the first-column check, use `--mode terrain`. The report identifies the
+served Wasm and JavaScript by SHA-256 and stops at the first failed stage.
+The probe takes only a numeric port, talks to loopback, does not log in to an
+account, does not start or configure Minecraft, and never accepts licensing
+terms. Configuration mode stops before Play. Terrain mode stops after its
+first rendered column; neither is a sustained playability test. Do not run it
+against a production world or assume it proves Direct EaglerX compatibility.
+
 ## Separate transport smoke from playability
 
 Start with a configuration or first-column smoke test through the selected transport. A successful configuration proves only that the offline login and configuration exchange completed. The first-column probe closes once it can render one recognized world column; moving afterward is local and does not prove the server accepted movement. The current interactive fixture also has a short safety timeout, so it cannot stand in for the five-minute acceptance test below.
