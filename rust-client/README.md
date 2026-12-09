@@ -333,3 +333,8 @@ it draws a live world. The
 [owned native crafting check](docs/real-server-validation.md#one-owned-native-crafting-table-round-trip)
 verified a single controlled recipe and authoritative pickup. It
 does not establish general crafting or normal upstream close.
+
+On desktop, focus the Local Preview game canvas and tap Space for
+a single jump. Held Space does not repeat the jump. See the
+[owned native jump check](docs/real-server-validation.md#one-trusted-desktop-jump-in-ordinary-local-preview)
+for the server-observed landing and movement limits.
