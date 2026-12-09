@@ -140,6 +140,24 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
   let chunkAcks = 0;
   let gapOpened = false;
   let swung = 0;
+  let entityAttacks = 0;
+  let entitySwings = 0;
+  let entitySwingPending = false;
+  const entityId = 42;
+  function spawnEntity() {
+    const coords = Buffer.alloc(24);
+    [8, 1, 10].forEach((value, index) => coords.writeDoubleBE(value, index * 8));
+    const body = Buffer.concat([Buffer.from([1, entityId]), Buffer.alloc(16, 0x44), varint(156),
+      coords, Buffer.from([0, 0, 0, 0, 0])]); // zero velocity, three angles, data
+    send(packet(body, threshold));
+  }
+  function moveEntity(delta) {
+    const data = Buffer.alloc(9);
+    data.set([0x35, entityId], 0);
+    data.writeInt16BE(delta, 2);
+    data[8] = 1;
+    send(packet(data, threshold));
+  }
   let packDeclines = 0;
   let playTokenPongs = 0;
   const selections = [];
@@ -195,6 +213,13 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
       return;
     }
     if (live && trace.at(-1) === 'play-spawn-position') {
+      if (body[0] === 0x01) {
+        assert.deepEqual(body, Buffer.from([1, entityId]), 'entity attack uses split 26.2 opcode');
+        ++entityAttacks;
+        entitySwingPending = true;
+        send(packet(Buffer.from([0x4d, 1, entityId]), threshold));
+        return;
+      }
       if (body[0] === 0x35) {
         assert.deepEqual(body, Buffer.from([0x35, 0, 1]));
         selections.push(1);
@@ -227,7 +252,12 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
       }
       if (body[0] === 0x3f) {
         assert.deepEqual(body, Buffer.from([0x3f, 0]));
-        ++swung;
+        if (entitySwingPending) {
+          entitySwingPending = false;
+          ++entitySwings;
+        } else {
+          ++swung;
+        }
         return;
       }
       if (body[0] === 0x1c) {
@@ -373,6 +403,10 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
     actions,
     get chunkAcks() { return chunkAcks; },
     get swung() { return swung; },
+    get entityAttacks() { return entityAttacks; },
+    get entitySwings() { return entitySwings; },
+    spawnEntity,
+    moveEntity,
     get packDeclines() { return packDeclines; },
     get playTokenPongs() { return playTokenPongs; },
     selections,

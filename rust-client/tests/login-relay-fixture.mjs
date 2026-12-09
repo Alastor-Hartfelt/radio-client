@@ -234,6 +234,27 @@ try {
     assert.equal(active.peer.playTokenPongs, 1);
     assert.deepEqual(offOrigin, [], 'pack decline must not fetch the offered URL');
 
+    active.peer.spawnEntity();
+    await livePage.waitForFunction(() => document.querySelector('#game').dataset.entities === '1',
+      null, { timeout: 3500 });
+    const figure = PNG.sync.read(await liveCanvas.screenshot());
+    let cyan = 0;
+    for (let i = 0; i < figure.data.length; i += 4) {
+      const [r, g, b] = figure.data.subarray(i, i + 3);
+      if (r < 75 && b > g + 10 && g > r + 35 && b > 95) cyan++;
+    }
+    assert.ok(cyan > 100, 'remote entity must render its cyan proxy rather than only terrain');
+    active.peer.moveEntity(3072);
+    await livePage.waitForFunction(() => document.querySelector('#game').dataset.entityLeadX === '8.750');
+    const movedEntity = PNG.sync.read(await liveCanvas.screenshot());
+    assert.ok(!figure.data.equals(movedEntity.data), 'position packet must move rendered entity pixels');
+    active.peer.moveEntity(-3072);
+    await livePage.waitForFunction(() => document.querySelector('#game').dataset.entityLeadX === '8.000');
+    await liveCanvas.click();
+    await livePage.waitForFunction(() => document.querySelector('#game').dataset.entities === '0',
+      null, { timeout: 3500 });
+    assert.equal(active.peer.entityAttacks, 1);
+    assert.equal(active.peer.entitySwings, 1);
     const bright = PNG.sync.read(await liveCanvas.screenshot());
     const lightRevision = Number(await liveCanvas.getAttribute('data-terrain-revision'));
     active.peer.ambient(2);
@@ -288,7 +309,7 @@ try {
     assert.deepEqual(peerErrors, []);
     await livePage.close();
   }
-  console.log('Chromium/WASM exchanged live loopback movement and keepalives, sent a block action, crossed the server-opened wall, acknowledged chunk batches, applied a light delta, verified hotbar and pack refusal, and reconnected.');
+  console.log('Chromium/WASM exchanged live loopback movement and keepalives, sent a block action, crossed the server-opened wall, acknowledged chunk batches, applied light, verified hotbar and pack refusal, rendered/moved/targeted a remote entity, and reconnected.');
   assert.deepEqual(pageErrors, [], 'uncaught browser errors');
   console.log('Chromium/WASM passed synthetic protocol-776 login and configuration (compression, split/coalesced frames, and explicit failures).');
 } finally {
