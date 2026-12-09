@@ -195,7 +195,11 @@ try {
       assert.deepEqual(outbound[0], Buffer.concat([
         Buffer.from([1, 1, 0, 0, 0, 1, 0xdd, 0x63]), Buffer.from('radio-fixture.invalid'),
       ]), 'exact reserved virtual destination, mapped by adapter to loopback TCP');
-      if (!malformed) assert.deepEqual(outbound.at(-1), Buffer.from([4, 1, 0, 0, 0, 2]), 'Wasm sent voluntary Wisp CLOSE');
+      assert.ok(outbound.slice(1, -1).every(frame =>
+        Buffer.isBuffer(frame) && frame.length > 5 && frame[0] === 2 && frame.readUInt32LE(1) === 1),
+      'only bounded stream DATA follows CONNECT until CLOSE');
+      assert.deepEqual(outbound.at(-1), Buffer.from([4, 1, 0, 0, 0, malformed ? 3 : 2]),
+        malformed ? 'Wasm sent Wisp network-error CLOSE' : 'Wasm sent voluntary Wisp CLOSE');
 
       if (terrain && !malformed) {
         await page.waitForFunction(() => document.querySelector('#game').dataset.terrainSource === 'synthetic-network',
