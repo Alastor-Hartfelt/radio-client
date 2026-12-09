@@ -9,6 +9,10 @@ use crate::{
     config_safety::{self, ConfigSafetyError, ConfigSafetyPacket, PackDecision},
     configuration::{self, ConfigurationError, ConfigurationPacket},
     dimension::{DimensionError, DimensionLayout},
+    entity_cache::{EntityCache, EntityCacheError, EntitySnapshot},
+    entity_interaction::{self, EntityInteractionError},
+    entity_registry::is_valid_entity_type_id,
+    entity_wire::{self, EntityPacket, EntityWireError},
     framing::{FrameCodec, FrameError, Packet},
     interaction_ack::{AckError, InteractionAck, BLOCK_CHANGED_ACK_ID},
     interactions::{self, BlockHit, DigAction, Hand, InteractionError},
@@ -61,6 +65,10 @@ pub enum SessionError {
     ChunkFlow(ChunkFlowError),
     RelativePositionUnsupported(u32),
     Play(PlayError),
+    EntityWire(EntityWireError),
+    EntityCache(EntityCacheError),
+    EntityInteraction(EntityInteractionError),
+    UnknownEntityType(i32),
     PlayUpdate(UpdateError),
     PlayMetadata(PlayMetadataError),
     PlayLiveness(LivenessError),
@@ -110,6 +118,9 @@ pub struct OfflineSession {
     interactions: InteractionAck,
     chunk_pacer: Option<ChunkPacer>,
     inventory: ClientInventory,
+    entities: EntityCache,
+    velocity: std::collections::BTreeMap<i32, [f64; 3]>,
+    entity_revision: u64,
 }
 
 impl OfflineSession {
@@ -186,6 +197,42 @@ impl OfflineSession {
 
     pub fn take_block_changes(&mut self) -> Vec<BlockMutation> {
         std::mem::take(&mut self.block_changes)
+    }
+
+    pub fn entities(&self) -> &EntityCache {
+        &self.entities
+    }
+
+    pub fn entity_revision(&self) -> u64 {
+        self.entity_revision
+    }
+
+    pub fn encode_entity_action(
+        &self,
+        id: i32,
+        relative_hit: [f64; 3],
+        attack: bool,
+    ) -> Result<Vec<u8>, SessionError> {
+        if self.phase != Phase::Play || self.entities.get(id).is_none() {
+            return Ok(Vec::new());
+        }
+        let (opcode, payload) = if attack {
+            entity_interaction::encode_attack(id)
+        } else {
+            entity_interaction::encode_interact(id, Hand::Main, relative_hit, false)
+        }
+        .map_err(SessionError::EntityInteraction)?;
+        let mut bytes = self
+            .framing
+            .encode(opcode, &payload)
+            .map_err(SessionError::Framing)?;
+        let (swing, data) = interactions::encode_swing(Hand::Main);
+        bytes.extend(
+            self.framing
+                .encode(swing, &data)
+                .map_err(SessionError::Framing)?,
+        );
+        Ok(bytes)
     }
 
     pub fn hotbar(&self) -> HotbarSnapshot {
@@ -488,8 +535,121 @@ impl OfflineSession {
         }
     }
 
+    fn step_entity(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
+        let event = entity_wire::decode_clientbound_packet(packet.id, &packet.payload)
+            .map_err(SessionError::EntityWire)?;
+        match event {
+            EntityPacket::Spawn(spawn) => {
+                if !is_valid_entity_type_id(spawn.kind) {
+                    return Err(SessionError::UnknownEntityType(spawn.kind));
+                }
+                if self
+                    .play_entry()
+                    .is_some_and(|entry| entry.player_id == spawn.id)
+                {
+                    return Ok(Vec::new());
+                }
+                self.entities
+                    .insert(EntitySnapshot {
+                        id: spawn.id,
+                        kind: spawn.kind,
+                        position: spawn.position,
+                        yaw: spawn.rotation.yaw,
+                        pitch: spawn.rotation.pitch,
+                        on_ground: false,
+                    })
+                    .map_err(SessionError::EntityCache)?;
+                self.velocity.insert(spawn.id, spawn.velocity);
+            }
+            EntityPacket::Relative(relative) => {
+                let Some(old) = self.entities.get(relative.id) else {
+                    return Ok(Vec::new());
+                };
+                let position = relative
+                    .delta
+                    .map(|delta| entity_wire::decode_relative_position(old.position, delta))
+                    .transpose()
+                    .map_err(SessionError::EntityWire)?;
+                self.entities
+                    .update_pose(
+                        relative.id,
+                        position,
+                        relative.rotation.map(|rot| [rot.yaw, rot.pitch]),
+                        relative.on_ground,
+                    )
+                    .map_err(SessionError::EntityCache)?;
+            }
+            EntityPacket::Sync(sync) => {
+                if self.entities.get(sync.id).is_none() {
+                    return Ok(Vec::new());
+                }
+                self.entities
+                    .update_pose(
+                        sync.id,
+                        Some(sync.position),
+                        Some([sync.rotation.yaw, sync.rotation.pitch]),
+                        sync.on_ground,
+                    )
+                    .map_err(SessionError::EntityCache)?;
+                self.velocity.insert(sync.id, sync.velocity);
+            }
+            EntityPacket::Teleport(teleport) => {
+                let Some(old) = self.entities.get(teleport.id) else {
+                    return Ok(Vec::new());
+                };
+                let previous = Transform {
+                    position: old.position,
+                    velocity: self.velocity.get(&teleport.id).copied().unwrap_or([0.0; 3]),
+                    rotation: play::Rotation {
+                        yaw: old.yaw,
+                        pitch: old.pitch,
+                    },
+                };
+                let transform = play_updates::resolve_teleport(
+                    previous,
+                    PlayerPosition {
+                        teleport_id: 0,
+                        position: teleport.position,
+                        delta_movement: teleport.velocity,
+                        rotation: teleport.rotation,
+                        relative_flags: teleport.relative_flags,
+                    },
+                )
+                .map_err(SessionError::PlayUpdate)?;
+                self.entities
+                    .update_pose(
+                        teleport.id,
+                        Some(transform.position),
+                        Some([transform.rotation.yaw, transform.rotation.pitch]),
+                        teleport.on_ground,
+                    )
+                    .map_err(SessionError::EntityCache)?;
+                self.velocity.insert(teleport.id, transform.velocity);
+            }
+            EntityPacket::Remove(ids) => {
+                for id in ids {
+                    self.entities.remove(id);
+                    self.velocity.remove(&id);
+                }
+            }
+        }
+        self.entity_revision = self.entity_revision.wrapping_add(1);
+        Ok(Vec::new())
+    }
+
     fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
         match packet.id {
+            entity_wire::CLIENTBOUND_SPAWN
+            | entity_wire::CLIENTBOUND_SYNC
+            | entity_wire::CLIENTBOUND_RELATIVE_POSITION
+            | entity_wire::CLIENTBOUND_RELATIVE_POSITION_ROTATION
+            | entity_wire::CLIENTBOUND_RELATIVE_ROTATION
+            | entity_wire::CLIENTBOUND_REMOVE
+            | entity_wire::CLIENTBOUND_TELEPORT
+                if self.phase == Phase::Play =>
+            {
+                return self.step_entity(packet);
+            }
             play_liveness::CLIENTBOUND_BUNDLE_DELIMITER
             | play_liveness::CLIENTBOUND_PING
             | play_liveness::CLIENTBOUND_SERVER_DATA
@@ -662,6 +822,9 @@ impl OfflineSession {
                 self.terrain = None;
                 self.lighting = None;
                 self.dimension_reset = true;
+                self.entities.clear();
+                self.velocity.clear();
+                self.entity_revision = self.entity_revision.wrapping_add(1);
                 Ok(Vec::new())
             }
             PlayPacket::Position(position) if self.phase == Phase::Play => {
