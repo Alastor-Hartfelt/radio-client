@@ -573,6 +573,7 @@ impl Probe {
             }
             if let Some(renderer) = &live.renderer {
                 renderer.mute_preview_audio();
+                renderer.retire_preview_mouse_look();
             }
         }
         if let Err(error) = self.socket.close_with_code(1000) {
