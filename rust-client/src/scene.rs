@@ -49,7 +49,10 @@ pub(crate) fn demo_vertices() -> Vec<f32> {
 pub(crate) const MAX_PREVIEW_SECTIONS: usize = 8;
 type LightDependency = ([i32; 3], Option<u8>);
 
-fn face_light(lighting: Option<&crate::light_cache::LightCache>, [x,y,z]: [i32;3]) -> Option<u8> {
+fn face_light(
+    lighting: Option<&crate::light_cache::LightCache>,
+    [x, y, z]: [i32; 3],
+) -> Option<u8> {
     lighting.and_then(|cache| {
         let sample = cache.light_at(x, y, z);
         sample.sky.into_iter().chain(sample.block).max()
@@ -108,6 +111,212 @@ fn network_vertices_with_light(
         }
     }
     Some(data)
+}
+
+// Keep at most four MiB of per-column vertex copies; over that, continue
+// rendering within the existing full-frame cap without keeping duplicate meshes.
+const COLUMN_CACHE_FLOATS: usize = 1 << 20;
+type Section = [u32; 4096];
+type Sections<'a> = std::collections::BTreeMap<[i32; 3], &'a Section>;
+
+struct CachedColumnMesh {
+    first: i32,
+    count: usize,
+    vertices: Box<[f32]>,
+    light: Box<[LightDependency]>,
+}
+
+#[derive(Default)]
+pub(crate) struct ColumnMeshCache {
+    meshes: std::collections::BTreeMap<[i32; 2], CachedColumnMesh>,
+    blocks: std::collections::BTreeMap<[i32; 3], Box<Section>>,
+    terrain_epoch: Option<u64>,
+    build_count: u64,
+    remesh_serial: u64,
+    last_built: Vec<[i32; 2]>,
+    full_fallback: bool,
+}
+
+impl ColumnMeshCache {
+    pub(crate) fn build_count(&self) -> u64 {
+        self.build_count
+    }
+    pub(crate) fn remesh_serial(&self) -> u64 {
+        self.remesh_serial
+    }
+    pub(crate) fn last_built(&self) -> &[[i32; 2]] {
+        &self.last_built
+    }
+    pub(crate) fn full_fallback(&self) -> bool {
+        self.full_fallback
+    }
+
+    /// Reassemble the terrain prefix from validated resident columns. Old
+    /// entries survive malformed input or a frame-budget failure unchanged.
+    pub(crate) fn refresh(
+        &mut self,
+        terrain_epoch: u64,
+        terrain: &crate::terrain_cache::TerrainCache,
+        lighting: Option<&crate::light_cache::LightCache>,
+        budget: usize,
+    ) -> Option<Vec<f32>> {
+        let budget = budget.min(crate::live_mesh_cache::MAX_LIVE_MESH_FLOATS);
+        let terrain_changed = self.terrain_epoch != Some(terrain_epoch);
+        let world = terrain.world();
+        let sections: Sections<'_> = if terrain_changed {
+            world.section_blocks().collect()
+        } else {
+            Sections::new()
+        };
+        let mut columns: Vec<_> = terrain.columns().collect();
+        columns.sort_unstable_by_key(|entry| entry.0);
+        let mut total = 0;
+        let mut staged = Vec::with_capacity(columns.len());
+        let mut built = Vec::new();
+        for (column, projected) in columns {
+            let first = projected.first_section_y;
+            let count = projected.section_count;
+            let min_y = first.checked_mul(16)?;
+            if count == 0 || count > MAX_PREVIEW_SECTIONS {
+                return None;
+            }
+            let current = self.meshes.get(&column).filter(|mesh| {
+                mesh.first == first
+                    && mesh.count == count
+                    && (!terrain_changed || self.same_region(&sections, column, first, count))
+                    // Compare exact baked scalar samples, including both padding
+                    // sections and other columns. Terrain unload can invalidate
+                    // light without its producer bumping a standalone light key.
+                    && mesh.light.iter().all(|&(position, value)| face_light(lighting, position) == value)
+            });
+            let entry = if current.is_none() {
+                let mut light = Vec::new();
+                let vertices = network_vertices_with_light(
+                    world,
+                    lighting,
+                    column,
+                    min_y,
+                    count,
+                    Some(&mut light),
+                )?;
+                built.push(column);
+                Some(CachedColumnMesh {
+                    first,
+                    count,
+                    vertices: vertices.into_boxed_slice(),
+                    light: light.into_boxed_slice(),
+                })
+            } else {
+                None
+            };
+            let count = entry.as_ref().or(current)?.vertices.len();
+            if count > budget - total {
+                return None;
+            }
+            total += count;
+            staged.push((column, entry));
+        }
+
+        let mut assembled = Vec::new();
+        assembled.try_reserve_exact(total).ok()?;
+        for (column, candidate) in &staged {
+            let mesh = candidate.as_ref().or_else(|| self.meshes.get(column))?;
+            assembled.extend_from_slice(&mesh.vertices);
+        }
+        let full_fallback = total > COLUMN_CACHE_FLOATS;
+        if full_fallback {
+            self.meshes.clear();
+            self.blocks.clear();
+            self.terrain_epoch = None;
+        } else {
+            let mut meshes = std::collections::BTreeMap::new();
+            for (column, candidate) in staged {
+                let mesh = candidate
+                    .or_else(|| self.meshes.remove(&column))
+                    .expect("validated fresh candidate or retained mesh");
+                meshes.insert(column, mesh);
+            }
+            self.meshes = meshes;
+            if terrain_changed {
+                self.blocks.retain(|key, _| sections.contains_key(key));
+                // Copy only changed sections; absent sections are implicit air.
+                for (key, values) in sections {
+                    if self.blocks.get(&key).map(Box::as_ref) != Some(values) {
+                        self.blocks.insert(key, Box::new(*values));
+                    }
+                }
+            }
+            self.terrain_epoch = Some(terrain_epoch);
+        }
+        self.build_count = self.build_count.saturating_add(built.len() as u64);
+        self.remesh_serial = self.remesh_serial.saturating_add(1);
+        self.last_built = built;
+        self.full_fallback = full_fallback;
+        Some(assembled)
+    }
+
+    fn same_region(&self, now: &Sections<'_>, [x, z]: [i32; 2], first: i32, count: usize) -> bool {
+        for offset in 0..count {
+            let Some(y) = first.checked_add(offset as i32) else {
+                return false;
+            };
+            let previous = self.blocks.get(&[x, y, z]).map(Box::as_ref);
+            let current = now.get(&[x, y, z]).copied();
+            if previous != current {
+                return false;
+            }
+            let Some(own) = current else { continue };
+            // Every face sees only the immediately adjacent cells. Each
+            // neighboring column contributes its edge where our voxel is solid.
+            for (coord, axis, cell) in [
+                (x.checked_sub(1).map(|nx| [nx, y, z]), 0, 15),
+                (x.checked_add(1).map(|nx| [nx, y, z]), 0, 0),
+                (z.checked_sub(1).map(|nz| [x, y, nz]), 2, 15),
+                (z.checked_add(1).map(|nz| [x, y, nz]), 2, 0),
+            ] {
+                if let Some(coord) = coord {
+                    let before = self.blocks.get(&coord).map(Box::as_ref);
+                    let after = now.get(&coord).copied();
+                    if !same_boundary(own, before, after, axis, cell) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn same_boundary(
+    own: &Section,
+    before: Option<&Section>,
+    after: Option<&Section>,
+    axis: usize,
+    neighbor_edge: usize,
+) -> bool {
+    if before == after {
+        return true;
+    }
+    let our_edge = 15 - neighbor_edge;
+    let index = |y: usize, side: usize, edge: usize| {
+        // World section storage is local y-major, z then x.
+        y * 256
+            + if axis == 0 {
+                side * 16 + edge
+            } else {
+                edge * 16 + side
+            }
+    };
+    (0..16).all(|y| {
+        (0..16).all(|side| {
+            if own[index(y, side, our_edge)] == crate::world::AIR {
+                return true;
+            }
+            let at = index(y, side, neighbor_edge);
+            before.map_or(crate::world::AIR, |blocks| blocks[at])
+                == after.map_or(crate::world::AIR, |blocks| blocks[at])
+        })
+    })
 }
 
 /// Deliberately unmistakable missing-preview marker, not an inferred texture.
@@ -392,5 +601,228 @@ mod tests {
             .chunks_exact(9)
             .any(|v| v[1] == -MAX_OUTLINE_COORD as f32 + OUTLINE_REACH));
         assert_eq!(data.len(), PLACEMENT_OUTLINE_FLOATS);
+    }
+
+    fn column_chunk(
+        column: [i32; 2],
+        count: usize,
+        blocks: &[[i32; 3]],
+    ) -> crate::network_chunk::NetworkChunk {
+        let mut world = World::default();
+        for &[x, y, z] in blocks {
+            world.set_block(x, y, z, 5);
+        }
+        crate::network_chunk::NetworkChunk {
+            column,
+            world,
+            projected: crate::terrain_view::ProjectedColumn {
+                first_section_y: 0,
+                section_count: count,
+                solid_blocks: blocks.len(),
+            },
+        }
+    }
+
+    fn expected_full(
+        terrain: &crate::terrain_cache::TerrainCache,
+        light: Option<&crate::light_cache::LightCache>,
+    ) -> Vec<f32> {
+        let mut columns: Vec<_> = terrain.columns().collect();
+        columns.sort_unstable_by_key(|entry| entry.0);
+        columns
+            .into_iter()
+            .flat_map(|(column, meta)| {
+                network_vertices(
+                    terrain.world(),
+                    light,
+                    column,
+                    meta.first_section_y * 16,
+                    meta.section_count,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn incremental_cache_culls_seams_and_remeshes_only_columns_whose_inputs_changed() {
+        use crate::{live_mesh_cache::MAX_LIVE_MESH_FLOATS, terrain_cache::TerrainCache};
+        let mut terrain = TerrainCache::new(3).unwrap();
+        let left = [-1, 0];
+        let right = [0, 0];
+        terrain
+            .insert(column_chunk(right, 1, &[[0, 0, 0], [3, 0, 3]]))
+            .unwrap();
+        terrain
+            .insert(column_chunk(left, 1, &[[-1, 0, 0]]))
+            .unwrap();
+        let mut mesh = ColumnMeshCache::default();
+        for (epoch, expected) in [
+            (0, vec![left, right]),
+            (1, vec![right]),
+            (2, vec![left, right]),
+            (3, vec![right]),
+            (4, vec![left, right]),
+        ] {
+            match epoch {
+                1 => {
+                    terrain.apply_blocks(&[([3, 0, 3], 9)]).unwrap();
+                }
+                2 => {
+                    terrain.apply_blocks(&[([-1, 0, 0], 0)]).unwrap();
+                }
+                3 => {
+                    terrain.apply_blocks(&[([0, 0, 0], 0)]).unwrap();
+                }
+                4 => {
+                    terrain
+                        .apply_blocks(&[([-1, 0, 0], 1), ([0, 0, 0], 1)])
+                        .unwrap();
+                }
+                _ => {}
+            }
+            let actual = mesh
+                .refresh(epoch, &terrain, None, MAX_LIVE_MESH_FLOATS)
+                .unwrap();
+            assert_eq!(actual, expected_full(&terrain, None));
+            assert_eq!(mesh.last_built(), expected);
+        }
+        assert!(terrain.unload(right));
+        assert_eq!(
+            mesh.refresh(5, &terrain, None, MAX_LIVE_MESH_FLOATS)
+                .unwrap(),
+            expected_full(&terrain, None)
+        );
+        assert_eq!(mesh.last_built(), [left]);
+        assert!(!mesh.meshes.contains_key(&right));
+        assert_eq!(mesh.build_count(), 9);
+        assert_eq!(mesh.remesh_serial(), 6);
+        assert!(!mesh.full_fallback());
+    }
+
+    #[test]
+    fn exact_light_samples_include_neighbor_columns_and_upper_padding() {
+        use crate::{
+            chunk_lighting::{ChunkLighting, LightSection, LIGHT_BYTES_PER_SECTION},
+            dimension::DimensionLayout,
+            light_cache::LightCache,
+            live_mesh_cache::MAX_LIVE_MESH_FLOATS,
+            network_nbt::decode_prefix,
+            terrain_cache::TerrainCache,
+        };
+        let layout = DimensionLayout::decode(
+            decode_prefix(
+                b"
+ min_y     height    has_skylight ",
+            )
+            .unwrap()
+            .0,
+        )
+        .unwrap();
+        let mut light = LightCache::new(layout, 3).unwrap();
+        let mut terrain = TerrainCache::new(3).unwrap();
+        let lit = [0, 0];
+        terrain
+            .insert(column_chunk(lit, 1, &[[15, 15, 0]]))
+            .unwrap();
+        terrain.insert(column_chunk([1, 0], 1, &[])).unwrap();
+        terrain
+            .insert(column_chunk([2, 0], 1, &[[36, 0, 4]]))
+            .unwrap();
+        let mut mesh = ColumnMeshCache::default();
+        let original = mesh
+            .refresh(0, &terrain, Some(&light), MAX_LIVE_MESH_FLOATS)
+            .unwrap();
+
+        let dark = [0; LIGHT_BYTES_PER_SECTION];
+        let mut delta = ChunkLighting {
+            sky: vec![LightSection::Unchanged; 3],
+            block: vec![LightSection::Unchanged; 3],
+        };
+        delta.sky[1] = LightSection::Data(&dark);
+        light.apply([1, 0], &delta).unwrap();
+        let shaded = mesh
+            .refresh(0, &terrain, Some(&light), MAX_LIVE_MESH_FLOATS)
+            .unwrap();
+        assert_ne!(shaded, original);
+        assert_eq!(shaded, expected_full(&terrain, Some(&light)));
+        assert_eq!(mesh.last_built(), [lit]);
+
+        delta.sky[1] = LightSection::Unchanged;
+        delta.sky[2] = LightSection::Empty;
+        light.apply(lit, &delta).unwrap();
+        let padded = mesh
+            .refresh(0, &terrain, Some(&light), MAX_LIVE_MESH_FLOATS)
+            .unwrap();
+        assert_ne!(padded, shaded);
+        assert_eq!(padded, expected_full(&terrain, Some(&light)));
+        assert_eq!(mesh.last_built(), [lit]);
+
+        let unchanged = mesh
+            .refresh(0, &terrain, Some(&light), MAX_LIVE_MESH_FLOATS)
+            .unwrap();
+        assert_eq!(unchanged, padded);
+        assert!(mesh.last_built().is_empty());
+        assert!(terrain.unload([1, 0]));
+        assert!(light.unload([1, 0]));
+        let unlit_seam = mesh
+            .refresh(1, &terrain, Some(&light), MAX_LIVE_MESH_FLOATS)
+            .unwrap();
+        assert_ne!(unlit_seam, padded);
+        assert_eq!(unlit_seam, expected_full(&terrain, Some(&light)));
+        assert_eq!(mesh.last_built(), [lit]);
+    }
+
+    #[test]
+    fn bounded_cache_falls_back_to_full_assembly_and_preserves_last_good_on_budget_failure() {
+        use crate::{live_mesh_cache::MAX_LIVE_MESH_FLOATS, terrain_cache::TerrainCache};
+        let mut terrain = TerrainCache::new(2).unwrap();
+        let small = [0, 0];
+        terrain
+            .insert(column_chunk(small, 1, &[[0, 0, 0]]))
+            .unwrap();
+        let mut mesh = ColumnMeshCache::default();
+        let initial = mesh
+            .refresh(0, &terrain, None, MAX_LIVE_MESH_FLOATS)
+            .unwrap();
+
+        let dense = [1, 0];
+        let mut blocks = Vec::new();
+        for y in 0..32 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    if (x + y + z) % 2 == 0 {
+                        blocks.push([16 + x, y, z]);
+                    }
+                }
+            }
+        }
+        terrain.insert(column_chunk(dense, 2, &blocks)).unwrap();
+        assert!(mesh.refresh(1, &terrain, None, 100).is_none());
+        assert_eq!(mesh.last_built(), [small]);
+        assert_eq!(mesh.remesh_serial(), 1);
+        assert_eq!(mesh.meshes[&small].vertices.as_ref(), initial);
+
+        let full = mesh
+            .refresh(1, &terrain, None, MAX_LIVE_MESH_FLOATS)
+            .unwrap();
+        assert!(mesh.full_fallback());
+        assert_eq!(mesh.last_built(), [dense]);
+        assert!(mesh.meshes.is_empty());
+        assert!(mesh.blocks.is_empty());
+        assert_eq!(full, expected_full(&terrain, None));
+        let again = mesh
+            .refresh(2, &terrain, None, MAX_LIVE_MESH_FLOATS)
+            .unwrap();
+        assert_eq!(again, full);
+        assert_eq!(mesh.last_built(), [small, dense]);
+        assert!(terrain.unload(dense));
+        assert_eq!(
+            mesh.refresh(3, &terrain, None, MAX_LIVE_MESH_FLOATS)
+                .unwrap(),
+            initial
+        );
+        assert!(!mesh.full_fallback());
+        assert_eq!(mesh.last_built(), [small]);
     }
 }
