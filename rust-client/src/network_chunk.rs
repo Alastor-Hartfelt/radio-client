@@ -318,6 +318,55 @@ mod tests {
             (30_417, Material::Deepslate),
             (30_418, Material::Deepslate),
             (30_419, Material::CobbledDeepslate),
+            (14, Material::Cobblestone),
+            (3_368, Material::MossyCobblestone),
+            (7_754, Material::StoneBricks),
+            (7_755, Material::MossyStoneBricks),
+            (7_756, Material::CrackedStoneBricks),
+            (7_757, Material::ChiseledStoneBricks),
+            (13_480, Material::SmoothStone),
+            (18, Material::JunglePlanks),
+            (19, Material::AcaciaPlanks),
+            (20, Material::CherryPlanks),
+            (21, Material::DarkOakPlanks),
+            (25, Material::PaleOakPlanks),
+            (26, Material::MangrovePlanks),
+            (145, Material::JungleBark),
+            (146, Material::JungleBark),
+            (147, Material::JungleBark),
+            (210, Material::JungleBark),
+            (211, Material::JungleBark),
+            (212, Material::JungleBark),
+            (148, Material::AcaciaBark),
+            (149, Material::AcaciaBark),
+            (150, Material::AcaciaBark),
+            (213, Material::AcaciaBark),
+            (214, Material::AcaciaBark),
+            (215, Material::AcaciaBark),
+            (151, Material::CherryBark),
+            (152, Material::CherryBark),
+            (153, Material::CherryBark),
+            (216, Material::CherryBark),
+            (217, Material::CherryBark),
+            (218, Material::CherryBark),
+            (154, Material::DarkOakBark),
+            (155, Material::DarkOakBark),
+            (156, Material::DarkOakBark),
+            (219, Material::DarkOakBark),
+            (220, Material::DarkOakBark),
+            (221, Material::DarkOakBark),
+            (157, Material::PaleOakBark),
+            (158, Material::PaleOakBark),
+            (159, Material::PaleOakBark),
+            (22, Material::PaleOakBark),
+            (23, Material::PaleOakBark),
+            (24, Material::PaleOakBark),
+            (160, Material::MangroveBark),
+            (161, Material::MangroveBark),
+            (162, Material::MangroveBark),
+            (222, Material::MangroveBark),
+            (223, Material::MangroveBark),
+            (224, Material::MangroveBark),
         ];
         for (raw, material) in states {
             let token = material.world_state();
@@ -367,7 +416,8 @@ mod tests {
                 Err(BlockUpdateError::InvalidBlockState(u64::from(token)))
             );
         }
-        for raw in [7, 18, 86, 145, 192, 210, 252, 280, 308] {
+        // Keep nearby still-unverified materials as negative witnesses.
+        for raw in [7, 27, 86, 163, 177, 192, 225, 252, 280, 308] {
             assert!(matches!(
                 NetworkChunk::decode(&chunk_payload(raw), layout, 1),
                 Err(NetworkChunkError::Projection(
