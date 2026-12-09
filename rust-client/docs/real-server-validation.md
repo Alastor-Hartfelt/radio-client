@@ -58,7 +58,14 @@ with a full footprint. The source for the shape is the pinned Java 26.2
 the official client models independently agree with that extent. The
 preview uses original flat colors, not copied textures. A moisture update
 does not prove hydration, trampling, crop growth, or placement rules.
-Snow, glass and ice are not covered by this slice.
+For snow layers 6919–6926, visual and targeting height rises from 2/16 to
+16/16, while default resting collision rises from 0 to 14/16. One layer can
+therefore be rendered and selected without supporting the player. The pinned
+[26.2 shape table](https://github.com/mj41/mc26-data/blob/e8fe67509133c2999aaf40fa810f3b6a4a8c2a58/block_behaviour.json#L1188-L1190)
+and [client model mapping](https://github.com/misode/mcmeta/blob/a4151022c4c3870ac75e8d3a90e5c28e81137b60/assets/minecraft/blockstates/snow.json)
+agree on the visible bounds. This does not implement placement, stacking,
+melting or special collision contexts. Ice, glass and standalone compact snow
+remain outside this preview scope.
 
 ## Evidence to collect
 
