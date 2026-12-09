@@ -126,6 +126,17 @@ pub fn entity_vertices_with_hurt(
     proxies: &[EntityProxy],
     hurt_index: Option<usize>,
 ) -> Result<Vec<f32>, EntityMeshError> {
+    entity_vertices_with_hurt_and_head(proxies, hurt_index, |_| None)
+}
+
+/// Optional absolute Java head yaw, indexed by the submitted proxy. The
+/// head and its front detail share their existing pivot on Pig/Player only.
+/// Body and pitch remain independently derived from the sampled body pose.
+pub(crate) fn entity_vertices_with_hurt_and_head(
+    proxies: &[EntityProxy],
+    hurt_index: Option<usize>,
+    mut head_yaw: impl FnMut(usize) -> Option<f32>,
+) -> Result<Vec<f32>, EntityMeshError> {
     if proxies.len() > MAX_ENTITY_PROXIES {
         return Err(EntityMeshError::TooManyProxies {
             count: proxies.len(),
@@ -161,7 +172,17 @@ pub fn entity_vertices_with_hurt(
     });
     let unit = geometry::triangles(&faces);
     for (index, proxy) in proxies.iter().enumerate() {
-        let yaw = proxy.yaw.rem_euclid(360.0).to_radians().sin_cos();
+        let body_yaw = proxy.yaw.rem_euclid(360.0);
+        let yaw = body_yaw.to_radians().sin_cos();
+        let override_yaw = head_yaw(index);
+        if override_yaw.is_some_and(|value| !value.is_finite()) {
+            return Err(EntityMeshError::NonFinitePose { index });
+        }
+        let relative_head = override_yaw
+            .filter(|_| matches!(proxy.kind, ProxyKind::Player | ProxyKind::Pig))
+            .map(|value| (value.rem_euclid(360.0) - body_yaw).rem_euclid(360.0))
+            .filter(|value| *value != 0.0 && *value != 360.0)
+            .map(|value| value.to_radians().sin_cos());
         // Handles both signed angles and packed rotations presented as 0..360.
         let pitch = ((proxy.pitch.rem_euclid(360.0) + 180.0).rem_euclid(360.0) - 180.0)
             .clamp(-90.0, 90.0)
@@ -180,9 +201,13 @@ pub fn entity_vertices_with_hurt(
                 let mut normal = vertex.normal;
                 if let Some(pivot) = part.pitch_pivot {
                     let centered = std::array::from_fn(|i| local[i] - pivot[i]);
-                    let tilted = rotate_pitch(centered, pitch);
-                    local = std::array::from_fn(|i| tilted[i] + pivot[i]);
+                    let mut tilted = rotate_pitch(centered, pitch);
                     normal = rotate_pitch(normal, pitch);
+                    if let Some(head) = relative_head {
+                        tilted = rotate_yaw(tilted, head);
+                        normal = rotate_yaw(normal, head);
+                    }
+                    local = std::array::from_fn(|i| tilted[i] + pivot[i]);
                 }
                 let local = rotate_yaw(local, yaw);
                 let position: [f32; 3] =
@@ -233,6 +258,27 @@ mod tests {
 
     fn almost(a: f32, b: f32) -> bool {
         (a - b).abs() < 1.0e-4
+    }
+
+    #[test]
+    fn absolute_head_yaw_moves_only_pig_head_and_its_normals() {
+        let body = proxy(ProxyKind::Pig);
+        let original = entity_vertices(&[body]).unwrap();
+        let turned = entity_vertices_with_hurt_and_head(&[body], None, |_| Some(90.0)).unwrap();
+        let head = 5 * VERTICES_PER_BOX * PROXY_VERTEX_STRIDE;
+        assert_eq!(original.len(), turned.len());
+        assert_eq!(&original[..head], &turned[..head]);
+        let snout = head + VERTICES_PER_BOX * PROXY_VERTEX_STRIDE;
+        assert!(mean_position(&turned[snout..])[0] < -0.25);
+        assert!(almost(mean_position(&turned[snout..])[2], PIG_PIVOT[2]));
+        assert!(vertices(&original[snout..]).zip(vertices(&turned[snout..]))
+            .any(|(before, after)| almost(before[5], 1.0) && almost(after[3], -1.0)
+                && almost(after[5], 0.0) && before[6..] == after[6..]));
+        let item = proxy(ProxyKind::Item);
+        assert_eq!(entity_vertices(&[item]).unwrap(),
+            entity_vertices_with_hurt_and_head(&[item], None, |_| Some(90.0)).unwrap());
+        assert_eq!(entity_vertices_with_hurt_and_head(&[body], None, |_| Some(f32::NAN)),
+            Err(EntityMeshError::NonFinitePose { index: 0 }));
     }
 
     #[test]

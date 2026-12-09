@@ -52,6 +52,7 @@ struct Track {
     target: EntitySnapshot,
     start: Option<(f64, EntitySnapshot)>,
     generation: u64,
+    head_yaw: Option<f32>,
 }
 
 impl Track {
@@ -161,6 +162,35 @@ impl EntityVisual {
         let removed = self.tracks.remove(&id).is_some();
         self.invalidate_pickup();
         Ok(removed)
+    }
+
+    /// Independently observe absolute head yaw for one already-tracked
+    /// lifetime. No body pose, position, interpolation clock or pickup changes.
+    pub(crate) fn observe_head_yaw(
+        &mut self,
+        lifetime: EntityLifetime,
+        yaw: f32,
+    ) -> Result<bool, EntityVisualError> {
+        if !yaw.is_finite() {
+            return Err(EntityVisualError::InvalidSnapshot);
+        }
+        let Some(track) = self.tracks.get_mut(&lifetime.id) else { return Ok(false) };
+        if track.generation != lifetime.generation
+            || !matches!(entity_type(track.target.kind), Some(EntityKind::Pig | EntityKind::Player))
+        {
+            return Ok(false);
+        }
+        let wrapped = yaw.rem_euclid(360.0);
+        let wrapped = if wrapped == 360.0 || wrapped == 0.0 { 0.0 } else { wrapped };
+        if track.head_yaw == Some(wrapped) {
+            return Ok(false);
+        }
+        track.head_yaw = Some(wrapped);
+        Ok(true)
+    }
+
+    pub(crate) fn head_yaw(&self, id: i32) -> Option<f32> {
+        self.tracks.get(&id).and_then(|track| track.head_yaw)
     }
 
     /// Start one bounded presentation-only effect using authoritative lifetime
@@ -281,15 +311,16 @@ impl EntityVisual {
 
     fn apply(&mut self, next: EntitySnapshot, generation: u64, now_ms: f64, mode: UpdateMode) {
         let Some(track) = self.tracks.get_mut(&next.id) else {
-            self.tracks.insert(next.id, Track { target: next, start: None, generation });
+            self.tracks.insert(next.id, Track { target: next, start: None, generation, head_yaw: None });
             return;
         };
+        let same_lifetime = track.generation == generation && track.target.kind == next.kind;
         if mode == UpdateMode::Snap
-            || track.generation != generation
-            || track.target.kind != next.kind
+            || !same_lifetime
             || separation_squared(track.target.position, next.position) > SNAP_DISTANCE * SNAP_DISTANCE
         {
-            *track = Track { target: next, start: None, generation };
+            let head_yaw = if same_lifetime { track.head_yaw } else { None };
+            *track = Track { target: next, start: None, generation, head_yaw };
             return;
         }
         if track.target.position == next.position
@@ -335,6 +366,37 @@ mod tests {
         let mut visual = EntityVisual::default();
         visual.sync_authoritative(&cache, 0.0).unwrap();
         (cache, visual, notice)
+    }
+
+    #[test]
+    fn head_notice_is_independent_of_body_interpolation_and_lifetime() {
+        use crate::entity_registry::PIG;
+        let mut visual = EntityVisual::default();
+        let actor = EntityLifetime { id: 43, generation: 1 };
+        let start = EntitySnapshot { kind: PIG, ..entity(43, 1.0, 0.0, 0.0) };
+        let end = EntitySnapshot { position: [3.0, 1.0, 2.0], yaw: 30.0, ..start };
+        visual.apply_authoritative(start, 1, 0.0, UpdateMode::Snap).unwrap();
+        visual.apply_authoritative(end, 1, 0.0, UpdateMode::Interpolate).unwrap();
+        assert_eq!(visual.observe_head_yaw(actor, -270.0), Ok(true));
+        assert_eq!(visual.observe_head_yaw(actor, 90.0), Ok(false));
+        assert_eq!(visual.head_yaw(43), Some(90.0));
+        let sampled = visual.sample(INTERPOLATION_MS * 0.5).unwrap()[0];
+        assert_eq!(sampled.position, [2.0, 1.0, 2.0]);
+        assert_eq!(sampled.yaw, 15.0);
+        assert_eq!(visual.sample(INTERPOLATION_MS).unwrap()[0], end);
+        visual.apply_authoritative(end, 1, 150.0, UpdateMode::Snap).unwrap();
+        assert_eq!(visual.head_yaw(43), Some(90.0));
+        visual.apply_authoritative(end, 2, 160.0, UpdateMode::Snap).unwrap();
+        assert_eq!(visual.head_yaw(43), None);
+        assert_eq!(visual.observe_head_yaw(actor, 180.0), Ok(false));
+        let current = EntityLifetime { generation: 2, ..actor };
+        assert_eq!(visual.observe_head_yaw(current, f32::NAN), Err(EntityVisualError::InvalidSnapshot));
+        assert_eq!(visual.observe_head_yaw(current, 180.0), Ok(true));
+        assert!(visual.remove(43, 170.0).unwrap());
+        assert_eq!(visual.head_yaw(43), None);
+        let item = EntitySnapshot { kind: ITEM, ..end };
+        visual.apply_authoritative(item, 3, 180.0, UpdateMode::Snap).unwrap();
+        assert_eq!(visual.observe_head_yaw(EntityLifetime { generation: 3, ..actor }, 45.0), Ok(false));
     }
 
     #[test]
