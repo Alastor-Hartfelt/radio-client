@@ -97,7 +97,8 @@ fn read_string<'a>(input: &mut &'a [u8]) -> Result<&'a str, ConfigurationError> 
 fn read_identifier<'a>(input: &mut &'a [u8]) -> Result<&'a str, ConfigurationError> {
     let value = read_string(input)?;
     let (namespace, path) = value.split_once(':').unwrap_or(("", value));
-    let common = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.');
+    let common =
+        |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.');
     if path.is_empty()
         || !namespace.bytes().all(common)
         || !path.bytes().all(|b| common(b) || b == b'/')
@@ -121,13 +122,15 @@ fn read_registry(mut input: &[u8]) -> Result<RegistryData<'_>, ConfigurationErro
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let id = read_identifier(&mut input)?;
-        let (&present, rest) = input.split_first().ok_or(ConfigurationError::InvalidPayload)?;
+        let (&present, rest) = input
+            .split_first()
+            .ok_or(ConfigurationError::InvalidPayload)?;
         input = rest;
         let data = match present {
             0 => None,
             1 => {
-                let (nbt, used) = network_nbt::decode_prefix(input)
-                    .map_err(ConfigurationError::InvalidNbt)?;
+                let (nbt, used) =
+                    network_nbt::decode_prefix(input).map_err(ConfigurationError::InvalidNbt)?;
                 input = &input[used..];
                 Some(nbt)
             }
@@ -167,7 +170,34 @@ pub fn decode_clientbound_body(
     if body.is_empty() || body.len() > MAX_PACKET_BYTES {
         return Err(ConfigurationError::InvalidFrameLength);
     }
-    match read_varint(&mut body)? {
+    let id = read_varint(&mut body)?;
+    decode_clientbound_packet(id, body)
+}
+
+/// Decode the borrowed payload directly after the transport has parsed the ID.
+pub(crate) fn decode_clientbound_packet(
+    id: i32,
+    mut body: &[u8],
+) -> Result<ConfigurationPacket<'_>, ConfigurationError> {
+    if id < 0 {
+        return Err(ConfigurationError::InvalidPayload);
+    }
+    // The framing limit includes the canonical VarInt packet ID.
+    let id_len = if id <= 0x7f {
+        1
+    } else if id <= 0x3fff {
+        2
+    } else if id <= 0x1f_ffff {
+        3
+    } else if id <= 0x0fff_ffff {
+        4
+    } else {
+        5
+    };
+    if body.len() > MAX_PACKET_BYTES - id_len {
+        return Err(ConfigurationError::InvalidFrameLength);
+    }
+    match id {
         FINISH if body.is_empty() => Ok(ConfigurationPacket::Finish),
         FINISH => Err(ConfigurationError::InvalidPayload),
         KEEP_ALIVE => body
@@ -202,7 +232,6 @@ pub fn decode_clientbound_body(
             }
             Ok(ConfigurationPacket::KnownPacks(packs))
         }
-        id if id < 0 => Err(ConfigurationError::InvalidPayload),
         id => Err(ConfigurationError::UnsupportedPacket(id)),
     }
 }
@@ -261,7 +290,10 @@ mod tests {
                 wire.len(),
             ))
         );
-        assert_eq!(decode_clientbound_frame(&[2, 0x0e, 0]), Ok((ConfigurationPacket::KnownPacks(vec![]), 3)));
+        assert_eq!(
+            decode_clientbound_frame(&[2, 0x0e, 0]),
+            Ok((ConfigurationPacket::KnownPacks(vec![]), 3))
+        );
         assert_eq!(encode_empty_pack_selection(), [2, 0x07, 0]);
     }
 
@@ -269,28 +301,61 @@ mod tests {
     fn keep_alive_and_pong_echo_signed_big_endian_values() {
         let keep_alive = [9, 4, 0x80, 0, 0, 0, 0, 0, 0, 0];
         let ping = [5, 5, 0xff, 0xff, 0xff, 0xfe];
-        assert_eq!(decode_clientbound_frame(&keep_alive), Ok((ConfigurationPacket::KeepAlive(i64::MIN), 10)));
+        assert_eq!(
+            decode_clientbound_frame(&keep_alive),
+            Ok((ConfigurationPacket::KeepAlive(i64::MIN), 10))
+        );
         assert_eq!(encode_keep_alive(i64::MIN), keep_alive);
-        assert_eq!(decode_clientbound_frame(&ping), Ok((ConfigurationPacket::Ping(-2), 6)));
+        assert_eq!(
+            decode_clientbound_frame(&ping),
+            Ok((ConfigurationPacket::Ping(-2), 6))
+        );
         assert_eq!(encode_pong(-2), ping);
     }
 
     #[test]
     fn finish_acknowledgment_consumes_exactly_one_frame() {
-        assert_eq!(decode_clientbound_frame(&[1, 3, 5, 5, 0, 0, 0, 0]), Ok((ConfigurationPacket::Finish, 2)));
+        assert_eq!(
+            decode_clientbound_frame(&[1, 3, 5, 5, 0, 0, 0, 0]),
+            Ok((ConfigurationPacket::Finish, 2))
+        );
         assert_eq!(encode_finish_acknowledgment(), [1, 3]);
-        assert_eq!(decode_clientbound_frame(&[2, 3, 0]), Err(ConfigurationError::InvalidPayload));
+        assert_eq!(
+            decode_clientbound_frame(&[2, 3, 0]),
+            Err(ConfigurationError::InvalidPayload)
+        );
     }
 
     #[test]
     fn framing_and_unsupported_packets_fail_explicitly() {
-        assert_eq!(decode_clientbound_frame(&[5, 5, 0]), Err(ConfigurationError::IncompleteFrame));
-        assert_eq!(decode_clientbound_frame(&[0]), Err(ConfigurationError::InvalidFrameLength));
-        assert_eq!(decode_clientbound_frame(&[0x80; 3]), Err(ConfigurationError::InvalidFrameLength));
-        assert_eq!(decode_clientbound_body(&[0x80; 5]), Err(ConfigurationError::InvalidVarInt));
-        assert_eq!(decode_clientbound_body(&[2]), Err(ConfigurationError::UnsupportedPacket(2)));
-        assert_eq!(decode_clientbound_body(&[4, 0]), Err(ConfigurationError::InvalidPayload));
-        assert_eq!(decode_clientbound_body(&[5, 0, 0, 0, 0, 0]), Err(ConfigurationError::InvalidPayload));
+        assert_eq!(
+            decode_clientbound_frame(&[5, 5, 0]),
+            Err(ConfigurationError::IncompleteFrame)
+        );
+        assert_eq!(
+            decode_clientbound_frame(&[0]),
+            Err(ConfigurationError::InvalidFrameLength)
+        );
+        assert_eq!(
+            decode_clientbound_frame(&[0x80; 3]),
+            Err(ConfigurationError::InvalidFrameLength)
+        );
+        assert_eq!(
+            decode_clientbound_body(&[0x80; 5]),
+            Err(ConfigurationError::InvalidVarInt)
+        );
+        assert_eq!(
+            decode_clientbound_body(&[2]),
+            Err(ConfigurationError::UnsupportedPacket(2))
+        );
+        assert_eq!(
+            decode_clientbound_body(&[4, 0]),
+            Err(ConfigurationError::InvalidPayload)
+        );
+        assert_eq!(
+            decode_clientbound_body(&[5, 0, 0, 0, 0, 0]),
+            Err(ConfigurationError::InvalidPayload)
+        );
     }
 
     #[test]
@@ -298,21 +363,37 @@ mod tests {
         use crate::protocol::encode_varint;
         let mut many_packs = vec![0x0e];
         encode_varint((MAX_OFFERED_PACKS + 1) as i32, &mut many_packs);
-        assert_eq!(decode_clientbound_body(&many_packs), Err(ConfigurationError::TooManyPacks(MAX_OFFERED_PACKS + 1)));
-        assert_eq!(decode_clientbound_body(&[0x0e, 1, 0, 0]), Err(ConfigurationError::InvalidPayload));
-        assert_eq!(decode_clientbound_body(&[0x0e, 0, 0]), Err(ConfigurationError::InvalidPayload));
-        assert_eq!(decode_clientbound_body(&[0x0e, 1, 1, 0xff, 0, 0]), Err(ConfigurationError::InvalidUtf8));
+        assert_eq!(
+            decode_clientbound_body(&many_packs),
+            Err(ConfigurationError::TooManyPacks(MAX_OFFERED_PACKS + 1))
+        );
+        assert_eq!(
+            decode_clientbound_body(&[0x0e, 1, 0, 0]),
+            Err(ConfigurationError::InvalidPayload)
+        );
+        assert_eq!(
+            decode_clientbound_body(&[0x0e, 0, 0]),
+            Err(ConfigurationError::InvalidPayload)
+        );
+        assert_eq!(
+            decode_clientbound_body(&[0x0e, 1, 1, 0xff, 0, 0]),
+            Err(ConfigurationError::InvalidUtf8)
+        );
 
         let mut long_string = vec![0x0e, 1];
         encode_varint((MAX_STRING_UNITS + 1) as i32, &mut long_string);
         long_string.resize(long_string.len() + MAX_STRING_UNITS + 1, b'a');
         long_string.extend_from_slice(&[0, 0]);
-        assert_eq!(decode_clientbound_body(&long_string), Err(ConfigurationError::InvalidStringLength));
+        assert_eq!(
+            decode_clientbound_body(&long_string),
+            Err(ConfigurationError::InvalidStringLength)
+        );
     }
 
     #[test]
     fn registry_preserves_wire_order_and_optional_data() {
-        let body = b"\x07\x0bminecraft:r\x03\x03z:x\x01\x0a\x00\x03z:y\x00\x03z:a\x01\x03\x00\x00\x00\x2a";
+        let body =
+            b"\x07\x0bminecraft:r\x03\x03z:x\x01\x0a\x00\x03z:y\x00\x03z:a\x01\x03\x00\x00\x00\x2a";
         let ConfigurationPacket::RegistryData(packet) = decode_clientbound_body(body).unwrap()
         else {
             panic!("expected registry data");
@@ -320,9 +401,18 @@ mod tests {
         assert_eq!(packet.registry, "minecraft:r");
         assert_eq!(packet.entries[0].id, "z:x");
         assert_eq!(packet.entries[0].data.unwrap().as_bytes(), &[10, 0]);
-        assert_eq!(packet.entries[1], RegistryEntry { id: "z:y", data: None });
+        assert_eq!(
+            packet.entries[1],
+            RegistryEntry {
+                id: "z:y",
+                data: None
+            }
+        );
         assert_eq!(packet.entries[2].id, "z:a");
-        assert_eq!(packet.entries[2].data.unwrap().as_bytes(), &[3, 0, 0, 0, 42]);
+        assert_eq!(
+            packet.entries[2].data.unwrap().as_bytes(),
+            &[3, 0, 0, 0, 42]
+        );
     }
 
     #[test]
@@ -330,17 +420,35 @@ mod tests {
         let body = b"\x0c\x02\x11minecraft:vanilla\x05a/b.c";
         assert_eq!(
             decode_clientbound_body(body),
-            Ok(ConfigurationPacket::EnabledFeatures(vec!["minecraft:vanilla", "a/b.c"]))
+            Ok(ConfigurationPacket::EnabledFeatures(vec![
+                "minecraft:vanilla",
+                "a/b.c"
+            ]))
         );
-        assert_eq!(decode_clientbound_body(&[12, 0]), Ok(ConfigurationPacket::EnabledFeatures(vec![])));
+        assert_eq!(
+            decode_clientbound_body(&[12, 0]),
+            Ok(ConfigurationPacket::EnabledFeatures(vec![]))
+        );
     }
 
     #[test]
     fn registry_invalid_entries_fail_without_retaining_partial_data() {
-        assert_eq!(decode_clientbound_body(b"\x07\x01r\x01\x01a\x02"), Err(ConfigurationError::InvalidPresenceFlag(2)));
-        assert_eq!(decode_clientbound_body(b"\x07\x01r\x01\x01a\x01\x0a"), Err(ConfigurationError::InvalidNbt(NbtError::Incomplete)));
-        assert_eq!(decode_clientbound_body(b"\x07\x01r\x00\x00"), Err(ConfigurationError::InvalidPayload));
-        assert_eq!(decode_clientbound_body(b"\x07\x01r\x01\x01a\x01\x00"), Err(ConfigurationError::InvalidNbt(NbtError::InvalidTag(0))));
+        assert_eq!(
+            decode_clientbound_body(b"\x07\x01r\x01\x01a\x02"),
+            Err(ConfigurationError::InvalidPresenceFlag(2))
+        );
+        assert_eq!(
+            decode_clientbound_body(b"\x07\x01r\x01\x01a\x01\x0a"),
+            Err(ConfigurationError::InvalidNbt(NbtError::Incomplete))
+        );
+        assert_eq!(
+            decode_clientbound_body(b"\x07\x01r\x00\x00"),
+            Err(ConfigurationError::InvalidPayload)
+        );
+        assert_eq!(
+            decode_clientbound_body(b"\x07\x01r\x01\x01a\x01\x00"),
+            Err(ConfigurationError::InvalidNbt(NbtError::InvalidTag(0)))
+        );
     }
 
     #[test]
@@ -348,13 +456,35 @@ mod tests {
         use crate::protocol::encode_varint;
         let mut registry = b"\x07\x01r".to_vec();
         encode_varint((MAX_REGISTRY_ENTRIES + 1) as i32, &mut registry);
-        assert_eq!(decode_clientbound_body(&registry), Err(ConfigurationError::TooManyRegistryEntries(MAX_REGISTRY_ENTRIES + 1)));
+        assert_eq!(
+            decode_clientbound_body(&registry),
+            Err(ConfigurationError::TooManyRegistryEntries(
+                MAX_REGISTRY_ENTRIES + 1
+            ))
+        );
         let mut features = vec![12];
         encode_varint((MAX_ENABLED_FEATURES + 1) as i32, &mut features);
-        assert_eq!(decode_clientbound_body(&features), Err(ConfigurationError::TooManyFeatures(MAX_ENABLED_FEATURES + 1)));
-        assert_eq!(decode_clientbound_body(b"\x0c\x00\x00"), Err(ConfigurationError::InvalidPayload));
-        assert_eq!(decode_clientbound_body(b"\x0c\x01\x03a:B"), Err(ConfigurationError::InvalidIdentifier));
-        assert_eq!(decode_clientbound_body(b"\x0c\x01\x03a::"), Err(ConfigurationError::InvalidIdentifier));
-        assert_eq!(decode_clientbound_body(b"\x0c\x01\x02a:"), Err(ConfigurationError::InvalidIdentifier));
+        assert_eq!(
+            decode_clientbound_body(&features),
+            Err(ConfigurationError::TooManyFeatures(
+                MAX_ENABLED_FEATURES + 1
+            ))
+        );
+        assert_eq!(
+            decode_clientbound_body(b"\x0c\x00\x00"),
+            Err(ConfigurationError::InvalidPayload)
+        );
+        assert_eq!(
+            decode_clientbound_body(b"\x0c\x01\x03a:B"),
+            Err(ConfigurationError::InvalidIdentifier)
+        );
+        assert_eq!(
+            decode_clientbound_body(b"\x0c\x01\x03a::"),
+            Err(ConfigurationError::InvalidIdentifier)
+        );
+        assert_eq!(
+            decode_clientbound_body(b"\x0c\x01\x02a:"),
+            Err(ConfigurationError::InvalidIdentifier)
+        );
     }
 }
