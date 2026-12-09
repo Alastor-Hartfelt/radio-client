@@ -1673,9 +1673,15 @@ fn start(
     } else {
         None
     };
+    let scoped_preview_audio = readonly_direct_observer && document.get_element_by_id("local-preview-status").is_some();
     let audio = if let Some(TerrainPreview::Live { state, .. }) = &terrain {
         let button = document.create_element("button")?;
         button.set_id("fixture-audio");
+        if scoped_preview_audio {
+            button.set_attribute("type", "button")?;
+            button.set_attribute("aria-pressed", "false")?;
+            button.set_attribute("disabled", "")?;
+        }
         button.set_text_content(Some("Enable preview sound"));
         button.set_attribute("data-state", "disabled")?;
         button.set_attribute("data-played", "0")?;
@@ -1691,6 +1697,20 @@ fn start(
             button.as_ref(),
             "click",
             move |event: Event| {
+                if scoped_preview_audio {
+                    if !event.is_trusted() {
+                        return;
+                    }
+                    let mut world = state.borrow_mut();
+                    if !world.connected || !world.motion_anchor_ready || world.bundle_open
+                        || world.preview_audio_retired
+                        || world.readonly_observer_drawn_at.is_none_or(|(epoch, _)| epoch != world.motion_epoch)
+                    {
+                        return;
+                    }
+                    // Cues from the previous consent state are never replayed.
+                    world.sounds.clear();
+                }
                 let mut audio = sink_for_click.borrow_mut();
                 if !state.borrow().connected {
                     let _ = feedback.set_attribute("data-state", "disabled");
@@ -1698,6 +1718,9 @@ fn start(
                 }
                 if audio.state() == AudioState::Ready {
                     let _ = audio.disable();
+                    if scoped_preview_audio {
+                        let _ = feedback.set_attribute("aria-pressed", "false");
+                    }
                 } else if audio.enable_from_gesture(&event).is_err() {
                     let _ = feedback.set_attribute("data-state", "locked");
                 }
