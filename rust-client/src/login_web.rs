@@ -68,6 +68,7 @@ const DIRECT_CLOSE_GRACE_MS: i32 = 5_000;
 const DIRECT_DOOR: &str = "Synthetic direct EaglerX door passage completed";
 const DIRECT_COMBINED: &str = "Synthetic direct EaglerX combined local play completed";
 const DIRECT_SUSTAINED: &str = "Synthetic direct EaglerX interactive session completed";
+const DIRECT_CREATIVE_PASSAGE: &str = "Direct loopback one-shot creative passage completed";
 const WISP_CREATIVE_PASSAGE: &str = "Synthetic Wisp one-shot creative passage completed";
 const WISP_CREATIVE_BLOCK: BlockPosition = BlockPosition { x: 8, y: 1, z: 8 };
 const SUSTAINED: &str = "Synthetic interactive session completed";
@@ -175,7 +176,8 @@ impl DoorPassage {
 }
 
 #[derive(Default)]
-struct WispCreativeTrial {
+struct CreativeTrial {
+    direct_only: bool,
     blocked_revision: Option<u64>,
     sent_revision: Option<u64>,
     exact_air_update: bool,
@@ -184,7 +186,7 @@ struct WispCreativeTrial {
     finished: bool,
 }
 
-impl WispCreativeTrial {
+impl CreativeTrial {
     fn invalidate(&mut self) {
         self.blocked_revision = None;
         self.invalid |= self.sent_revision.is_some();
@@ -193,7 +195,7 @@ impl WispCreativeTrial {
 }
 
 struct LiveProbe {
-    wisp_creative: Option<WispCreativeTrial>,
+    creative_trial: Option<CreativeTrial>,
     gpu: Option<LiveGpuHooks>,
     inventory_probe: bool,
     jump_probe: bool,
@@ -250,7 +252,7 @@ struct LiveProbe {
 impl LiveProbe {
     fn new() -> Result<Self, JsValue> {
         Ok(Self {
-            wisp_creative: None,
+            creative_trial: None,
             gpu: None,
             inventory_probe: false,
             jump_probe: false,
@@ -466,8 +468,8 @@ impl Probe {
                         DIRECT_OBSERVATION_COMPLETE
                     } else if self.observation_minimum_ms.is_some() {
                         OBSERVATION_COMPLETE
-                    } else if self.live.as_ref().and_then(|live| live.wisp_creative.as_ref()).is_some_and(|trial| trial.finished) {
-                        WISP_CREATIVE_PASSAGE
+                    } else if let Some(trial) = self.live.as_ref().and_then(|live| live.creative_trial.as_ref()).filter(|trial| trial.finished) {
+                        if trial.direct_only { DIRECT_CREATIVE_PASSAGE } else { WISP_CREATIVE_PASSAGE }
                     } else if self.live.as_ref().is_some_and(|live| live.door_probe) {
                         DIRECT_DOOR
                     } else if self.live.as_ref().is_some_and(|live| live.combined_play) {
@@ -623,7 +625,7 @@ impl Probe {
         };
         if self.done
             || !live.started
-            || live.wisp_creative.as_ref().is_some_and(|trial| trial.finished)
+            || live.creative_trial.as_ref().is_some_and(|trial| trial.finished)
             || !live.terrain.borrow().motion_anchor_ready
             || (!force
                 && live.last_motion_ground == Some(on_ground)
@@ -687,7 +689,7 @@ impl Probe {
         let mut creative_finished = false;
         if sent_or_queued_motion {
             if let Some(live) = &mut self.live {
-                if let Some(trial) = live.wisp_creative.as_mut() {
+                if let Some(trial) = live.creative_trial.as_mut() {
                     let revision = self.engine.session().position_revision();
                     let terrain = live.terrain.borrow();
                     let [x, eye, z] = camera.position;
@@ -754,8 +756,8 @@ impl Probe {
     }
 
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
-        if self.live.as_ref().is_some_and(|live| live.wisp_creative.is_some()) {
-            return self.send_wisp_creative_break(target, command);
+        if self.live.as_ref().is_some_and(|live| live.creative_trial.is_some()) {
+            return self.send_scoped_creative_break(target, command);
         }
         if self.live.as_ref().is_some_and(|live| live.door_probe) {
             return self.send_fixture_door_use(target, command);
@@ -823,15 +825,32 @@ impl Probe {
         Ok(())
     }
 
-    fn send_wisp_creative_break(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+    fn send_scoped_creative_break(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
         let ActionTarget::Block(hit) = target else { return Ok(()); };
+        let Some(trial) = self.live.as_ref().and_then(|live| live.creative_trial.as_ref()) else {
+            return Ok(());
+        };
+        let expected_transport = if trial.direct_only {
+            matches!(&self.transport, Transport::Direct)
+        } else {
+            matches!(&self.transport, Transport::Wisp { .. })
+        };
         if self.done || self.observation_minimum_ms.is_some()
-            || !matches!(&self.transport, Transport::Wisp { .. })
+            || !expected_transport
             || !matches!(command, FixtureAction::Break)
             || hit.block != [8, 1, 8] || hit.face != Face::South
             || self.engine.session().status_snapshot().mode != Some(GameMode::Creative)
             || self.engine.session().bundle_open()
         {
+            return Ok(());
+        }
+        let state = self.engine.session().play_entry().and_then(|entry| entry.position);
+        if trial.direct_only && !state.is_some_and(|pose| {
+            let [x, y, z] = pose.position;
+            (x-8.5).abs() <= 0.18 && (y-1.0).abs() <= 0.02 && (11.2..=11.9).contains(&z)
+                && ((pose.rotation.yaw - 180.0 + 180.0).rem_euclid(360.0) - 180.0).abs() <= 1.0
+                && (pose.rotation.pitch - 22.0).abs() <= 1.0
+        }) {
             return Ok(());
         }
         let revision = self.engine.session().position_revision();
@@ -840,7 +859,7 @@ impl Probe {
             live.started && terrain.connected && terrain.motion_anchor_ready && !terrain.bundle_open
                 && terrain.cache.column([0, 0]).is_some()
                 && terrain.cache.world().block(8, 1, 8) == crate::terrain_view::PreviewMaterial::Stone as u32
-                && live.wisp_creative.as_ref().is_some_and(|trial| {
+                && live.creative_trial.as_ref().is_some_and(|trial| {
                     !trial.invalid && trial.sent_revision.is_none() && trial.blocked_revision == Some(revision)
                 })
         });
@@ -853,7 +872,7 @@ impl Probe {
         if bytes.is_empty() {
             return Ok(());
         }
-        if let Some(trial) = self.live.as_mut().and_then(|live| live.wisp_creative.as_mut()) {
+        if let Some(trial) = self.live.as_mut().and_then(|live| live.creative_trial.as_mut()) {
             trial.sent_revision = Some(revision);
         }
         self.send_session_frames(&bytes)
@@ -992,7 +1011,7 @@ impl Probe {
         if self.done || self.observation_minimum_ms.is_some()
             || !self.live.as_ref().is_some_and(|live| {
                 live.started && !live.system_chat_probe && !live.craft_table_probe && !live.door_probe
-                    && live.wisp_creative.is_none() && !live.half_step_probe && !live.stair_ascent_probe && live.terrain.borrow().motion_anchor_ready
+                    && live.creative_trial.is_none() && !live.half_step_probe && !live.stair_ascent_probe && live.terrain.borrow().motion_anchor_ready
             })
         {
             return Ok(());
@@ -1244,12 +1263,12 @@ impl Probe {
         Self::sync_readonly_inventory(&self.window, self.engine.session(), live)?;
         let updates = self.engine.session_mut().take_scene_updates();
         let reset_scene = updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
-        let creative_air = live.wisp_creative.is_some() && updates.iter().any(|update| {
+        let creative_air = live.creative_trial.is_some() && updates.iter().any(|update| {
             matches!(update, SceneUpdate::Blocks(changes) if changes.iter().any(|change|
                 [change.x, change.y, change.z] == [8, 1, 8] && change.state_id == 0))
         });
         if reset_scene {
-            if let Some(trial) = live.wisp_creative.as_mut() {
+            if let Some(trial) = live.creative_trial.as_mut() {
                 trial.invalidate();
             }
             live.door_passage = None;
@@ -1488,7 +1507,7 @@ impl Probe {
             let session = self.engine.session();
             let mut terrain = live.terrain.borrow_mut();
             terrain.player_load_request = session.player_load_request();
-            if let Some(trial) = live.wisp_creative.as_mut() {
+            if let Some(trial) = live.creative_trial.as_mut() {
                 let revision = session.position_revision();
                 if trial.sent_revision.is_some_and(|sent| sent != revision)
                     || trial.blocked_revision.is_some_and(|blocked| blocked != revision)
@@ -1645,7 +1664,7 @@ impl Probe {
                 live.door_probe,
                 live.half_step_probe,
                 live.stair_ascent_probe,
-                live.wisp_creative.is_some(),
+                live.creative_trial.is_some(),
                 self.direct_observation.is_some(),
             )?;
             live.renderer = Some(renderer);
@@ -1919,7 +1938,7 @@ impl Probe {
                     if self.observation_minimum_ms.is_none()
                         && self.live
                         .as_ref()
-                        .is_some_and(|live| live.started && live.last_motion.is_some() && live.wisp_creative.is_none())
+                        .is_some_and(|live| live.started && live.last_motion.is_some() && live.creative_trial.is_none())
                         && outbox.is_empty() =>
                 {
                     self.engine
@@ -2753,7 +2772,7 @@ fn local_login_impl(
     let mut live = interactive.then(LiveProbe::new).transpose()?;
     if wisp_creative {
         let state = live.as_mut().ok_or_else(|| JsValue::from_str("creative probe needs its live owner"))?;
-        state.wisp_creative = Some(WispCreativeTrial::default());
+        state.creative_trial = Some(CreativeTrial::default());
     }
     start_probe(
         socket,
