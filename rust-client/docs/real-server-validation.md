@@ -51,7 +51,9 @@ block, item, inventory, or entity actions. The disposable requirement still
 matters: vanilla login and movement can generate chunks or persist player state
 even without item interactions. The observer reports bounded evidence, does
 not print packet payloads or credentials, and stops on a first failure. Testing
-the observer against the synthetic TCP peer does not verify a real server.
+the observer against the synthetic TCP peer does not verify a real server. A
+validated Java Play disconnect is a terminal failure category distinct from
+malformed input or an upstream EOF; the server-supplied reason is never printed.
 
 For a disposable fixture specifically prepared with a solid wall directly in
 front of the spawn, add `--require-wall-collision` to the same observe command.
