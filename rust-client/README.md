@@ -6,6 +6,8 @@ Target: the Eaglercraft 26.2 Radio client. The Starling 1.21.11 work and the ori
 
 The browser preview is a standalone Rust/Wasm voxel fixture, not Minecraft gameplay. Rust owns sparse world storage, visible-face meshing, geometry and first-person camera state. CI tests native Rust, packages the Wasm modules and checks a rendered scene and movement in Chromium with software WebGL2. The preview has no runtime dependency on the Java engine. That claim applies only to the isolated preview, not the full Radio replacement.
 
+The local test fixture also sends Java 26.2 protocol-776 status and ping messages through a loopback WebSocket. It reads split status/pong frames, checks the signed 64-bit nonce, and rejects unsolicited packets. This does not establish Eaglercraft transport or any real server compatibility.
+
 WebGPU, real world loading, login, multiplayer play, inventory and the original Radio controls and interface are not verified or complete. A compile is not a play test.
 
 ## Build and test the preview
