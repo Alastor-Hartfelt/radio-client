@@ -398,6 +398,7 @@ fn network_color(state: u32) -> [f32; 3] {
             }
             ShapeLookup::Solid(shape) => match shape.material {
                 ShapeMaterial::WoolCarpet(color) => color.preview_rgb(),
+                ShapeMaterial::SoulSand => [0.47, 0.35, 0.30],
                 _ => [0.75, 0.36, 0.75],
             },
             _ => [0.75, 0.36, 0.75],
@@ -980,6 +981,27 @@ mod tests {
         }
         assert_eq!(network_preview_voxel(136), network_preview_voxel(203));
         assert_ne!(network_preview_voxel(136), network_preview_voxel(15));
+    }
+
+    #[test]
+    fn soul_sand_mesh_is_full_height_and_culls_the_seam_with_soul_soil() {
+        use crate::terrain_view::network_preview_voxel;
+        let mut world = World::default();
+        for (x, raw) in [(-1, 6_998), (0, 6_999)] {
+            world.set_block(x, 0, 0, network_preview_voxel(raw).unwrap().world_state());
+        }
+        let sand = network_vertices(&world, None, [-1, 0], 0, 1).unwrap();
+        let soil = network_vertices(&world, None, [0, 0], 0, 1).unwrap();
+        for (data, rgb, inside_x) in [
+            (&sand, [0.47, 0.35, 0.30], 1.0),
+            (&soil, [0.42, 0.30, 0.22], -1.0),
+        ] {
+            assert_eq!(data.len(), 5 * 6 * 9);
+            let verts = data.chunks_exact(9);
+            assert!(verts.clone().all(|v| v[6..9] == rgb && (v[1] == 0.0 || v[1] == 1.0)));
+            assert_eq!(verts.clone().filter(|v| v[4] == 1.0 && v[1] == 1.0).count(), 6);
+            assert!(!verts.clone().any(|v| v[3] == inside_x));
+        }
     }
 
     #[test]

@@ -17,6 +17,9 @@
 //! collision (behavior index 79). Visual bounds independently verified for
 //! all dye defaults in the 26.2 client-derived carpet model at mcmeta
 //! a4151022c4c3870ac75e8d3a90e5c28e81137b60.
+//! Soul sand (6998) has a full outline (index 1), but its separate collision
+//! (index 193) is 14/16 tall. The pinned 26.2 client-derived soul_sand model
+//! independently inherits a full unit cube. Speed modifiers are not modeled.
 //! No assets copied; no context-dependent collision or weather simulated.
 
 use crate::block_registry::{
@@ -70,6 +73,7 @@ pub enum ShapeMaterial {
     DirtPath,
     SnowLayer,
     WoolCarpet(CarpetColor),
+    SoulSand,
     OakSlab,
     StoneSlab,
 }
@@ -118,6 +122,7 @@ impl BlockShape {
                     | ShapeMaterial::DirtPath
                     | ShapeMaterial::SnowLayer
                     | ShapeMaterial::WoolCarpet(_)
+                    | ShapeMaterial::SoulSand
             )
     }
 
@@ -197,6 +202,16 @@ fn full_width_height(height: u8) -> Aabb {
 
 /// Resolve a raw Java 26.2 state ID, not the renderer's local material IDs.
 pub fn lookup_block_shape(state: u32) -> ShapeLookup {
+    if state == 6_998 {
+        return ShapeLookup::Solid(BlockShape {
+            bounds: FULL,
+            collision: Some(full_width_height(14)),
+            visual: FULL,
+            material: ShapeMaterial::SoulSand,
+            occlusion: SolidOcclusion::FullBlock,
+            slab: None,
+        });
+    }
     if let Some(color) = wool_carpet_color(state) {
         let thin = full_width_height(1);
         return ShapeLookup::Solid(BlockShape {
@@ -506,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_basic_nether_shapes_do_not_alias_uncertain_soul_sand() {
+    fn basic_nether_full_cubes_do_not_alias_soul_sands_short_collision() {
         use FullTerrainMaterial::*;
         for (raw, expected) in [
             (6_997, Netherrack), (6_999, SoulSoil), (7_000, Basalt), (7_001, Basalt),
@@ -521,8 +536,18 @@ mod tests {
             let projected = crate::terrain_view::network_preview_voxel(raw).unwrap().world_state();
             assert_eq!(projected, expected.world_state());
         }
-        assert_eq!(lookup_block_shape(6_998), ShapeLookup::Unverified);
-        assert!(crate::terrain_view::network_preview_voxel(6_998).is_none());
+        let sand = shape(6_998);
+        assert_eq!(sand.material, ShapeMaterial::SoulSand);
+        assert_eq!(sand.bounds, FULL);
+        assert_eq!(sand.visual_bounds(), FULL);
+        assert_eq!(sand.collision_bounds(), Aabb::new([0.0; 3], [1.0, 0.875, 1.0]));
+        assert_eq!(sand.occlusion, SolidOcclusion::FullBlock);
+        assert!(sand.preserves_raw_state());
+        assert_eq!(sand.slab, None);
+        let upper = Aabb::new([0.2, 0.9, 0.2], [0.8, 0.99, 0.8]).unwrap();
+        assert_eq!(sand.overlaps_world([0, 0, 0], upper), Some(false));
+        assert_eq!(shape(6_999).overlaps_world([0, 0, 0], upper), Some(true));
+        assert_eq!(crate::terrain_view::network_preview_voxel(6_998).unwrap().world_state(), 6_998);
     }
 
     #[test]
