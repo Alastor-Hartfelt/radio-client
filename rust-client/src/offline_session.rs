@@ -219,6 +219,7 @@ pub struct OfflineSession {
     fixture_sidebar: Option<FixtureSidebar>,
     fixture_pickup: bool,
     pickup_notice: Option<PickupNotice>,
+    fixture_head_yaw: Option<Vec<(EntityLifetime, f32)>>,
     fixture_menu_unsafe: bool,
     player_status: StatusSnapshot,
     sounds: Vec<SoundCue>,
@@ -247,6 +248,47 @@ impl OfflineSession {
     pub(crate) fn disconnect_fixture_pickup(&mut self) {
         self.fixture_pickup = false;
         self.pickup_notice = None;
+    }
+
+    /// Just the explicit Direct loopback presentation probe can retain these.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_head_yaw(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh || self.fixture_head_yaw.is_some() {
+            return Err(SessionError::WrongPhase);
+        }
+        self.fixture_head_yaw = Some(Vec::new());
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn take_fixture_head_yaw(&mut self) -> Vec<(EntityLifetime, f32)> {
+        self.fixture_head_yaw
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn disconnect_fixture_head_yaw(&mut self) {
+        self.fixture_head_yaw = None;
+    }
+
+    fn observe_fixture_head_yaw(&mut self, payload: &[u8]) -> Result<(), SessionError> {
+        let (id, yaw) = entity_wire::decode_head_yaw(payload).map_err(SessionError::EntityWire)?;
+        let Some(generation) = self.entities.generation(id) else {
+            return Ok(());
+        };
+        let Some(notices) = self.fixture_head_yaw.as_mut() else {
+            return Ok(());
+        };
+        let notice = (EntityLifetime { id, generation }, yaw);
+        // Each packet can only update one tracked ID. Coalesce repeats and
+        // cap the lifetime observations accumulated within a complete bundle.
+        if let Some(previous) = notices.iter_mut().find(|(life, _)| life.id == id) {
+            *previous = notice;
+        } else if notices.len() < 64 {
+            notices.push(notice);
+        }
+        Ok(())
     }
 
     fn observe_fixture_pickup(&mut self, payload: &[u8]) -> Result<(), SessionError> {
@@ -780,6 +822,7 @@ impl OfflineSession {
         bytes.extend(login::encode_login_start(name, uuid).map_err(SessionError::Login)?);
         self.disconnect_fixture_sidebar();
         self.disconnect_fixture_pickup();
+        self.disconnect_fixture_head_yaw();
         self.phase = Phase::Login;
         Ok(bytes)
     }
@@ -800,6 +843,7 @@ impl OfflineSession {
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
             self.disconnect_fixture_pickup();
+            self.disconnect_fixture_head_yaw();
         }
         result
     }
@@ -847,6 +891,7 @@ impl OfflineSession {
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
             self.disconnect_fixture_pickup();
+            self.disconnect_fixture_head_yaw();
         }
         result
     }
@@ -884,6 +929,7 @@ impl OfflineSession {
         self.discard_combat_observations();
         self.disconnect_fixture_sidebar();
         self.disconnect_fixture_pickup();
+        self.disconnect_fixture_head_yaw();
         self.play_bundle
             .finish_stream()
             .map_err(SessionError::PlayBundle)
@@ -1132,6 +1178,12 @@ impl OfflineSession {
 
     fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
         match packet.id {
+            entity_wire::CLIENTBOUND_ROTATE_HEAD
+                if self.phase == Phase::Play && self.fixture_head_yaw.is_some() =>
+            {
+                self.observe_fixture_head_yaw(&packet.payload)?;
+                return Ok(Vec::new());
+            }
             TAKE_ITEM_ENTITY_ID if self.phase == Phase::Play && self.fixture_pickup => {
                 self.observe_fixture_pickup(&packet.payload)?;
                 return Ok(Vec::new());
@@ -1388,6 +1440,9 @@ impl OfflineSession {
             PlayPacket::Login(login) if self.phase == Phase::AwaitingPlayLogin => {
                 self.reset_fixture_sidebar();
                 self.pickup_notice = None;
+                if let Some(notices) = self.fixture_head_yaw.as_mut() {
+                    notices.clear();
+                }
                 let layout = self
                     .dimension_layout(login.spawn.dimension_type)
                     .ok_or(SessionError::UnknownDimension(login.spawn.dimension_type))?;
@@ -1404,6 +1459,9 @@ impl OfflineSession {
             PlayPacket::Respawn(respawn) if self.phase == Phase::Play => {
                 self.reset_fixture_sidebar();
                 self.pickup_notice = None;
+                if let Some(notices) = self.fixture_head_yaw.as_mut() {
+                    notices.clear();
+                }
                 self.disable_fixture_inventory_swaps();
                 let layout = self
                     .dimension_layout(respawn.spawn.dimension_type)

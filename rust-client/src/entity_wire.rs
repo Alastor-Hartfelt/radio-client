@@ -117,10 +117,7 @@ pub fn decode_relative_position(
 pub fn discard_motion_notice(id: i32, payload: &[u8]) -> Result<(), EntityWireError> {
     let mut reader = Reader(payload);
     match id {
-        CLIENTBOUND_ROTATE_HEAD => {
-            reader.identifier()?;
-            reader.angle()?;
-        }
+        CLIENTBOUND_ROTATE_HEAD => return decode_head_yaw(payload).map(|_| ()),
         CLIENTBOUND_SET_MOTION => {
             reader.identifier()?;
             reader.low_precision_vec3()?;
@@ -131,6 +128,17 @@ pub fn discard_motion_notice(id: i32, payload: &[u8]) -> Result<(), EntityWireEr
         return Err(EntityWireError::TrailingBytes);
     }
     Ok(())
+}
+
+/// Exact absolute head angle; this is independent of body/pose rotation.
+pub(crate) fn decode_head_yaw(payload: &[u8]) -> Result<(i32, f32), EntityWireError> {
+    let mut reader = Reader(payload);
+    let id = reader.identifier()?;
+    let yaw = reader.angle()?;
+    if !reader.0.is_empty() {
+        return Err(EntityWireError::TrailingBytes);
+    }
+    Ok((id, yaw))
 }
 
 pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<EntityPacket, EntityWireError> {
