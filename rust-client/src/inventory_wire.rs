@@ -711,6 +711,33 @@ impl ReadonlyInventory {
         Some(VerifiedMiningHand { selected, tool, damage })
     }
 
+    /// Internal proof for the isolated hotbar regression: exactly the
+    /// untouched stock tools, all other menu slots empty, no cursor stack.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn scoped_survival_hotbar_proof(&self) -> Option<(i32, u8)> {
+        let (selected, _, empty_cursor) = self.authoritative_selected_slot()?;
+        let snapshot = self.snapshot.as_ref()?;
+        if !empty_cursor || selected > 1 || snapshot.slots.len() != PLAYER_MENU_SLOTS {
+            return None;
+        }
+        for (index, stack) in snapshot.slots.iter().enumerate() {
+            let expected = match index {
+                36 => Some(VerifiedMiningTool::StonePickaxe),
+                37 => Some(VerifiedMiningTool::WoodenPickaxe),
+                _ => None,
+            };
+            if stack.is_some() != expected.is_some() {
+                return None;
+            }
+            if let (Some(stack), Some(expected)) = (stack, expected) {
+                if verified_pickaxe(&stack.wire) != Some((expected, 0)) {
+                    return None;
+                }
+            }
+        }
+        Some((snapshot.revision, selected))
+    }
+
     fn authoritative_selected_slot(&self) -> Option<(u8, Option<&StoredStack>, bool)> {
         if !self.hand_snapshot_current || !self.hand_selection_current {
             return None;
@@ -978,6 +1005,32 @@ mod tests {
         fields.extend([0; 9]);
         fields.push(0);
         fields
+    }
+
+    #[test]
+    fn scoped_survival_hotbar_requires_two_exact_tools_and_explicit_selection() {
+        let mut inv = ReadonlyInventory::default();
+        let mut full = vec![0, 0, 46];
+        full.extend([0; 36]);
+        full.extend([1, 0xb7, 7, 0, 0]); // one stone pickaxe, untouched
+        full.extend([1, 0xad, 7, 0, 0]); // one wooden pickaxe, untouched
+        full.extend([0; 9]); // remaining eight slots and empty cursor
+        inv.observe(CLIENTBOUND_CONTAINER_CONTENT, &full).unwrap();
+        assert_eq!(inv.scoped_survival_hotbar_proof(), None);
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[0]).unwrap();
+        assert_eq!(inv.scoped_survival_hotbar_proof(), Some((0, 0)));
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[1]).unwrap();
+        assert_eq!(inv.scoped_survival_hotbar_proof(), Some((0, 1)));
+        inv.observe(CLIENTBOUND_CURSOR_ITEM, &[1, 1, 0, 0]).unwrap();
+        assert_eq!(inv.scoped_survival_hotbar_proof(), None);
+        inv.observe(CLIENTBOUND_CURSOR_ITEM, &[0]).unwrap();
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[2]).unwrap();
+        assert_eq!(inv.scoped_survival_hotbar_proof(), None);
+        inv.observe(CLIENTBOUND_HELD_SLOT, &[0]).unwrap();
+        inv.observe(CLIENTBOUND_CONTAINER_SLOT, &[0, 1, 0, 37, 1, 0xad, 7, 1, 0, 3, 1]).unwrap();
+        assert_eq!(inv.scoped_survival_hotbar_proof(), None); // worn, not an untouched seed
+        inv.clear();
+        assert_eq!(inv.scoped_survival_hotbar_proof(), None);
     }
 
     #[test]
