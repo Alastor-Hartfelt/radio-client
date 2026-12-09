@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test:browser": "node tests/browser-smoke.mjs webgl2 && node tests/browser-smoke.mjs unavailable && node tests/browser-smoke.mjs context-failed && node tests/status-relay-fixture.mjs && node --test tests/login-relay-peer.test.mjs && node tests/login-relay-fixture.mjs && node tests/direct-eagler-fixture.mjs && node --test tests/direct-play-peer.mjs && node tests/direct-terrain-fixture.mjs",
+    "test:browser": "node tests/browser-smoke.mjs webgl2 && node tests/browser-smoke.mjs unavailable && node tests/browser-smoke.mjs context-failed && node tests/status-relay-fixture.mjs && node --test tests/login-relay-peer.test.mjs && node tests/login-relay-fixture.mjs && node tests/direct-eagler-fixture.mjs && node --test tests/direct-play-peer.mjs && node tests/direct-terrain-fixture.mjs && node --test tests/direct-interactive-peer.mjs && node tests/direct-interactive-fixture.mjs",
     "test:webgpu": "node tests/browser-smoke.mjs webgpu"
   },
   "devDependencies": {
