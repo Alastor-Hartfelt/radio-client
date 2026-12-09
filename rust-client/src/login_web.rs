@@ -110,6 +110,9 @@ impl Probe {
             return;
         }
         self.done = true;
+        if let Some(live) = self.live.as_ref() {
+            live.terrain.borrow_mut().connected = false;
+        }
         if let Some(timer) = self.timer.take() {
             self.window.clear_timeout_with_handle(timer);
         }
@@ -287,6 +290,11 @@ impl Probe {
         {
             let mut display = live.terrain.borrow_mut();
             display.hotbar = self.session.hotbar();
+            display.player_status = self.session.status_snapshot();
+            display.bundle_open = self.session.bundle_open();
+            let mut sounds = self.session.take_sounds();
+            sounds.truncate(32usize.saturating_sub(display.sounds.len()));
+            display.sounds.extend(sounds);
             let entity_revision = self.session.entity_revision();
             if live.entities_revision != entity_revision {
                 display.entities = self.session.entities().iter().copied().collect();
@@ -624,6 +632,10 @@ fn local_login(
                 revision: 0,
                 lighting: None,
                 hotbar: Default::default(),
+                player_status: Default::default(),
+                sounds: Vec::new(),
+                connected: true,
+                bundle_open: false,
                 entities: Vec::new(),
                 correction: None,
             })),

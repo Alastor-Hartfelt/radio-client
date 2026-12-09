@@ -15,8 +15,9 @@ use crate::{
     entity_target::{self, EntityHit, TargetBounds},
     input::Input,
     light_cache::LightCache,
-    offline_session::HotbarSnapshot,
+    offline_session::{HotbarSnapshot, SoundCue, StatusSnapshot},
     scene,
+    sound_preview::browser::{AudioState, PlayOutcome, PreviewAudio},
     terrain_cache::TerrainCache,
     voxel_collision::{self, EYE_HEIGHT},
     voxel_target::{self, Hit},
@@ -386,6 +387,10 @@ pub(crate) struct LiveTerrain {
     pub cache: TerrainCache,
     pub lighting: Option<LightCache>,
     pub hotbar: HotbarSnapshot,
+    pub player_status: StatusSnapshot,
+    pub sounds: Vec<SoundCue>,
+    pub connected: bool,
+    pub bundle_open: bool,
     pub entities: Vec<EntitySnapshot>,
     pub revision: u64,
     pub correction: Option<Camera>,
@@ -588,6 +593,46 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
     } else {
         None
     };
+    let stats = if interactive {
+        let output = document.create_element("output")?;
+        output.set_id("fixture-player-status");
+        output.set_attribute("aria-label", "Fixture player status")?;
+        canvas.before_with_node_1(&output)?;
+        Some(output)
+    } else {
+        None
+    };
+    let audio = if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+        let button = document.create_element("button")?;
+        button.set_id("fixture-audio");
+        button.set_text_content(Some("Enable preview sound"));
+        button.set_attribute("data-state", "disabled")?;
+        button.set_attribute("data-played", "0")?;
+        button.set_attribute("data-discarded", "0")?;
+        canvas.after_with_node_1(&button)?;
+        let sink = Rc::new(RefCell::new(PreviewAudio::default()));
+        let sink_for_click = Rc::clone(&sink);
+        let state = Rc::clone(state);
+        let feedback = button.clone();
+        listen(button.as_ref(), "click", move |event: Event| {
+            let mut audio = sink_for_click.borrow_mut();
+            if !state.borrow().connected {
+                let _ = feedback.set_attribute("data-state", "disabled");
+                return;
+            }
+            if audio.state() == AudioState::Ready {
+                let _ = audio.disable();
+            } else if audio.enable_from_gesture(&event).is_err() {
+                let _ = feedback.set_attribute("data-state", "locked");
+            }
+        })?;
+        Some((button, sink))
+    } else {
+        None
+    };
+    let mut played = 0_u32;
+    let mut discarded = 0_u32;
+    let mut last_stats = None;
     let mut last_hotbar = None;
     let mut blocked = false;
     let mut revision = match &terrain {
@@ -621,6 +666,69 @@ fn start(renderer: Option<Renderer>, preview: Option<NetworkPreview>) -> Result<
         let mut refreshed = false;
         if let Some(TerrainPreview::Live { state, .. }) = &terrain {
             let mut world = state.borrow_mut();
+            let bundle = if world.bundle_open { "true" } else { "false" };
+            if canvas.get_attribute("data-bundle-open").as_deref() != Some(bundle) {
+                let _ = canvas.set_attribute("data-bundle-open", bundle);
+            }
+            if let Some((button, sink)) = &audio {
+                let mut sink = sink.borrow_mut();
+                if !world.connected && sink.state() != AudioState::Disabled {
+                    let _ = sink.disable();
+                }
+                let state = sink.state();
+                let state_name = match state {
+                    AudioState::Disabled => "disabled",
+                    AudioState::Locked => "locked",
+                    AudioState::Ready => "ready",
+                };
+                if button.get_attribute("data-state").as_deref() != Some(state_name) {
+                    let _ = button.set_attribute("data-state", state_name);
+                    button.set_text_content(Some(if state == AudioState::Ready {
+                        "Disable preview sound"
+                    } else {
+                        "Enable preview sound"
+                    }));
+                }
+                for sound in std::mem::take(&mut world.sounds) {
+                    let distance = sound
+                        .position
+                        .iter()
+                        .zip(camera.position)
+                        .map(|(x, y)| (*x - f64::from(y)).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    let volume = sound.volume
+                        * (1.0 - (distance / f64::from(sound.range)) as f32).clamp(0.0, 1.0);
+                    if matches!(
+                        sink.play(sound.sample, volume, sound.pitch),
+                        Ok(PlayOutcome::Played)
+                    ) {
+                        played = played.wrapping_add(1);
+                        let _ = button.set_attribute("data-played", &played.to_string());
+                    } else {
+                        discarded = discarded.wrapping_add(1);
+                        let _ = button.set_attribute("data-discarded", &discarded.to_string());
+                    }
+                }
+            }
+            if let Some(element) = &stats {
+                let snapshot = world.player_status;
+                if last_stats != Some(snapshot) {
+                    let health = snapshot.health.map_or_else(
+                        || "Health unavailable".to_owned(),
+                        |status| format!("Health {:.1} · Food {}", status.health, status.food),
+                    );
+                    let experience = snapshot.xp.map_or_else(
+                        || "XP unavailable".to_owned(),
+                        |status| format!("XP level {}", status.level),
+                    );
+                    let mode = snapshot
+                        .mode
+                        .map_or_else(|| "Mode unavailable".to_owned(), |mode| format!("{mode:?}"));
+                    element.set_text_content(Some(&format!("{health} · {experience} · {mode}")));
+                    last_stats = Some(snapshot);
+                }
+            }
             if let Some(element) = &hotbar {
                 let snapshot = world.hotbar;
                 if last_hotbar != Some(snapshot) {
