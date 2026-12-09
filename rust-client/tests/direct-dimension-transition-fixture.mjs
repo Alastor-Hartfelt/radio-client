@@ -155,7 +155,7 @@ async function pixels(canvas) {
   for (let i = 0; i < image.data.length; i += 4) {
     const [r, g, b] = image.data.subarray(i, i + 3);
     if (g > r + 15 && g > b + 22) ++hue.grass;
-    if (Math.max(r, g, b) - Math.min(r, g, b) < 9 && r > 35 && r < 200) ++hue.stone;
+    if (Math.abs(r - 140) <= 5 && Math.abs(g - 144) <= 5 && Math.abs(b - 154) <= 5) ++hue.stone;
     if (b > r + 18 && b > g + 6) ++hue.sky;
   }
   return hue;
