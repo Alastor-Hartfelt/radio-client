@@ -30,141 +30,234 @@ struct VertexOutput {
 }
 `;
 
-export async function makeWebGpuRenderer(canvas, getVertices, reportDeviceLost) {
-  if (!navigator.gpu) throw new Error('WebGPU is unavailable in this browser or context.');
-  const adapter = await navigator.gpu.requestAdapter();
-  if (!adapter) throw new Error('No WebGPU adapter is available.');
-  const device = await adapter.requestDevice();
-  const format = navigator.gpu.getPreferredCanvasFormat();
-  const uniformSize = 80;
-  const depthFormat = 'depth24plus';
-  let depth;
-  let lostReason;
 
-  try {
+const VERTEX_FLOATS = 9;
+const UNIFORM_FLOATS = 20;
+const STRIDE = VERTEX_FLOATS * Float32Array.BYTES_PER_ELEMENT;
+const UNIFORM_BYTES = UNIFORM_FLOATS * Float32Array.BYTES_PER_ELEMENT;
+const DEPTH_FORMAT = 'depth24plus';
+const MAX_CANVAS_EDGE = 4096;
+// Same frame-wide preview budget used by Rust: 65,536 quads with 6 vertices.
+export const MAX_PREVIEW_MESH_BYTES = 65_536 * 6 * STRIDE;
+
+function asError(reason) {
+  return reason instanceof Error ? reason : new Error(String(reason));
+}
+
+export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure = () => {}, options = {}) {
+  const startupTimeoutMs = options.startupTimeoutMs ?? 5000;
+  if (!Number.isFinite(startupTimeoutMs) || startupTimeoutMs <= 0 || startupTimeoutMs > 15000) {
+    throw new RangeError('Invalid WebGPU startup timeout.');
+  }
+  const gpu = globalThis.navigator?.gpu;
+  if (!gpu) throw new Error('WebGPU is unavailable in this browser or context.');
+
+  let device, context, pipeline, uniformBuffer, camera, vertexBuffer, depth;
+  let capacity = 0;
+  let count = 0;
+  let maxBytes = 0;
+  let depthWidth = 0;
+  let depthHeight = 0;
+  let disposed = false;
+  let ready = false;
+  let failure;
+  let rejectStartup;
+  const startupFailure = new Promise((_, reject) => { rejectStartup = reject; });
+
+  function release() {
+    if (disposed) return;
+    disposed = true;
+    context?.unconfigure();
+    depth?.destroy();
+    vertexBuffer?.destroy();
+    uniformBuffer?.destroy();
+    device?.removeEventListener('uncapturederror', onGpuError);
+    device?.destroy();
+  }
+
+  function fail(reason) {
+    if (failure || disposed) return;
+    failure = asError(reason);
+    if (!ready) {
+      rejectStartup(failure);
+      return;
+    }
+    release();
+    onRuntimeFailure(failure.message);
+  }
+
+  function onGpuError(event) {
+    event.preventDefault();
+    fail(event.error.message || 'WebGPU rejected a render operation.');
+  }
+
+  function assertUsable() {
+    if (failure) throw failure;
+    if (disposed) throw new Error('WebGPU renderer has been disposed.');
+  }
+
+  function replaceMesh(mesh) {
+    assertUsable();
+    if (!(mesh instanceof Float32Array) || mesh.length % (VERTEX_FLOATS * 3) !== 0) {
+      throw new TypeError('WebGPU mesh must be a Float32Array of complete triangles.');
+    }
+    if (mesh.byteLength > maxBytes) {
+      throw new RangeError('WebGPU mesh exceeds the display upload budget.');
+    }
+    for (let i = 0; i < mesh.length; i++) {
+      if (!Number.isFinite(mesh[i])) throw new TypeError('WebGPU mesh contains a non-finite vertex.');
+    }
+    if (mesh.length === 0) {
+      count = 0; // Never write, allocate or bind a zero-byte vertex buffer.
+      return count;
+    }
+
+    const needed = mesh.byteLength;
+    if (needed > capacity) {
+      const size = Math.min(maxBytes, 2 ** Math.ceil(Math.log2(needed)));
+      const replacement = device.createBuffer({
+        label: 'Radio preview vertices',
+        size,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      try {
+        device.queue.writeBuffer(replacement, 0, mesh);
+      } catch (error) {
+        replacement.destroy();
+        throw error;
+      }
+      vertexBuffer?.destroy();
+      vertexBuffer = replacement;
+      capacity = size;
+    } else {
+      device.queue.writeBuffer(vertexBuffer, 0, mesh);
+    }
+    count = mesh.length / VERTEX_FLOATS;
+    return count;
+  }
+
+  function draw(uniforms, width, height) {
+    assertUsable();
+    if (!(uniforms instanceof Float32Array) || uniforms.length !== UNIFORM_FLOATS
+        || !uniforms.every(Number.isFinite)) {
+      throw new TypeError('Invalid WebGPU camera uniforms.');
+    }
+    const maxEdge = Math.min(MAX_CANVAS_EDGE, device.limits.maxTextureDimension2D);
+    if (!Number.isInteger(width) || !Number.isInteger(height)
+        || width <= 0 || height <= 0 || width > maxEdge || height > maxEdge) {
+      throw new RangeError('WebGPU viewport exceeds the preview size budget.');
+    }
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    if (!depth || depthWidth !== width || depthHeight !== height) {
+      const replacement = device.createTexture({
+        label: 'Radio preview depth',
+        size: [width, height],
+        format: DEPTH_FORMAT,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      depth?.destroy();
+      depth = replacement;
+      depthWidth = width;
+      depthHeight = height;
+    }
+    device.queue.writeBuffer(uniformBuffer, 0, uniforms);
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: context.getCurrentTexture().createView(),
+        clearValue: { r: 0.39, g: 0.59, b: 0.765, a: 1 },
+        loadOp: 'clear',
+        storeOp: 'store',
+      }],
+      depthStencilAttachment: {
+        view: depth.createView(),
+        depthClearValue: 1,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'discard',
+      },
+    });
+    if (count > 0) {
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, camera);
+      pass.setVertexBuffer(0, vertexBuffer);
+      pass.draw(count);
+    }
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+  }
+
+  async function initialize() {
+    const adapter = await gpu.requestAdapter();
+    assertUsable();
+    if (!adapter) throw new Error('No WebGPU adapter is available.');
+    const requested = await adapter.requestDevice();
+    if (disposed || failure) {
+      requested.destroy(); // A timed-out request may still complete later.
+      assertUsable();
+    }
+    device = requested;
+    device.addEventListener('uncapturederror', onGpuError);
+    void device.lost.then(info => fail(info.message || 'WebGPU device lost.'));
+    maxBytes = Math.floor(Math.min(MAX_PREVIEW_MESH_BYTES, device.limits.maxBufferSize) / 4) * 4;
+    if (maxBytes < UNIFORM_BYTES) throw new Error('WebGPU device cannot allocate preview buffers.');
+
+    const format = gpu.getPreferredCanvasFormat();
     device.pushErrorScope('validation');
-    let pipeline, vertices, uniform, camera, context, count, failure;
     try {
-      const module = device.createShaderModule({ label: 'Radio terrain shader', code: shader });
+      const vertexModule = device.createShaderModule({ label: 'Radio preview shader', code: shader });
       pipeline = await device.createRenderPipelineAsync({
-        label: 'Radio terrain pipeline',
+        label: 'Radio preview pipeline',
         layout: 'auto',
         vertex: {
-          module,
+          module: vertexModule,
           entryPoint: 'vertex',
           buffers: [{
-            arrayStride: 36,
+            arrayStride: STRIDE,
             attributes: [0, 1, 2].map(shaderLocation => ({
               shaderLocation, offset: shaderLocation * 12, format: 'float32x3',
             })),
           }],
         },
-        fragment: { module, entryPoint: 'fragment', targets: [{ format }] },
+        fragment: { module: vertexModule, entryPoint: 'fragment', targets: [{ format }] },
         primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
-        depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'less' },
+        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: 'less' },
       });
-      const mesh = getVertices();
-      count = mesh.length / 9;
-      vertices = device.createBuffer({
-        label: 'Radio terrain vertices', size: mesh.byteLength,
-        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-      });
-      device.queue.writeBuffer(vertices, 0, mesh);
-      uniform = device.createBuffer({
-        label: 'Radio camera uniform', size: uniformSize,
+      assertUsable();
+      uniformBuffer = device.createBuffer({
+        label: 'Radio camera uniform',
+        size: UNIFORM_BYTES,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
       camera = device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: { buffer: uniform } }],
+        entries: [{ binding: 0, resource: { buffer: uniformBuffer } }],
       });
-      // Context is acquired last: failures earlier leave the canvas untouched.
+      replaceMesh(getVertices());
+      // Acquire only after prior steps, so early failures don't claim canvas.
       context = canvas.getContext('webgpu');
       if (!context) throw new Error('WebGPU canvas context is unavailable.');
       context.configure({ device, format, alphaMode: 'opaque' });
-    } catch (error) {
-      failure = error;
-    }
-    const validation = await device.popErrorScope();
-    if (failure) throw failure;
-    if (validation) throw new Error('WebGPU validation: ' + validation.message);
-
-    let active = false;
-    const whenLost = device.lost.then(info => {
-      depth?.destroy();
-      lostReason = info.message || 'WebGPU device lost.';
-      if (active && info.reason !== 'destroyed') reportDeviceLost(lostReason);
-      return lostReason;
-    });
-    function onGpuError(event) {
-      event.preventDefault();
-      lostReason = event.error.message;
-      if (active) reportDeviceLost(lostReason);
-    }
-    device.addEventListener('uncapturederror', onGpuError);
-
-    let previousWidth = 0;
-    let previousHeight = 0;
-    function draw(uniforms, width, height, vertexCount = count) {
-      if (lostReason) throw lostReason;
-      if (!depth || previousWidth !== width || previousHeight !== height) {
-        depth?.destroy();
-        depth = device.createTexture({
-          label: 'Radio terrain depth',
-          size: [width, height],
-          format: depthFormat,
-          usage: GPUTextureUsage.RENDER_ATTACHMENT,
-        });
-        previousWidth = width;
-        previousHeight = height;
-      }
-      device.queue.writeBuffer(uniform, 0, uniforms);
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [{
-          view: context.getCurrentTexture().createView(),
-          clearValue: { r: 0.39, g: 0.59, b: 0.765, a: 1 },
-          loadOp: 'clear', storeOp: 'store',
-        }],
-        depthStencilAttachment: {
-          view: depth.createView(),
-          depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard',
-        },
-      });
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, camera);
-      pass.setVertexBuffer(0, vertices);
-      pass.draw(vertexCount);
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-    }
-
-    // Exercise context, texture, command encoding and queue before claiming
-    // this backend. Adapter acquisition alone doesn't prove the device works.
-    device.pushErrorScope('validation');
-    draw(new Float32Array(uniformSize / 4), canvas.width, canvas.height, 0);
-    const startError = await Promise.race([
-      device.popErrorScope(),
-      whenLost.then(reason => new Error(reason)),
-    ]);
-    if (startError) throw new Error('WebGPU initial render: ' + startError.message);
-    let timer;
-    try {
-      await Promise.race([
-        device.queue.onSubmittedWorkDone(),
-        whenLost.then(reason => { throw new Error(reason); }),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('WebGPU did not complete its initial frame.')), 5000);
-        }),
-      ]);
+      // Actually submit work before declaring the backend viable.
+      draw(new Float32Array(UNIFORM_FLOATS), canvas.width, canvas.height);
     } finally {
-      clearTimeout(timer);
+      const validation = await device.popErrorScope();
+      if (validation) throw new Error('WebGPU startup validation: ' + validation.message);
     }
-    if (lostReason) throw new Error(lostReason);
-    active = true;
-    return { count, dispose: () => device.destroy(), draw };
+    await device.queue.onSubmittedWorkDone();
+    assertUsable();
+  }
+
+  const timeout = setTimeout(() => fail(new Error('WebGPU startup did not finish in time.')), startupTimeoutMs);
+  try {
+    await Promise.race([initialize(), startupFailure]);
+    assertUsable();
+    ready = true;
+    return { draw, replaceMesh, get count() { return count; }, dispose: release };
   } catch (error) {
-    device.destroy();
+    release();
     throw error;
+  } finally {
+    clearTimeout(timeout);
   }
 }
