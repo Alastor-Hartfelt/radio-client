@@ -3,8 +3,12 @@
 //! Slab registry properties come from the pinned extracted game report:
 //! <https://github.com/mj41/mc26-data/blob/e8fe67509133c2999aaf40fa810f3b6a4a8c2a58/blocks.json>.
 //! SHA-256: dec22eb9547b0bbea396cbf35569f7ec81b7be662775ce03dc2236227473af7b.
-//! Only oak and stone slab states are covered; no assets or third-party
-//! implementation copied. Bounds describe solids, not fluid or lighting.
+//! Farmland/path collision and outline independently confirmed in official-JAR extraction
+//! <https://github.com/mj41/mc26-data/blob/e8fe67509133c2999aaf40fa810f3b6a4a8c2a58/block_behaviour.json>,
+//! zero-based shape index 194. Visual height verified separately from the
+//! official 26.2 client models (SHA-1 2dc72797acbc1b63fc16a11c4ac393605f453754):
+//! dirt_path and template_farmland (inherited by dry and moist farmland)
+//! each have one full-footprint element of height 15/16. No assets copied.
 
 use crate::block_registry::{preview_block, FullTerrainMaterial, PreviewBlock};
 
@@ -51,6 +55,8 @@ pub enum ShapeMaterial {
     Grass,
     Dirt,
     FullTerrain(FullTerrainMaterial),
+    Farmland,
+    DirtPath,
     OakSlab,
     StoneSlab,
 }
@@ -79,7 +85,7 @@ pub struct SlabState {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlockShape {
-    /// Local to the block origin, in unit-block coordinates.
+    /// Selection outline local to the block origin, in unit-block coordinates.
     pub bounds: Aabb,
     pub material: ShapeMaterial,
     pub occlusion: SolidOcclusion,
@@ -87,9 +93,33 @@ pub struct BlockShape {
 }
 
 impl BlockShape {
+    /// Raw states with verified geometry are stored unchanged in the World;
+    /// the separate palette handles material-only full cubes.
+    pub fn preserves_raw_state(self) -> bool {
+        self.slab.is_some()
+            || matches!(
+                self.material,
+                ShapeMaterial::Farmland | ShapeMaterial::DirtPath
+            )
+    }
+
+    pub fn collision_bounds(self) -> Aabb {
+        match self.material {
+            ShapeMaterial::Farmland | ShapeMaterial::DirtPath => LOW_SURFACE_COLLISION,
+            _ => self.bounds,
+        }
+    }
+
+    pub fn visual_bounds(self) -> Aabb {
+        match self.material {
+            ShapeMaterial::Farmland | ShapeMaterial::DirtPath => LOW_SURFACE_VISUAL,
+            _ => self.bounds,
+        }
+    }
+
     pub fn overlaps_world(self, block_pos: [i32; 3], query: Aabb) -> Option<bool> {
         Some(
-            self.bounds
+            self.collision_bounds()
                 .translated(block_pos.map(f64::from))?
                 .overlaps(query),
         )
@@ -118,8 +148,35 @@ const UPPER: Aabb = Aabb {
     max: [1.0; 3],
 };
 
+// Equal in this narrow group; each is verified against its own source.
+const LOW_SURFACE_OUTLINE: Aabb = Aabb {
+    min: [0.0; 3],
+    max: [1.0, 15.0 / 16.0, 1.0],
+};
+const LOW_SURFACE_COLLISION: Aabb = Aabb {
+    min: [0.0; 3],
+    max: [1.0, 15.0 / 16.0, 1.0],
+};
+const LOW_SURFACE_VISUAL: Aabb = Aabb {
+    min: [0.0; 3],
+    max: [1.0, 15.0 / 16.0, 1.0],
+};
+
 /// Resolve a raw Java 26.2 state ID, not the renderer's local material IDs.
 pub fn lookup_block_shape(state: u32) -> ShapeLookup {
+    let low_surface = match state {
+        5_319..=5_326 => Some(ShapeMaterial::Farmland),
+        14_815 => Some(ShapeMaterial::DirtPath),
+        _ => None,
+    };
+    if let Some(material) = low_surface {
+        return ShapeLookup::Solid(BlockShape {
+            bounds: LOW_SURFACE_OUTLINE,
+            material,
+            occlusion: SolidOcclusion::PartialBlock,
+            slab: None,
+        });
+    }
     let (material, half, waterlogged) = match state {
         13_330 => (ShapeMaterial::OakSlab, SlabHalf::Top, true),
         13_331 => (ShapeMaterial::OakSlab, SlabHalf::Top, false),
@@ -291,6 +348,26 @@ mod tests {
                 lookup_block_shape(material.world_state()),
                 ShapeLookup::InvalidState
             );
+        }
+    }
+    #[test]
+    fn all_farmland_moistures_and_dirt_path_have_exact_verified_boxes() {
+        for state in (5_319..=5_326).chain([14_815]) {
+            let surface = shape(state);
+            let material = if state == 14_815 {
+                ShapeMaterial::DirtPath
+            } else {
+                ShapeMaterial::Farmland
+            };
+            assert_eq!(surface.material, material);
+            assert_eq!(surface.bounds.max(), [1.0, 0.9375, 1.0]);
+            assert_eq!(surface.visual_bounds().max(), [1.0, 0.9375, 1.0]);
+            assert_eq!(surface.collision_bounds().max(), [1.0, 0.9375, 1.0]);
+            assert_eq!(surface.occlusion, SolidOcclusion::PartialBlock);
+            assert!(surface.preserves_raw_state());
+        }
+        for unsupported in [5_318, 5_327, 14_814, 14_816] {
+            assert_eq!(lookup_block_shape(unsupported), ShapeLookup::Unverified);
         }
     }
 }
