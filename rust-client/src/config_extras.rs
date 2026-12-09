@@ -12,6 +12,8 @@ pub const COOKIE_REQUEST_ID: i32 = 0x00;
 pub const CUSTOM_PAYLOAD_ID: i32 = 0x01;
 pub const STORE_COOKIE_ID: i32 = 0x0a;
 
+const CLIENT_INFORMATION_ID: i32 = 0x00;
+const MAX_LOCALE_UNITS: usize = 16;
 const COOKIE_RESPONSE_ID: i32 = 0x01;
 const MAX_STRING_UNITS: usize = 32_767;
 const MAX_COOKIE_BYTES: usize = 5_120;
@@ -33,6 +35,7 @@ pub enum ConfigExtraError {
     InvalidLength,
     InvalidUtf8,
     InvalidIdentifier,
+    InvalidLocale,
     CookieTooLarge,
     PayloadTooLarge,
     TrailingBytes,
@@ -153,6 +156,83 @@ pub fn encode_empty_cookie_response(key: &str) -> Result<Vec<u8>, ConfigExtraErr
     Ok(body)
 }
 
+/// Seven skin layers in the standard 26.2 order (bit 0 cape, bit 6 hat).
+pub const ALL_SKIN_LAYERS: u8 = 0x7f;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ChatVisibility {
+    Full = 0,
+    System = 1,
+    Hidden = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MainHand {
+    Left = 0,
+    Right = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Particles {
+    All = 0,
+    Decreased = 1,
+    Minimal = 2,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ClientInformation<'a> {
+    pub language: &'a str,
+    pub view_distance: i8,
+    pub chat_visibility: ChatVisibility,
+    pub chat_colors: bool,
+    pub model_customization: u8,
+    pub main_hand: MainHand,
+    pub text_filtering_enabled: bool,
+    pub allows_listing: bool,
+    pub particle_status: Particles,
+}
+
+impl Default for ClientInformation<'_> {
+    fn default() -> Self {
+        Self {
+            language: "en_us",
+            view_distance: 8,
+            chat_visibility: ChatVisibility::Full,
+            chat_colors: true,
+            model_customization: ALL_SKIN_LAYERS,
+            main_hand: MainHand::Right,
+            text_filtering_enabled: false,
+            allows_listing: false,
+            particle_status: Particles::All,
+        }
+    }
+}
+
+impl ClientInformation<'_> {
+    /// Start with the configuration-state packet ID; enum ordinals are VarInts.
+    pub fn encode(&self) -> Result<Vec<u8>, ConfigExtraError> {
+        if self.language.len() > MAX_LOCALE_UNITS * 3
+            || self.language.encode_utf16().count() > MAX_LOCALE_UNITS
+        {
+            return Err(ConfigExtraError::InvalidLocale);
+        }
+        let mut body = Vec::with_capacity(10 + self.language.len());
+        encode_varint(CLIENT_INFORMATION_ID, &mut body);
+        encode_varint(self.language.len() as i32, &mut body);
+        body.extend_from_slice(self.language.as_bytes());
+        body.push(self.view_distance as u8);
+        encode_varint(self.chat_visibility as i32, &mut body);
+        body.extend_from_slice(&[u8::from(self.chat_colors), self.model_customization]);
+        encode_varint(self.main_hand as i32, &mut body);
+        body.extend_from_slice(&[u8::from(self.text_filtering_enabled), u8::from(self.allows_listing)]);
+        encode_varint(self.particle_status as i32, &mut body);
+        Ok(body)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,4 +264,35 @@ mod tests {
         assert_eq!(decode_clientbound(1, b"\x01\xff"), Err(ConfigExtraError::InvalidUtf8));
         assert_eq!(decode_clientbound(2, &[]), Err(ConfigExtraError::UnsupportedPacket(2)));
     }
+    #[test]
+    fn client_information_defaults_match_wire_order_and_privacy() {
+        assert_eq!(
+            ClientInformation::default().encode().unwrap(),
+            b"\x00\x05en_us\x08\x00\x01\x7f\x01\x00\x00\x00"
+        );
+    }
+
+    #[test]
+    fn client_information_custom_settings_and_utf16_locale_limit() {
+        let mut information = ClientInformation {
+            language: "💜",
+            view_distance: -1,
+            chat_visibility: ChatVisibility::Hidden,
+            chat_colors: false,
+            model_customization: 1,
+            main_hand: MainHand::Left,
+            text_filtering_enabled: true,
+            allows_listing: true,
+            particle_status: Particles::Minimal,
+        };
+        assert_eq!(
+            information.encode().unwrap(),
+            b"\x00\x04\xf0\x9f\x92\x9c\xff\x02\x00\x01\x00\x01\x01\x02"
+        );
+        information.language = "💜💜💜💜💜💜💜💜";
+        assert!(information.encode().is_ok());
+        information.language = "💜💜💜💜💜💜💜💜a";
+        assert_eq!(information.encode(), Err(ConfigExtraError::InvalidLocale));
+    }
+
 }
