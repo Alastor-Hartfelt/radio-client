@@ -218,9 +218,15 @@ The acknowledgment accounts for the request, not the door state. The
 preview can count passage only after both exact server block updates
 have been accepted and the open pair was drawn. The earlier held
 movement does not qualify: crossing requires new movement through the
-center of that doorway on the same socket. Closing the socket cleanly
-without those checks is incomplete. The test does not validate other
-door variants, actual vanilla login, redstone, touch, or live servers.
+center of that doorway on the same socket. The same world must also
+show nonblank literal server chat or an action bar and a read-only
+hotbar: the server explicitly selected an empty hand, the cursor was
+empty, and another hotbar slot shows an item. The chat and inventory
+surfaces send no messages, selection, or edit packets.
+
+Closing the socket cleanly without all three checks is incomplete. The
+test does not validate other door variants, actual vanilla login,
+redstone, touch, or live servers.
 
 ## Survival dig acceptance boundary
 
