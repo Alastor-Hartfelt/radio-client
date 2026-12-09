@@ -8,6 +8,7 @@
 use crate::framing::MAX_PACKET_BYTES;
 use crate::network_nbt::{self, NbtError, NetworkNbt};
 use crate::protocol::{decode_uncompressed_frame, decode_varint, StatusError};
+use crate::server_links::{self, ServerLinksError};
 
 const FINISH: i32 = 0x03;
 const KEEP_ALIVE: i32 = 0x04;
@@ -53,6 +54,7 @@ pub enum ConfigurationPacket<'a> {
     KnownPacks(Vec<KnownPack<'a>>),
     RegistryData(RegistryData<'a>),
     EnabledFeatures(Vec<&'a str>),
+    IgnoredServerLinks,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,6 +72,7 @@ pub enum ConfigurationError {
     InvalidStringLength,
     InvalidUtf8,
     UnsupportedPacket(i32),
+    ServerLinks(ServerLinksError),
 }
 
 fn read_varint(input: &mut &[u8]) -> Result<i32, ConfigurationError> {
@@ -210,6 +213,10 @@ pub(crate) fn decode_clientbound_packet(
             .map_err(|_| ConfigurationError::InvalidPayload),
         REGISTRY_DATA => read_registry(body).map(ConfigurationPacket::RegistryData),
         UPDATE_ENABLED_FEATURES => read_features(body).map(ConfigurationPacket::EnabledFeatures),
+        server_links::CLIENTBOUND_CONFIGURATION => {
+            server_links::discard_links(body).map_err(ConfigurationError::ServerLinks)?;
+            Ok(ConfigurationPacket::IgnoredServerLinks)
+        }
         OFFER_KNOWN_PACKS => {
             let count = usize::try_from(read_varint(&mut body)?)
                 .map_err(|_| ConfigurationError::InvalidPayload)?;

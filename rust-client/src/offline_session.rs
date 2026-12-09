@@ -925,6 +925,7 @@ impl OfflineSession {
                     .map_err(SessionError::Catalog)?;
                 Ok(Vec::new())
             }
+            ConfigurationPacket::IgnoredServerLinks => Ok(Vec::new()),
             ConfigurationPacket::Finish => {
                 let send = self.encode_reply(&configuration::encode_finish_acknowledgment())?;
                 self.phase = Phase::ConfigurationFinished;
@@ -1270,6 +1271,7 @@ impl OfflineSession {
         let event = play::decode_clientbound_packet(packet.id, &packet.payload)
             .map_err(SessionError::Play)?;
         match event {
+            PlayPacket::IgnoredServerLinks if self.phase == Phase::Play => Ok(Vec::new()),
             PlayPacket::Login(login) if self.phase == Phase::AwaitingPlayLogin => {
                 let layout = self
                     .dimension_layout(login.spawn.dimension_type)
@@ -2047,5 +2049,23 @@ mod tests {
         assert_eq!(state.step(&[6, 0x19, 42, 0, 0, 0, 2]), Err(SessionError::CombatWire(CombatWireError::InvalidBoolean)));
         assert_eq!(state.phase, Phase::Stopped);
         assert!(state.take_combat_observations().is_empty());
+    }
+
+    #[test]
+    fn server_links_are_ignored_during_configuration_and_play_without_replies() {
+        let mut state = begin();
+        state.step(&login_finished()).unwrap();
+        // Config packet ID 0x10 followed by a built-in Website link.
+        let mut config = vec![26, 0x10, 1, 1, 6, 21];
+        config.extend_from_slice(b"https://radio.invalid");
+        assert!(state.step(&config).unwrap().send.is_empty());
+        assert_eq!(state.phase, Phase::Configuration);
+        assert_eq!(state.step(&[1, 3]).unwrap().send, [1, 3]);
+
+        let mut state = swap_fixture_session();
+        assert!(state.step(&[3, 0x89, 0x01, 0]).unwrap().send.is_empty());
+        assert_eq!(state.phase, Phase::Play);
+        assert_eq!(state.step(&[4, 0x89, 0x01, 0, 0]),
+            Err(SessionError::Play(PlayError::ServerLinks(crate::server_links::ServerLinksError::TrailingBytes))));
     }
 }

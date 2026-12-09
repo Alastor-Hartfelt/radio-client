@@ -3,6 +3,7 @@
 //! These are packet fields only, not movement simulation or server interoperability.
 use crate::{
     framing::MAX_PACKET_BYTES,
+    server_links::{self, ServerLinksError},
     protocol::{decode_varint, encode_varint, DecodeError},
 };
 
@@ -31,6 +32,7 @@ pub enum PlayError {
     NegativeId,
     NonFiniteMovement,
     TrailingBytes,
+    ServerLinks(ServerLinksError),
 }
 
 #[derive(Debug, PartialEq)]
@@ -38,6 +40,7 @@ pub enum PlayPacket<'a> {
     Login(PlayLogin<'a>),
     Position(PlayerPosition),
     Respawn(Respawn<'a>),
+    IgnoredServerLinks,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -119,6 +122,10 @@ pub enum MovementChange {
 pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'_>, PlayError> {
     if payload.len() >= MAX_PACKET_BYTES {
         return Err(PlayError::PacketTooLarge);
+    }
+    if id == server_links::CLIENTBOUND_PLAY {
+        server_links::discard_links(payload).map_err(PlayError::ServerLinks)?;
+        return Ok(PlayPacket::IgnoredServerLinks);
     }
     let mut r = Reader(payload);
     let packet = match id {
