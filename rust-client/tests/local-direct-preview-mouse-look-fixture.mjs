@@ -218,13 +218,16 @@ try {
   await begin(from);
   try {
     await leave.focus();
-    await seen('#game[data-mouse-look-enabled=false][data-mouse-look-active=false]', 1600);
+    await seen('#game[data-mouse-look-enabled=false][data-mouse-look-active=false][data-grounded=false]', 1600);
     await page.mouse.move(to.x, to.y, { steps: 3 });
   } finally { await page.mouse.up(); }
   await canvas.focus();
   await fence(peer);
   assert.deepEqual(await camera(), looked, 'old held primary button must not rearm after blur');
   assert.equal(peer.movement.length, noMotion);
+  // Blur retires vertical support. A keepalive reply alone does not
+  // establish that the focused preview has settled on its terrain again.
+  await seen('#game[data-grounded=true]', 2500);
 
   await page.keyboard.down('w');
   try {
