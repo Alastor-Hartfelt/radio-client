@@ -10,6 +10,7 @@ use crate::{
     equipment_wire::{self, EquipmentError},
     gameplay_notice_wire::{self, GameplayNoticeError},
     mob_effect_wire::{self, MobEffectWireError},
+    passengers_wire::{self, PassengerWireError},
     play_startup_wire::{self, PlayStartupError},
     play_metadata::{self, PlayMetadataError},
     system_chat_wire::{self, SystemChatError},
@@ -57,6 +58,7 @@ pub enum PlayError {
     Equipment(EquipmentError),
     GameplayNotice(GameplayNoticeError),
     MobEffect(MobEffectWireError),
+    Passengers(PassengerWireError),
     Attributes(AttributeError),
     StartupMetadata(PlayStartupError),
     BorderDelta(PlayMetadataError),
@@ -179,6 +181,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
         | play_metadata::SET_BORDER_SIZE_ID | play_metadata::SET_BORDER_WARNING_DELAY_ID
         | play_metadata::SET_BORDER_WARNING_DISTANCE_ID =>
             play_metadata::discard_border_delta(id, payload).map_err(PlayError::BorderDelta)?,
+        passengers_wire::SET_PASSENGERS_ID =>
+            passengers_wire::discard_passengers(payload).map_err(PlayError::Passengers)?,
         equipment_wire::PLAY_SET_EQUIPMENT_ID =>
             equipment_wire::validate_set_equipment(payload).map_err(PlayError::Equipment)?,
         boss_bar_wire::CLIENTBOUND_PLAY =>
@@ -658,6 +662,23 @@ mod border_delta_receipts {
         assert_eq!(
             decode_clientbound_packet(0x5c, &[0xff, 0xff, 0xff, 0xff, 0x0f]),
             Err(PlayError::BorderDelta(PlayMetadataError::InvalidBorder)),
+        );
+    }
+}
+
+#[cfg(test)]
+mod passenger_receipt {
+    use super::*;
+
+    #[test]
+    fn checks_vehicle_pairing_without_exporting_any_mount_state() {
+        assert_eq!(
+            decode_clientbound_packet(0x6b, &[0xac, 2, 2, 23, 0xad, 2]),
+            Ok(PlayPacket::IgnoredMetadata),
+        );
+        assert_eq!(
+            decode_clientbound_packet(0x6b, &[23, 1, 23]),
+            Err(PlayError::Passengers(PassengerWireError::SelfPassenger)),
         );
     }
 }

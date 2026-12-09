@@ -2,6 +2,7 @@ pub mod camera;
 pub mod geometry;
 pub mod input;
 pub mod mesh;
+pub mod passengers_wire;
 pub mod mob_effect_wire;
 pub mod protocol;
 #[cfg(any(test, target_arch = "wasm32"))]
