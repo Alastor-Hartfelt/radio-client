@@ -550,10 +550,16 @@ impl Probe {
             .session_mut()
             .encode_player_loaded(proof)
             .map_err(|e| JsValue::from_str(&format!("player-loaded acknowledgement unavailable: {e:?}")))?;
-        if !bytes.is_empty() {
-            self.send_session_frames(&bytes)?;
+        if bytes.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        if let Transport::Wisp { stream, outbox, .. } = &mut self.transport {
+            outbox.push_player_loaded(bytes)
+                .map_err(|e| JsValue::from_str(&format!("Wisp outbox exceeded its limits: {e:?}")))?;
+            flush_wisp(&self.socket, stream, outbox)
+        } else {
+            self.send_session_frames(&bytes)
+        }
     }
 
     fn send_inventory_swap(&mut self) -> Result<(), JsValue> {
@@ -663,6 +669,13 @@ impl Probe {
         Self::sync_readonly_inventory(&self.window, self.engine.session(), live)?;
         let updates = self.engine.session_mut().take_scene_updates();
         let reset_scene = updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
+        if reset_scene {
+            // Respawn supersedes only readiness still waiting for Wisp credit.
+            // Keep ordinary pending player/control writes and credit intact.
+            if let Transport::Wisp { outbox, .. } = &mut self.transport {
+                outbox.discard_player_loaded();
+            }
+        }
         let reset_entity_visuals = reset_scene && (live.pickup_probe || live.head_yaw_probe);
         {
             let mut display = live.terrain.borrow_mut();
