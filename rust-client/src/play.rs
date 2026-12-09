@@ -5,6 +5,7 @@ use crate::{
     attribute_wire::{self, AttributeError},
     boss_bar_wire::{self, BossBarError},
     command_tree_wire::{self, CommandTreeError},
+    entity_link_wire::{self, EntityLinkWireError},
     entity_metadata_wire::{self, EntityMetadataError},
     entity_wire::{self, EntityWireError},
     equipment_wire::{self, EquipmentError},
@@ -53,6 +54,7 @@ pub enum PlayError {
     BossBar(BossBarError),
     Scoreboard(ScoreboardWireError),
     Team(TeamError),
+    EntityLink(EntityLinkWireError),
     EntityMetadata(EntityMetadataError),
     MotionNotice(EntityWireError),
     Equipment(EquipmentError),
@@ -169,6 +171,8 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             play_startup_wire::discard_startup_metadata(id, payload).map_err(PlayError::StartupMetadata)?,
         system_chat_wire::SYSTEM_CHAT_ID =>
             system_chat_wire::discard_system_chat(payload).map_err(PlayError::SystemChat)?,
+        entity_link_wire::SET_ENTITY_LINK_ID =>
+            entity_link_wire::discard_entity_link(payload).map_err(PlayError::EntityLink)?,
         entity_metadata_wire::SET_ENTITY_DATA_ID =>
             entity_metadata_wire::discard_entity_metadata(payload).map_err(PlayError::EntityMetadata)?,
         gameplay_notice_wire::ANIMATE_ID | gameplay_notice_wire::TAKE_ITEM_ENTITY_ID =>

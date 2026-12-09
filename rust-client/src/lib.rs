@@ -155,6 +155,7 @@ pub mod play_startup_wire;
 pub mod attribute_wire;
 pub mod system_chat_wire;
 
+pub mod entity_link_wire;
 pub mod entity_metadata_wire;
 pub mod equipment_wire;
 
