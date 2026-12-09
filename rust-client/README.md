@@ -327,3 +327,9 @@ it, then uses WebGL2 if setup cannot complete. If WebGPU stops during
 a session, it does not reconnect automatically. Choose Join again
 after the cooldown to use WebGL2. See the
 [renderer verification limits](docs/real-server-validation.md#webgpu-startup-selection-and-webgl2-fallback-in-local-preview).
+
+The fixed Local Craft test has a longer, nonrenewable window after
+it draws a live world. The
+[owned native crafting check](docs/real-server-validation.md#one-owned-native-crafting-table-round-trip)
+verified a single controlled recipe and authoritative pickup. It
+does not establish general crafting or normal upstream close.
