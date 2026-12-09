@@ -427,6 +427,8 @@ pub struct OfflineSession {
     chunk_pacer: Option<ChunkPacer>,
     play_bundle: PlayBundle,
     inventory: ClientInventory,
+    server_hotbar_selection: Option<u8>,
+    server_full_player_menu: bool,
     readonly_inventory: Option<ReadonlyInventory>,
     inventory_swap: InventorySwap,
     fixture_craft: FixtureCraft,
@@ -925,6 +927,12 @@ impl OfflineSession {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn scoped_placement_has_authoritative_hotbar(&self) -> bool {
+        self.server_full_player_menu && self.server_hotbar_selection == Some(0)
+            && self.inventory.selected_slot() == 0
+    }
+
     /// Only the explicitly authorized synthetic crafting preview enables
     /// its one recipe. Standard Java and direct sessions remain disarmed.
     pub fn arm_fixture_craft(&mut self) -> Result<(), SessionError> {
@@ -1334,6 +1342,7 @@ impl OfflineSession {
                     .replace_container(state_id, board)
                     .map_err(SessionError::InventoryState)?;
                 self.fixture_mining.menu_snapshot_seen = slots.len() == 46;
+                self.server_full_player_menu = slots.len() == 46;
             }
             InventoryPacket::Slot {
                 container_id: 0,
@@ -1349,6 +1358,7 @@ impl OfflineSession {
                 self.inventory
                     .select(slot as usize)
                     .map_err(SessionError::InventoryState)?;
+                self.server_hotbar_selection = Some(slot);
             }
             InventoryPacket::PlayerInventory { slot, stack } if (0..=8).contains(&slot) => {
                 self.inventory
@@ -2374,6 +2384,8 @@ impl OfflineSession {
                 // and leave one reset marker for any subsequent new-world packets.
                 self.scene_updates.clear();
                 self.pre_pose_scene_updates.clear();
+                self.server_hotbar_selection = None;
+                self.server_full_player_menu = false;
                 self.scene_updates.push(SceneUpdate::Reset);
                 self.sounds.clear();
 
