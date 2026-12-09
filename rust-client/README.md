@@ -162,6 +162,19 @@ After packaging, run `node tests/direct-step-fixture.mjs slab`. The
 `legacy`, `top`, `cube`, `ceiling` and `unloaded` cases verify that
 neither unsupported obstacles nor missing terrain appear climbable.
 
+### Dry straight oak stair coverage
+
+The strict 26.2 preview recognizes dry straight oak stairs in all four
+facings and both halves. Their two-part shape determines collision and
+targeting. The renderer draws the outside faces with an original oak-colored
+swatch, not Mojang textures. Corner stairs, waterlogged stairs, placement
+and stair-specific auto-step remain outside this slice.
+
+After packaging, run `node tests/direct-oak-stair-fixture.mjs` to check the
+south-facing top and east-facing bottom variants through actual Chromium
+pixels, targets and collision on the local Direct fixture. This does not
+verify real-server compatibility or hardware WebGPU.
+
 ### Reading build-size and startup measurements
 
 Run `node scripts/report-preview-size.mjs` after packaging, or open the Rust CI job summary. The report counts startup files the browser actually needs, not TypeScript declarations or the artifact ZIP. It lists forced WebGL2 and the additional WebGPU-attempt cost separately. Gzip sizes are estimates, not measured network transfer.
