@@ -72,6 +72,12 @@ impl FixtureVertical {
         *self = Self::default();
     }
 
+    /// Grounded standing step-ups are invalid while a jump is queued.
+    /// The collision sweep still verifies loaded support in this frame.
+    pub(crate) fn ready_for_half_step(&self) -> bool {
+        self.on_ground && self.velocity <= 0.0 && !self.jump_pending
+    }
+
     /// Advance a bounded number of 50-ms ticks, discarding excess frame delay.
     /// `loaded` must certify both column residency and the position's dimension
     /// bounds. Unloaded/invalid/overlapping terrain suspends vertical velocity
