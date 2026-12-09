@@ -986,3 +986,29 @@ TCP stream. Browser Leave closed normally only against the adapter;
 normal upstream termination was not asserted. This is one-way native
 movement during overlap, not public authentication, real chat,
 simultaneous bidirectional play, or physical device validation.
+
+## Native Direct world transfers and the ready-world label
+
+The ordinary fixed Local Preview shows a local label only for known
+Overworld, Nether and The End keys, after the accepted current world
+has sent its readiness packet and drawn current terrain. It clears
+the label immediately on a scene reset, even a same-world respawn,
+and on Leave. It doesn't show unfamiliar server keys or infer the
+world from the color of the floor.
+
+On one owned Eaglercraft Direct session, native server instance
+changes moved the browser from Overworld to Nether and back.
+Each visit supplied two verified absolute corrections and one stock
+feet column; the native server received exact confirmations and one
+Player Loaded per visit. The browser rendered both different rock
+and Nether terrain and showed the expected current labels. Held W
+and actual repeat events did not carry into either new epoch; a
+fresh trusted press moved the player on the ground each time.
+Signed keepalives matched before and after. Both worlds and
+inventory stayed unchanged except for the player's legitimate travel.
+
+The native transfer uses stock server instance changes in a test
+world, not vanilla portals or terrain generation. The End label
+was tested in portable Chromium only. Browser Leave was clean to
+the adapter; normal upstream closure and physical devices were
+not asserted.
