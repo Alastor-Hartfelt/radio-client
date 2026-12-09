@@ -9,7 +9,7 @@ use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
-    browser::{self, ActionTarget, FixtureAction, LiveGpuHooks, LiveTerrain},
+    browser::{self, ActionTarget, FixtureAction, LiveFixtureHandle, LiveGpuHooks, LiveTerrain},
     browser_craft::{CraftChoice, CraftPanel, CraftPanelState},
     browser_inventory::{InventorySwapControl, InventorySwapView},
     browser_scoreboard::ScoreboardPanel,
@@ -124,6 +124,7 @@ struct LiveProbe {
     swap_control: Option<InventorySwapControl>,
     craft_control: Option<(CraftPanel, Rc<Cell<CraftPanelState>>)>,
     terrain: Rc<RefCell<LiveTerrain>>,
+    renderer: Option<LiveFixtureHandle>,
     started: bool,
     last_motion: Option<f64>,
     last_motion_ground: Option<bool>,
@@ -170,6 +171,7 @@ impl LiveProbe {
                 scene_stamp: SceneRevisions::default(),
                 correction: None,
             })),
+            renderer: None,
             started: false,
             last_motion: None,
             last_motion_ground: None,
@@ -224,27 +226,8 @@ impl Probe {
             return;
         }
         self.done = true;
-        if let Some(live) = self.live.as_mut() {
-            // Removing the panel also removes its last visible fixture text.
-            live.sidebar_panel.take();
-            {
-                let mut display = live.terrain.borrow_mut();
-                display.connected = false;
-                if let Some(hurt) = display.hurt_flash.as_mut() {
-                    hurt.clear();
-                }
-            }
-            if let Some(control) = &live.swap_control {
-                let _ = control.update(InventorySwapView::Disconnected);
-            }
-            if let Some((panel, view)) = &live.craft_control {
-                view.set(CraftPanelState::Closed);
-                let _ = panel.sync();
-            }
-        }
-        self.engine.session_mut().disconnect_fixture_craft();
-        self.engine.session_mut().disconnect_fixture_sidebar();
-        self.engine.session_mut().discard_combat_observations();
+        // Unhook only this probe's socket and timer before retiring its UI.
+        // Handlers from a later probe are installed on a different socket.
         if let Some(timer) = self.timer.take() {
             self.window.clear_timeout_with_handle(timer);
         }
@@ -252,6 +235,31 @@ impl Probe {
         self.socket.set_onmessage(None);
         self.socket.set_onerror(None);
         self.socket.set_onclose(None);
+        if let Some(live) = self.live.as_mut() {
+            {
+                let mut display = live.terrain.borrow_mut();
+                display.connected = false;
+                if let Some(hurt) = display.hurt_flash.as_mut() {
+                    hurt.clear();
+                }
+            }
+            // No token is recorded for a failed/early start, so closing that
+            // probe cannot stop another probe's active renderer.
+            if let Some(renderer) = live.renderer.take() {
+                renderer.stop();
+            }
+            // Retire only the DOM handles owned by this probe. Their Drop
+            // removes listeners (where present) and detaches the actual nodes.
+            live.sidebar_panel.take();
+            live.swap_control.take();
+            if let Some((panel, view)) = live.craft_control.take() {
+                view.set(CraftPanelState::Closed);
+                let _ = panel.sync();
+            }
+        }
+        self.engine.session_mut().disconnect_fixture_craft();
+        self.engine.session_mut().disconnect_fixture_sidebar();
+        self.engine.session_mut().discard_combat_observations();
         if let Transport::Wisp { stream, .. } = &mut self.transport {
             if stream.state() == WispState::Open {
                 let reason = if result.is_ok() {
@@ -710,7 +718,7 @@ impl Probe {
             let weak = probe.clone();
             let weak_action = probe.clone();
             let weak_selection = probe.clone();
-            browser::start_live_fixture(
+            let renderer = browser::start_live_fixture(
                 live.gpu.take(),
                 live.jump_probe,
                 live.touch_probe,
@@ -742,6 +750,7 @@ impl Probe {
                     }
                 }),
             )?;
+            live.renderer = Some(renderer);
             live.started = true;
             live.correction_revision = revision;
             Self::sync_sidebar(&self.window, self.engine.session(), live)?;
@@ -1335,6 +1344,9 @@ fn start_probe(
         let state = Rc::clone(&probe);
         let open = Closure::wrap(Box::new(move |_: Event| {
             let mut state = state.borrow_mut();
+            if state.done {
+                return;
+            }
             state.opened = true;
             if let Some(bytes) = &initial {
                 if let Err(error) = send_bounded(&state.socket, bytes) {
@@ -1349,6 +1361,9 @@ fn start_probe(
         let weak = Rc::downgrade(&probe);
         let message = Closure::wrap(Box::new(move |event: MessageEvent| {
             let mut state = state.borrow_mut();
+            if state.done {
+                return;
+            }
             match state.receive(event, &weak) {
                 Ok(false) => {}
                 Ok(true) => state.settle(Ok(())),
@@ -1361,6 +1376,9 @@ fn start_probe(
         let state = Rc::clone(&probe);
         let closed = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
             let mut state = state.borrow_mut();
+            if state.done {
+                return;
+            }
             let has_fixture_evidence = state.live.as_ref().is_some_and(|live| {
                 live.started && if live.sidebar_probe {
                     live.sidebar_observed
