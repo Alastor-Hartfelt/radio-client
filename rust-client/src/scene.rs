@@ -1090,6 +1090,25 @@ mod tests {
         assert!(!right.chunks_exact(9).any(|v| v[0] == 0.0 && v[3] == -1.0));
     }
     #[test]
+    fn cave_substrate_swatches_keep_opaque_faces_at_a_column_boundary() {
+        use crate::terrain_view::network_preview_voxel;
+        let mut world = World::default();
+        let materials = [30_355, 30_414, 30_208].map(|raw| network_preview_voxel(raw).unwrap().world_state());
+        for (x, state) in (-1..=1).zip(materials) {
+            world.set_block(x, 0, 0, state);
+        }
+        let left = network_vertices(&world, None, [-1, 0], 0, 1).unwrap();
+        let right = network_vertices(&world, None, [0, 0], 0, 1).unwrap();
+        assert_eq!(left.len(), 5 * 6 * 9);
+        assert_eq!(right.len(), 9 * 6 * 9);
+        assert!(left.chunks_exact(9).all(|v| v[6..9] == [0.27, 0.48, 0.15]));
+        assert_eq!(right.chunks_exact(9).filter(|v| v[6..9] == [0.57, 0.32, 0.14]).count(), 24);
+        assert_eq!(right.chunks_exact(9).filter(|v| v[6..9] == [0.48, 0.36, 0.33]).count(), 30);
+        assert!(!left.chunks_exact(9).any(|v| v[3] == 1.0));
+        assert!(!right.chunks_exact(9).any(|v| v[0] == 0.0 && v[3] == -1.0));
+    }
+
+    #[test]
     fn compact_snow_and_sandstone_families_are_unit_cubes_at_a_column_seam() {
         use crate::terrain_view::network_preview_voxel;
         let mut world = World::default();
