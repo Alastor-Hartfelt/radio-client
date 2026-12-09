@@ -2492,6 +2492,7 @@ fn start_probe(
                     live.door_passage.as_ref().is_some_and(|passage| {
                         let terrain = live.terrain.borrow();
                         passage.crossed
+                            && live.renderer.as_ref().is_some_and(LiveFixtureHandle::is_active)
                             && terrain.door_open_proof == Some(passage.lower)
                             && terrain.door_rendered_open == Some(passage.lower)
                     })
