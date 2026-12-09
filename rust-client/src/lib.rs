@@ -78,3 +78,5 @@ pub mod config_safety;
 pub mod light_cache;
 
 pub mod inventory_wire;
+
+pub mod client_inventory;
