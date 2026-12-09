@@ -1443,6 +1443,13 @@ impl OfflineSession {
         Some(current)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn scoped_stone_mining_hand(&self) -> bool {
+        self.fixture_mining_observed_hand() == Some(MiningHandEvidence {
+            slot: 0, hand: FixtureMiningHand::StonePickaxe, damage: 0,
+        })
+    }
+
     pub(crate) fn fixture_mining_hand(&self) -> Option<FixtureMiningHand> {
         self.fixture_mining_eligible_hand().map(|evidence| evidence.hand)
     }
