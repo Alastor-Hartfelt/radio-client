@@ -176,6 +176,28 @@ test('a remote TCP reset during voluntary drain is not reported as orderly', asy
   assert.equal(reset, true);
 });
 
+test('missing upstream FIN fails voluntary drain and blocks reconnect until the deadline', async t => {
+  const peer = await backend(t, undefined, true);
+  const local = await relay(t, peer);
+  const client = await openStream(t, local);
+  const backendReadEnded = once(peer.arrivals[0], 'end');
+  // With allowHalfOpen the upstream deliberately never ends its write side.
+  const drain = local.waitForIdle();
+  const started = performance.now();
+  client.ws.send(Buffer.from([4, 1, 0, 0, 0, 2]), () => client.ws.close(1000));
+  await deadline(Promise.all([client.close, backendReadEnded]), 'client close and delivered TCP FIN');
+  const competing = connect(t, local.url);
+  await deadline(competing.close, 'reconnect must be rejected during TCP drain');
+  assert.equal(competing.errors.length, 1);
+  assert.equal(peer.arrivals.length, 1, 'no new TCP dial while previous drain is pending');
+  assert.deepEqual(await deadline(drain, 'missing FIN must hit bounded drain deadline'), { orderlyTcp: false });
+  assert.ok(performance.now() - started >= 900, 'must honor the drain window rather than abort immediately');
+  const fresh = await openStream(t, local);
+  assert.equal(peer.arrivals.length, 2, 'failed drain releases the slot for a later independent attempt');
+  fresh.ws.close(1000);
+  await deadline(fresh.close, 'fresh client close');
+});
+
 test('origin, path, and a second active client are rejected before any extra TCP dial', async t => {
   const peer = await backend(t);
   const local = await relay(t, peer);
