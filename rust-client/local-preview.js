@@ -184,12 +184,17 @@ async function prepareWebGpu(current) {
     if (attempt !== current || current.leaveRequested || !isLocalPreview()) return;
     gpu = await makeWebGpuRenderer(candidate, () => new Float32Array(0), () => stopForWebGpuLoss(current));
     if (attempt !== current || current.leaveRequested || !isLocalPreview()) return;
-    if (current.startupGpuLost) return;
+    if (current.startupGpuLost) {
+      preferWebGl = true;
+      return;
+    }
     useCanvas(candidate, "webgpu");
     current.gpu = gpu;
     gpu = undefined;
   } catch {
-    // A failed or timed-out startup has not dialed. Use WebGL2 below once.
+    // Don't keep reopening a rejected provider on each Join. This page will
+    // use WebGL2 until reloaded; a user-canceled probe is not a failure.
+    if (attempt === current && !current.leaveRequested && isLocalPreview()) preferWebGl = true;
   } finally {
     disposeGpu(gpu);
   }
@@ -223,6 +228,7 @@ async function start(current) {
     // A loss callback can land after the helper returned but before this
     // continuation runs. The unused GPU canvas is still replaceable here.
     if (current.gpu && current.startupGpuLost) {
+      preferWebGl = true;
       disposeGpu(current.gpu);
       current.gpu = undefined;
     }
