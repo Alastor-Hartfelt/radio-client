@@ -158,6 +158,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_aim_and_motion_skip_water_but_still_hit_the_solid_behind() {
+        use crate::voxel_collision::{move_horizontal_loaded, move_vertical, VerticalContact, EYE_HEIGHT};
+        let mut world = World::default();
+        world.set_block(0, 1, 0, 86);
+        world.set_block(0, 1, -1, 93);
+        world.set_block(0, 1, -2, 5);
+        world.set_block(0, 0, 0, 5);
+        let hit = target(&world, [0.5, 1.4, 2.5], [0.0, 0.0, -1.0], 5.0).unwrap();
+        assert_eq!((hit.block, hit.face), ([0, 1, -2], Face::South));
+        let motion = move_horizontal_loaded(&world, [0.5, 1.0 + EYE_HEIGHT, 2.5], [0.0, -4.0], |_| true);
+        assert!(motion.horizontal_collision);
+        assert!((motion.eye[2] - -0.7).abs() < 0.002);
+        let vertical = move_vertical(&world, [0.5, 2.0 + EYE_HEIGHT, 0.5], -2.0, |_| true);
+        assert_eq!(vertical.contact, VerticalContact::Floor);
+        assert_eq!(vertical.eye[1], 1.0 + EYE_HEIGHT);
+    }
+
+    #[test]
     fn offset_flower_selects_the_shifted_box_without_blocking_player_movement() {
         use crate::voxel_collision::{move_horizontal_loaded, EYE_HEIGHT};
         let mut world = World::default();

@@ -362,7 +362,14 @@ fn loaded_bounds(
 ) -> Option<(Aabb, HorizontalBlocker)> {
     let pos = [x, y, z];
     if loaded(pos) {
-        match lookup_block_shape(world.block(x, y, z)) {
+        let state = world.block(x, y, z);
+        // The projected World still has five legacy synthetic full-block
+        // tokens. In particular 5 is projected stone, not the raw registry's
+        // polished diorite. A strict raw lookup must not mark it unknown.
+        if (1..=crate::terrain_view::PreviewMaterial::Stone as u32).contains(&state) {
+            return Some((solid_bounds(state, pos)?, HorizontalBlocker::Solid));
+        }
+        match lookup_block_shape(state) {
             ShapeLookup::Empty | ShapeLookup::Water(_) => return None,
             ShapeLookup::Solid(shape) => {
                 return Some((shape.collision_bounds()?.translated(pos.map(f64::from))?, HorizontalBlocker::Solid));
@@ -569,6 +576,16 @@ pub fn move_vertical_stance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_stone_is_physical_collision_not_residency_failure() {
+        let mut world = World::default();
+        world.set_block(0, 1, 0, crate::terrain_view::PreviewMaterial::Stone as u32);
+        let hit = move_horizontal_loaded(&world, [0.5, 1.0 + EYE_HEIGHT, 2.5], [0.0, -3.0], |_| true);
+        assert!(hit.horizontal_collision);
+        assert!(!hit.blocked_by_unknown);
+        assert!((hit.eye[2] - 1.3).abs() < 0.002);
+    }
 
     #[test]
     fn crouch_sweep_enters_low_gap_without_changing_the_motion_anchor() {
