@@ -10,6 +10,9 @@ use crate::{
     play::{Movement, PlayerPosition},
 };
 
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::player_input_wire::PlayerInput;
+
 #[derive(Debug)]
 pub enum DirectPlayError {
     Handshake(HandshakeError),
@@ -188,6 +191,14 @@ impl DirectPlay {
         )
     }
 
+    /// One complete unframed Java message on the local Direct Play route.
+    /// This is a keyboard state, not a pose or movement flag.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn player_input(&self, input: PlayerInput) -> Result<[u8; 2], DirectPlayError> {
+        self.ensure_live_play()?;
+        Ok(input.encode())
+    }
+
     pub fn select_hotbar(&mut self, slot: u8) -> Result<Vec<Vec<u8>>, DirectPlayError> {
         self.ensure_live_play()?;
         Self::raw_replies(
@@ -247,6 +258,22 @@ impl DirectPlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_input_is_unframed_and_only_available_to_live_play() {
+        let state = PlayerInput::from_mask(0x21).unwrap();
+        let mut live = DirectPlay::new_live("Radio").unwrap();
+        assert!(matches!(live.player_input(state), Err(DirectPlayError::WrongPhase)));
+        live.session.phase = Phase::Play;
+        assert_eq!(live.player_input(state).unwrap(), [0x2b, 0x21]);
+        assert_eq!(live.player_input(PlayerInput::default()).unwrap(), [0x2b, 0]);
+        live.finished = true;
+        assert!(matches!(live.player_input(state), Err(DirectPlayError::WrongPhase)));
+        let mut capture = DirectPlay::new("Radio").unwrap();
+        capture.session.phase = Phase::Play;
+        assert!(matches!(capture.player_input(state), Err(DirectPlayError::WrongPhase)));
+    }
+
 
     #[test]
     fn sends_configuration_preferences_but_not_a_vanilla_ack_after_direct_finish() {
