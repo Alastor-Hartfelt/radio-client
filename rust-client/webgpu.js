@@ -36,10 +36,21 @@ const UNIFORM_FLOATS = 20;
 const STRIDE = VERTEX_FLOATS * Float32Array.BYTES_PER_ELEMENT;
 const UNIFORM_BYTES = UNIFORM_FLOATS * Float32Array.BYTES_PER_ELEMENT;
 const DEPTH_FORMAT = 'depth24plus';
+// Keep one small prior depth size for back-and-forth layout changes.
+// Pixel count bounds the spare without assuming depth24plus storage bytes.
+const MAX_SPARE_DEPTH_PIXELS = 65_536;
 const MAX_CANVAS_WIDTH = 2048;
 const MAX_CANVAS_HEIGHT = 1536;
 // Same frame-wide preview budget used by Rust: 65,536 quads with 6 vertices.
 export const MAX_PREVIEW_MESH_BYTES = 65_536 * 6 * STRIDE;
+
+function sameDepthSize(target, width, height) {
+  return target?.width === width && target.height === height;
+}
+
+function smallDepth(target) {
+  return target !== undefined && target.width * target.height <= MAX_SPARE_DEPTH_PIXELS;
+}
 
 function asError(reason) {
   return reason instanceof Error ? reason : new Error(String(reason));
@@ -62,7 +73,7 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
   const gpu = globalThis.navigator?.gpu;
   if (!gpu) throw new Error('WebGPU is unavailable in this browser or context.');
 
-  let device, context, pipeline, uniformBuffer, camera, vertexBuffer, depthTarget;
+  let device, context, pipeline, uniformBuffer, camera, vertexBuffer, depthTarget, spareDepth;
   // The input is a transient caller-owned Float32Array. Stage a bounded
   // copy and retain only bytes successfully sent to this device's buffer.
   const candidateCamera = new Float32Array(UNIFORM_FLOATS);
@@ -83,14 +94,16 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
     const oldContext = context;
     const oldDevice = device;
     const oldDepth = depthTarget?.texture;
+    const oldSpareDepth = spareDepth?.texture;
     const oldVertices = vertexBuffer;
     const oldUniforms = uniformBuffer;
     // Rust can still retain the detached callbacks; do not let them retain
     // GPU references after dispose or device loss.
-    context = device = pipeline = uniformBuffer = camera = vertexBuffer = depthTarget = undefined;
+    context = device = pipeline = uniformBuffer = camera = vertexBuffer = depthTarget = spareDepth = undefined;
     if (oldDevice) cleanup(() => oldDevice.removeEventListener('uncapturederror', onGpuError));
     if (oldContext) cleanup(() => oldContext.unconfigure());
     retire(oldDepth);
+    retire(oldSpareDepth);
     retire(oldVertices);
     retire(oldUniforms);
     retire(oldDevice);
@@ -179,10 +192,12 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
     }
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
+    const drawsGeometry = count > 0;
+    const otherSize = drawsGeometry && !sameDepthSize(depthTarget, width, height);
+    const reusedDepth = otherSize && sameDepthSize(spareDepth, width, height) ? spareDepth : undefined;
     let pendingDepth;
     try {
-      const drawsGeometry = count > 0;
-      if (drawsGeometry && (!depthTarget || depthTarget.width !== width || depthTarget.height !== height)) {
+      if (otherSize && !reusedDepth) {
         const texture = device.createTexture({
           label: 'Radio preview depth',
           size: [width, height],
@@ -216,7 +231,7 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
       };
       if (drawsGeometry) {
         descriptor.depthStencilAttachment = {
-          view: (pendingDepth ?? depthTarget).view,
+          view: (pendingDepth ?? reusedDepth ?? depthTarget).view,
           depthClearValue: 1,
           depthLoadOp: 'clear',
           depthStoreOp: 'discard',
@@ -237,10 +252,19 @@ export async function makeWebGpuRenderer(canvas, getVertices, onRuntimeFailure =
       retire(pendingDepth?.texture);
       throw error;
     }
-    if (pendingDepth || count === 0) {
-      const previous = depthTarget?.texture;
-      depthTarget = pendingDepth; // Empty frames stay clear-only and release stale depth.
-      retire(previous);
+    if (!drawsGeometry) {
+      retire(depthTarget?.texture);
+      retire(spareDepth?.texture);
+      depthTarget = spareDepth = undefined;
+    } else if (pendingDepth || reusedDepth) {
+      // Change ownership only after a successful submit. Only two small
+      // targets may coexist across frames; large sizes always retire prior depth.
+      const previous = depthTarget;
+      const previousSpare = spareDepth;
+      depthTarget = pendingDepth ?? reusedDepth;
+      spareDepth = smallDepth(depthTarget) && smallDepth(previous) ? previous : undefined;
+      if (previousSpare !== depthTarget) retire(previousSpare?.texture);
+      if (previous !== spareDepth) retire(previous?.texture);
     }
   }
 

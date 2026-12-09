@@ -451,3 +451,64 @@ test('camera upload retries after a failed write, not after a later failed submi
   assert.equal(log.passes.at(-1).count, 3);
   renderer.dispose();
 });
+
+test('alternating small viewports reuse exact depth views without skipping frames', async t => {
+  const { canvas, log } = fixture(t);
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(1));
+  renderer.draw(uniforms(), 250, 180);
+  const initialSubmits = log.submitted;
+  const firstView = log.depthViews[0];
+  const secondView = log.depthViews[1];
+  for (let i = 0; i < 32; i++) {
+    const [w, h, expected] = i % 2 === 0 ? [300, 150, firstView] : [250, 180, secondView];
+    renderer.draw(uniforms(), w, h);
+    const descriptor = log.passes.at(-1).options.depthStencilAttachment;
+    assert.equal(descriptor.view, expected, 'use the exact-size view, not only an equal pixel area');
+    assert.equal(descriptor.depthLoadOp, 'clear', 'no stale depth across viewport switches');
+    assert.equal(descriptor.view.depth.destroyed, 0);
+  }
+  assert.equal(log.submitted - initialSubmits, 32);
+  assert.equal(log.depths.length, 2);
+  assert.equal(log.depthViews.length, 2);
+  renderer.dispose();
+  assert.ok(log.depths.every(target => target.destroyed === 1));
+});
+
+test('depth spare is transactional, bounded, and released on empty and loss', async t => {
+  let failSubmit = false;
+  const { canvas, log, lost } = fixture(t, { submitError: () => failSubmit });
+  const renderer = await makeWebGpuRenderer(canvas, () => mesh(1));
+  renderer.draw(uniforms(), 250, 180);
+  const first = log.depths[0];
+  const second = log.depths[1];
+
+  failSubmit = true;
+  assert.throws(() => renderer.draw(uniforms(), 300, 150), /frame submit failure/);
+  assert.equal(log.depths.length, 2, 'retry can still reuse the prior view');
+  assert.equal(first.destroyed, 0);
+  assert.equal(second.destroyed, 0);
+  assert.throws(() => renderer.draw(uniforms(), 220, 180), /frame submit failure/);
+  assert.equal(log.depths[2].destroyed, 1, 'only an uncommitted new allocation is retired');
+  failSubmit = false;
+  renderer.draw(uniforms(), 300, 150);
+  assert.equal(log.depths.length, 3);
+  renderer.draw(uniforms(), 220, 180);
+  assert.equal(second.destroyed, 1, 'third successful size displaces older spare');
+  renderer.draw(uniforms(), 640, 480);
+  assert.ok(log.depths.slice(0, -1).every(target => target.destroyed === 1), 'large active viewport keeps no spare');
+  renderer.draw(uniforms(), 250, 180);
+  assert.equal(log.depths.at(-2).destroyed, 1, 'large previous viewport is not retained');
+
+  renderer.draw(uniforms(), 220, 180);
+  renderer.replaceMesh(mesh(0));
+  renderer.draw(uniforms(), 220, 180);
+  assert.ok(log.depths.every(target => target.destroyed === 1), 'successful clear-only frame releases both');
+  renderer.replaceMesh(mesh(1));
+  renderer.draw(uniforms(), 220, 180);
+  renderer.draw(uniforms(), 250, 180);
+  lost.resolve({ message: 'test loss with active and spare' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(log.depths.every(target => target.destroyed === 1), 'device loss releases both exactly once');
+  renderer.dispose();
+  assert.ok(log.depths.every(target => target.destroyed === 1));
+});
