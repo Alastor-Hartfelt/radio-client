@@ -523,6 +523,16 @@ impl Probe {
         }
     }
 
+    fn send_local_motion_frame(&mut self, bytes: Vec<u8>) -> Result<(), JsValue> {
+        if let Transport::Wisp { stream, outbox, .. } = &mut self.transport {
+            outbox.push_local_movement(bytes)
+                .map_err(|_| JsValue::from_str("could not queue a complete bounded Wisp tick movement"))?;
+            flush_wisp(&self.socket, stream, outbox)
+        } else {
+            self.send_session_frames(&bytes)
+        }
+    }
+
     fn finish_when_writes_drain(&mut self) -> bool {
         if let Transport::Wisp { outbox, .. } = &self.transport {
             if !outbox.is_empty() {
@@ -594,9 +604,10 @@ impl Probe {
         } else {
             None
         };
-        self.send_session_frames(&bytes)?;
+        let sent_or_queued_motion = !bytes.is_empty();
+        self.send_local_motion_frame(bytes)?;
         let mut creative_finished = false;
-        if !bytes.is_empty() {
+        if sent_or_queued_motion {
             if let Some(live) = &mut self.live {
                 if let Some(trial) = live.wisp_creative.as_mut() {
                     let revision = self.engine.session().position_revision();
@@ -1174,10 +1185,12 @@ impl Probe {
             if live.combined_play || live.door_probe {
                 live.system_chat_observed = false;
             }
-            // Respawn supersedes only readiness still waiting for Wisp credit.
-            // Keep ordinary pending player/control writes and credit intact.
+            // Respawn supersedes whole unsent local frames waiting for Wisp
+            // credit. Keep mandatory control writes, any TCP tails and
+            // transport credit intact (including teleport ACK and its echo).
             if let Transport::Wisp { outbox, .. } = &mut self.transport {
                 outbox.discard_player_loaded();
+                outbox.discard_local_movement();
             }
         }
         let reset_entity_visuals = reset_scene && (live.pickup_probe || live.head_yaw_probe);
