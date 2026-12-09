@@ -19,6 +19,7 @@ use crate::{
     browser_system_chat::SystemChatPanel,
     camera::Camera,
     craft_lifetime::{self, CraftLifetime},
+    dirt_lease::{self, Lease as DirtLease, Phase as DirtLeasePhase},
     creative_roundtrip::{self, Click as RoundtripClick, Stage as RoundtripStage},
     direct_observer_policy::DirectObservationProof,
     direct_play::DirectPlay,
@@ -446,6 +447,7 @@ struct Probe {
     direct_observation: Option<DirectObservationProof>,
     direct_preview_leaving: Option<bool>,
     craft_lifetime: Option<CraftLifetime>,
+    dirt_lease: Option<DirtLease>,
     opened: bool,
     done: bool,
     waiting_for_flush: bool,
@@ -571,6 +573,72 @@ impl Probe {
                 let _ = self.reject.call1(&JsValue::UNDEFINED, &error);
             }
         }
+    }
+
+    fn dirt_now(&self) -> f64 {
+        self.window.performance().map_or(f64::NAN, |clock| clock.now())
+    }
+
+    fn check_dirt_deadline(&self) -> Result<(), JsValue> {
+        if self.dirt_lease.as_ref().is_some_and(|lease| !lease.alive(self.dirt_now())) {
+            return Err(JsValue::from_str("Local Survival dirt deadline passed"));
+        }
+        Ok(())
+    }
+
+    fn dirt_expiry(&mut self, owner: &Weak<RefCell<Self>>, phase: DirtLeasePhase, delay: i32)
+        -> Result<(), JsValue>
+    {
+        let owner = owner.clone();
+        let expire = Closure::once_into_js(move || {
+            if let Some(probe) = owner.upgrade() {
+                let mut state = probe.borrow_mut();
+                if !state.done && state.dirt_lease.as_ref().is_some_and(|lease| lease.phase() == phase) {
+                    let failure = if phase == DirtLeasePhase::Leaving {
+                        "Local Survival dirt Leave was not acknowledged"
+                    } else {
+                        "Local Survival dirt observation time limit reached"
+                    };
+                    state.settle(Err(JsValue::from_str(failure)));
+                }
+            }
+        });
+        let timer = self.window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            expire.unchecked_ref(), delay,
+        )?;
+        if let Some(old) = self.timer.replace(timer) {
+            self.window.clear_timeout_with_handle(old);
+        }
+        Ok(())
+    }
+
+    fn begin_dirt_observation(&mut self, owner: &Weak<RefCell<Self>>) -> Result<(), JsValue> {
+        let now = self.dirt_now();
+        if !self.dirt_lease.as_mut().is_some_and(|lease| lease.start_observing(now)) {
+            return Err(JsValue::from_str("Local Survival dirt passage did not fit the setup deadline"));
+        }
+        self.dirt_expiry(owner, DirtLeasePhase::Observing, dirt_lease::OBSERVE_MS)
+    }
+
+    fn leave_dirt(&mut self, owner: &Weak<RefCell<Self>>, event: Event) -> bool {
+        if self.done || !event.is_trusted() || event.type_() != "click"
+            || !self.window.document().and_then(|doc| doc.get_element_by_id("local-leave"))
+                .is_some_and(|button| event.current_target().is_some_and(|target|
+                    js_sys::Object::is(button.as_ref(), target.as_ref())))
+            || self.socket.ready_state() != WebSocket::OPEN
+        {
+            return false;
+        }
+        let now = self.dirt_now();
+        if !self.dirt_lease.as_mut().is_some_and(|lease| lease.begin_leave(now)) {
+            return false;
+        }
+        if let Err(error) = self.dirt_expiry(owner, DirtLeasePhase::Leaving, DIRECT_CLOSE_GRACE_MS)
+            .and_then(|()| self.socket.close_with_code(1000))
+        {
+            self.settle(Err(error));
+        }
+        true
     }
 
     fn direct_draw_mark(&self) -> Option<(u64, f64)> {
@@ -768,7 +836,12 @@ impl Probe {
         force: bool,
         trusted_directional_attempt: bool,
         trusted_preview_jump_motion: bool,
+        owner: &Weak<RefCell<Self>>,
     ) -> Result<(), JsValue> {
+        self.check_dirt_deadline()?;
+        if self.dirt_lease.as_ref().is_some_and(|lease| lease.phase() != DirtLeasePhase::Setup) {
+            return Ok(());
+        }
         if self.direct_observation.as_ref().is_some_and(DirectObservationProof::is_closing)
             || self.direct_preview_leaving.is_some_and(|leaving|
                 leaving || !(trusted_directional_attempt || trusted_preview_jump_motion)) {
@@ -939,6 +1012,7 @@ impl Probe {
                 trial.finished
             } else { false }
         } else { false };
+        let mut dirt_passed = false;
         let stone_finished = if on_ground && trusted_directional_attempt && sent_or_queued_motion {
             if let Some(trial) = self.live.as_mut().and_then(|live| live.survival_stone_trial.as_mut()) {
                 if trial.invalid || !trial.exact_air || trial.phase != ScopedStonePhase::Finished {
@@ -949,11 +1023,7 @@ impl Probe {
                     trial.passed = passage.crossed && passage.from_north == Some(false) && camera.position[2] < 7.76;
                     // A rendered gameplay milestone is not WebSocket closure evidence.
                     if trial.dirt {
-                        if trial.passed {
-                            if let Some(live) = &self.live {
-                                live.terrain.borrow_mut().survival_dirt_stage = Some(crate::scoped_survival_dirt::Stage::GameplayVerified);
-                            }
-                        }
+                        dirt_passed = trial.passed;
                         false
                     } else {
                         trial.passed
@@ -961,6 +1031,12 @@ impl Probe {
                 }
             } else { false }
         } else { false };
+        if dirt_passed {
+            self.begin_dirt_observation(owner)?;
+            if let Some(live) = &self.live {
+                live.terrain.borrow_mut().survival_dirt_stage = Some(crate::scoped_survival_dirt::Stage::GameplayVerified);
+            }
+        }
         if creative_finished || hotbar_finished || stone_finished {
             self.engine.session_mut().finish_play_input()
                 .map_err(|error| JsValue::from_str(&format!("incomplete creative fixture input: {error:?}")))?;
@@ -1300,6 +1376,7 @@ impl Probe {
     }
 
     fn send_scoped_survival_stone(&mut self, hit: Hit, action: DigAction) -> Result<bool, JsValue> {
+        self.check_dirt_deadline()?;
         let session = self.engine.session();
         let revision = session.position_revision();
         let dirt = self.live.as_ref().and_then(|live| live.survival_stone_trial.as_ref()).is_some_and(|trial| trial.dirt);
@@ -1475,7 +1552,10 @@ impl Probe {
     }
 
     fn send_player_loaded(&mut self, proof: PlayerLoadRequest) -> Result<(), JsValue> {
-        if self.done || self.engine.session().player_load_request() != Some(proof) {
+        self.check_dirt_deadline()?;
+        if self.done || self.dirt_lease.as_ref().is_some_and(|lease| lease.phase() != DirtLeasePhase::Setup)
+            || self.engine.session().player_load_request() != Some(proof)
+        {
             return Ok(());
         }
         let bytes = self
@@ -2242,7 +2322,7 @@ impl Probe {
                     if let Some(state) = weak.upgrade() {
                         let mut state = state.borrow_mut();
                         if let Err(e) = state.send_motion(time, camera, collided, grounded, force,
-                            trusted_directional_attempt, trusted_preview_jump_motion) {
+                            trusted_directional_attempt, trusted_preview_jump_motion, &weak) {
                             state.settle(Err(e));
                         }
                     }
@@ -2498,6 +2578,10 @@ impl Probe {
             return Err(JsValue::from_str("login fixture sent data before opening"));
         }
         self.check_extended_craft_lifetime()?;
+        if self.dirt_lease.as_ref().is_some_and(|lease| lease.phase() == DirtLeasePhase::Leaving) {
+            return Ok(false); // No protocol replies once owned Leave begins.
+        }
+        self.check_dirt_deadline()?;
         let source = event
             .data()
             .dyn_into::<ArrayBuffer>()
@@ -2531,9 +2615,15 @@ impl Probe {
                 let Engine::Direct(direct) = &mut self.engine else {
                     return Err(JsValue::from_str("missing direct fixture engine"));
                 };
-                for outgoing in direct.receive(&bytes).map_err(|e| {
+                let replies = direct.receive(&bytes).map_err(|e| {
                     JsValue::from_str(&format!("invalid direct fixture exchange: {e:?}"))
-                })? {
+                })?;
+                if self.dirt_lease.as_ref().is_some_and(|lease| lease.phase() == DirtLeasePhase::Observing)
+                    && !dirt_lease::only_matched_heartbeat(&bytes, &replies)
+                {
+                    return Err(JsValue::from_str("Unexpected write during Local Survival dirt observation"));
+                }
+                for outgoing in replies {
                     send_bounded(&self.socket, &outgoing)?;
                 }
                 let heartbeat_sent = direct.take_play_keep_alive_reply();
@@ -3384,7 +3474,7 @@ pub fn probe_eagler_local_survival_dirt() -> Result<Object, JsValue> {
     }
     let output = Object::new();
     let done = local_direct_live(&url, "RadioFixture", DirectFixtureOptions {
-        survival_dirt: true, mining_probe: true, durability_mining_probe: true, ..Default::default()
+        survival_dirt: true, dirt_operator: Some(output.clone()), mining_probe: true, durability_mining_probe: true, ..Default::default()
     })?;
     Reflect::set(&output, &JsValue::from_str("done"), &done)?;
     Ok(output)
@@ -3398,6 +3488,7 @@ struct DirectFixtureOptions {
     survival_hotbar: bool,
     survival_stone: bool,
     survival_dirt: bool,
+    dirt_operator: Option<Object>,
     gpu: Option<LiveGpuHooks>,
     abort_signal: Option<AbortSignal>,
     inventory_probe: bool,
@@ -3586,6 +3677,7 @@ fn local_direct_live_impl(
         observation,
         options.abort_signal,
         preview,
+        options.dirt_operator,
     )
 }
 
@@ -3655,6 +3747,7 @@ fn local_login_impl(
         observation,
         None,
         None,
+        None,
     )
 }
 
@@ -3674,6 +3767,7 @@ fn start_probe(
     observation: Option<(Object, i32)>,
     abort_signal: Option<AbortSignal>,
     preview: Option<Object>,
+    dirt_operator: Option<Object>,
 ) -> Result<Promise, JsValue> {
     let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
@@ -3683,10 +3777,19 @@ fn start_probe(
         let interactive = live.is_some();
         let craft_lifetime = live.as_ref().filter(|live| live.craft_table_probe)
             .and_then(|_| window.performance().and_then(|clock| CraftLifetime::new(clock.now())));
+        let dirt_lease = if dirt_operator.is_some() {
+            let Some(lease) = window.performance().and_then(|clock| DirtLease::new(clock.now())) else {
+                let _ = reject.call1(&JsValue::UNDEFINED, &JsValue::from_str("Local Survival dirt needs a monotonic clock"));
+                let _ = socket.close();
+                return;
+            };
+            Some(lease)
+        } else { None };
         let observation_minimum_ms = observation.as_ref().map(|(_, ms)| *ms);
         let creative_roundtrip = live.as_ref().is_some_and(|live| live.terrain.borrow().creative_roundtrip.is_some());
         let timeout_ms = observation_minimum_ms.map_or(
             if creative_roundtrip { 60_000 }
+            else if dirt_lease.is_some() { dirt_lease::SETUP_MS }
             else if craft_lifetime.is_some() { craft_lifetime::INITIAL_MS }
             else if interactive { 15_000 } else { DEADLINE_MS },
             |ms| ms + OBSERVATION_JOIN_GRACE_MS,
@@ -3708,6 +3811,7 @@ fn start_probe(
             direct_observation,
             direct_preview_leaving: preview.as_ref().map(|_| false),
             craft_lifetime,
+            dirt_lease,
             opened: false,
             done: false,
             waiting_for_flush: false,
@@ -3774,6 +3878,18 @@ fn start_probe(
             }
         }
 
+        if let Some(output) = dirt_operator.as_ref() {
+            let weak = Rc::downgrade(&probe);
+            let leave = Closure::<dyn FnMut(Event) -> bool>::new(move |event| {
+                weak.upgrade().is_some_and(|probe| probe.try_borrow_mut().is_ok_and(|mut state|
+                    state.leave_dirt(&weak, event)))
+            }).into_js_value();
+            if !matches!(Reflect::set(output, &JsValue::from_str("leave"), &leave), Ok(true)) {
+                probe.borrow_mut().settle(Err(JsValue::from_str("could not mount Survival dirt Leave")));
+                return;
+            }
+        }
+
         let state = Rc::clone(&probe);
         let open = Closure::wrap(Box::new(move |_: Event| {
             let mut state = state.borrow_mut();
@@ -3810,6 +3926,19 @@ fn start_probe(
         let closed = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
             let mut state = state.borrow_mut();
             if state.done {
+                return;
+            }
+            if let Some(lease) = state.dirt_lease.as_ref() {
+                let result = if lease.phase() == DirtLeasePhase::Leaving && event.was_clean() && event.code() == 1000 {
+                    match &mut state.engine {
+                        Engine::Direct(direct) => direct.finish_play_input().map_err(|_|
+                            JsValue::from_str("incomplete Local Survival dirt stream")),
+                        _ => Err(JsValue::from_str("missing Local Survival dirt stream")),
+                    }
+                } else {
+                    Err(JsValue::from_str("Local Survival dirt closed without acknowledged operator Leave"))
+                };
+                state.settle(result);
                 return;
             }
             if let Some(leaving) = state.direct_preview_leaving {
@@ -3937,6 +4066,12 @@ fn start_probe(
             let mut current = state.borrow_mut();
             if current.done {
                 return;
+            }
+            if let Some(lease) = current.dirt_lease.as_ref() {
+                if lease.phase() == DirtLeasePhase::Setup {
+                    current.settle(Err(JsValue::from_str("Local Survival dirt setup and action deadline passed")));
+                }
+                return; // A queued setup callback cannot revoke an earned lease.
             }
             if current.craft_lifetime.is_some() {
                 let epoch = current.craft_epoch(true);

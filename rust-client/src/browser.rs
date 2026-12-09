@@ -2183,7 +2183,11 @@ fn start(
                     && scene.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == scene.motion_epoch)
             });
         let stone_motion_ready = scoped_survival_stone && motion_ready && matches!(&terrain,
-            Some(TerrainPreview::Live { state, .. }) if state.borrow().creative_break_open_drawn);
+            Some(TerrainPreview::Live { state, .. }) if {
+                let world = state.borrow();
+                world.creative_break_open_drawn
+                    && world.survival_dirt_stage != Some(crate::scoped_survival_dirt::Stage::GameplayVerified)
+            });
         let discard_scoped_motion = (scoped_survival_hotbar && (!hotbar_motion_ready || !hotbar_motion_armed))
             || (scoped_survival_stone && !stone_motion_ready);
         hotbar_motion_armed = hotbar_motion_ready;
