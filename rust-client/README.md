@@ -22,6 +22,13 @@ menu-0 swap. The displayed hotbar does not change until a newer authoritative
 full snapshot arrives; a foreign screen disables the action. This is not general
 inventory or crafting compatibility.
 
+A separate direct loopback placement mode adds a cyan target outline only for
+verified supported held blocks and an adjacent, loaded air cell clear of the
+player. A Use Item On request does not change terrain or inventory. Chromium
+checks literal outgoing request and swing, a server-provided block and stack
+update, and a second acknowledgement-only case that leaves the scene unchanged.
+This is not general placement, a public-server confirmation, or block-state parity.
+
 The direct Play probe can also upload and replace its mesh through a WebGPU
 backend, including clearing the canvas when a chunk unloads. Pinned CI checks the
 Rust/Wasm callback handoff, JavaScript device lifecycle with a mock, and startup
