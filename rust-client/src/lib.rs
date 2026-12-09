@@ -13,6 +13,8 @@ mod browser;
 #[cfg(target_arch = "wasm32")]
 mod browser_inventory;
 #[cfg(target_arch = "wasm32")]
+mod browser_readonly_inventory;
+#[cfg(target_arch = "wasm32")]
 mod browser_touch;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod browser_craft;
