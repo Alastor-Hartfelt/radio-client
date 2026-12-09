@@ -160,7 +160,7 @@ function inspectFrame(current) {
   if (inventory) inventory.hidden = false;
   if (touchPanel?.querySelector('[data-mode="readonly-preview"]')) {
     touchPanel.hidden = false;
-    if (controlHint) controlHint.textContent = "Drag on the game to look around, and hold a direction on the touch pad to move. This preview is read-only.";
+    if (controlHint) controlHint.textContent = "Drag on the game to look around, hold a direction on the touch pad to move, or tap Jump. This preview is read-only.";
   } else if (controlHint) {
     controlHint.append(" Hold the left mouse button and drag inside the game to look around.");
     if (globalThis.navigator?.maxTouchPoints === 0 &&
