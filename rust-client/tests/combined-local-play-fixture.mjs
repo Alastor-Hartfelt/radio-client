@@ -9,11 +9,48 @@ import { WebSocketServer } from 'ws';
 import { createDirectInteractivePeer, expectedDirectInteractiveTrace } from './direct-interactive-peer.mjs';
 
 const host = '127.0.0.1';
+const rendererModes = process.argv.slice(2);
+assert.ok(rendererModes.length <= 1 && rendererModes.every(mode =>
+  ['--webgpu', '--webgpu-mock', '--webgpu-rejected'].includes(mode)), 'invalid renderer witness mode');
+const mode = rendererModes[0] ?? 'no-gpu';
+const realGpu = mode === '--webgpu';
+const mockGpu = mode === '--webgpu-mock' || mode === '--webgpu-rejected';
+const mockReject = mode === '--webgpu-rejected';
+const injectedGpuModule = `
+export async function makeWebGpuRenderer(_canvas, initialMesh, reportFailure) {
+  const hooks = globalThis.localGpuFixture;
+  ++hooks.attempts;
+  const initial = initialMesh();
+  if (!(initial instanceof Float32Array) || initial.length !== 0)
+    throw new Error('invalid local WebGPU bootstrap mesh');
+  await new Promise((resolve, reject) => {
+    hooks.releaseBoot = () => hooks.reject ? reject(new Error('fixture startup rejection')) : resolve();
+  });
+  let retired = false;
+  hooks.lose = () => reportFailure('fixture renderer lost');
+  return {
+    replaceMesh(mesh) {
+      if (retired || !(mesh instanceof Float32Array) || mesh.length % 27 !== 0 ||
+          !mesh.every(Number.isFinite)) throw new Error('invalid combined triangle upload');
+      hooks.vertices = Math.max(hooks.vertices, mesh.length);
+    },
+    draw(uniforms, width, height) {
+      if (retired || !(uniforms instanceof Float32Array) || uniforms.length !== 20 ||
+          !uniforms.every(Number.isFinite) || width < 1 || height < 1) throw new Error('invalid combined draw');
+      ++hooks.draws;
+    },
+    dispose() {
+      if (!retired) ++hooks.disposals;
+      retired = true;
+    },
+  };
+}`;
 const html = '/local-play.html';
 const socketPath = '/local-direct-play';
 const mime = new Map([
   [html, 'text/html'],
   ['/local-play.js', 'text/javascript'],
+  ['/webgpu.js', 'text/javascript'],
   ['/pkg/radio_rust_web.js', 'text/javascript'],
   ['/pkg/radio_rust_web_bg.wasm', 'application/wasm'],
 ]);
@@ -43,7 +80,8 @@ site.on('upgrade', (request, socket, head) => {
 relay.on('connection', socket => {
   const peer = createDirectInteractivePeer({ send: bytes => socket.send(bytes) });
   const raw = [];
-  sessions.push({ peer, socket, raw });
+  const entry = { peer, socket, raw, transportClosed: false, expectedLoss: false };
+  sessions.push(entry);
   socket.on('error', error => failures.push(error.message));
   socket.on('message', (bytes, binary) => {
     try {
@@ -53,6 +91,8 @@ relay.on('connection', socket => {
     } catch (error) { failures.push(error.message); socket.close(1002, 'unexpected combined fixture packet'); }
   });
   socket.once('close', (code, reason) => {
+    entry.transportClosed = true;
+    if (entry.expectedLoss) return;
     try { peer.observeClose(code, reason); }
     catch (error) { failures.push(error.message); }
   });
@@ -86,9 +126,25 @@ const endpoint = origin.replace(/^http:/, 'ws:') + socketPath;
 let browser;
 try {
   browser = await chromium.launch({
-    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist',
+      ...(realGpu ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader'] : [])],
   });
   const context = await browser.newContext({ viewport: { width: 1060, height: 850 } });
+  if (!realGpu) await context.addInitScript(({ mockGpu, mockReject }) => {
+    Object.defineProperty(navigator, 'gpu', { value: mockGpu ? Object.freeze({}) : undefined });
+    if (mockGpu) globalThis.localGpuFixture = {
+      attempts: 0, draws: 0, vertices: 0, disposals: 0, reject: mockReject,
+    };
+  }, { mockGpu, mockReject });
+  if (realGpu) await context.addInitScript(() => {
+    if (!globalThis.GPUAdapter) return;
+    const native = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function(...args) {
+      const device = await native.apply(this, args);
+      globalThis.localFixtureRealDevice = device;
+      return device;
+    };
+  });
   const sockets = [];
   const blockedHost = origin.replace('127.0.0.1', 'localhost');
   // Never allow an unstable route or externally influenced URL to dial, even
@@ -100,6 +156,8 @@ try {
   });
   await context.route('**/*', route => {
     const url = new URL(route.request().url());
+    if (mockGpu && url.origin === origin && url.pathname === '/webgpu.js')
+      return route.fulfill({ contentType: 'text/javascript', body: injectedGpuModule });
     if ((url.origin === origin && mime.has(url.pathname)) ||
       (url.origin === blockedHost && [html, '/local-play.js'].includes(url.pathname))) return route.continue();
     failures.push('unexpected non-fixture resource');
@@ -122,8 +180,37 @@ try {
     assert.deepEqual(sockets, []);
     await blocked.close();
   }
+  let gpuRenderable = false;
+  if (realGpu) {
+    // Driver availability requires the actual helper pipeline and actual queue
+    // submission, not just requestAdapter()/requestDevice() succeeding.
+    const preflight = await context.newPage();
+    await preflight.goto(origin + html + '?gpu-calibration');
+    const facts = await preflight.evaluate(async () => {
+      let failure = '';
+      let renderer;
+      try {
+        const { makeWebGpuRenderer } = await import('/webgpu.js');
+        const canvas = document.createElement('canvas');
+        renderer = await makeWebGpuRenderer(canvas, () => new Float32Array(), reason => { failure = reason; });
+        const mesh = new Float32Array([
+          -1, -1, 1, 0, 1, 0, 1, 0, 0, 1, -1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0, 1,
+        ]);
+        renderer.replaceMesh(mesh);
+        renderer.draw(new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, .5, 0]), 240, 160);
+        await globalThis.localFixtureRealDevice.queue.onSubmittedWorkDone();
+        return { renderable: !failure, reason: failure };
+      } catch (error) { return { renderable: false, reason: String(error) }; }
+      finally { renderer?.dispose(); }
+    });
+    gpuRenderable = facts.renderable;
+    console.log('Actual Chromium WebGPU pipeline/submission:', facts);
+    await preflight.close();
+    assert.deepEqual(sockets, [], 'GPU calibration must not dial');
+  }
   const beforeCanonical = canonicalDocuments;
-
+  const gpuRequestsBeforeJoin = requests.filter(url => url === '/webgpu.js').length;
+  const expectsGpu = (realGpu && gpuRenderable) || (mockGpu && !mockReject);
   const page = await context.newPage();
   page.on('pageerror', error => failures.push(error.message));
   await page.goto(origin + html);
@@ -143,13 +230,31 @@ try {
   assert.equal(requests.some(resource => resource.startsWith('/pkg/')), false, 'no WASM download before a trusted Join');
   assert.deepEqual(sockets, [], 'no socket before a trusted Join');
 
-  async function begin(index) {
+  async function begin(index, renderer) {
+    const old = page.locator('#game');
+    await old.evaluate(element => { globalThis.previousCombinedCanvas = element; });
     await join.click();
+    if (index === 0 && mockGpu) {
+      await until(async () => await state.getAttribute('data-state') === 'connecting' &&
+        await page.evaluate(() => typeof localGpuFixture.releaseBoot === 'function'),
+      'trusted join did not enter controlled GPU startup');
+      assert.deepEqual(sockets, [], 'GPU preflight must settle before the first socket dial');
+      assert.equal(await canvas.evaluate(element => originalCombinedCanvas === element), true,
+        'pending detached preflight cannot claim the live canvas');
+      await page.evaluate(() => localGpuFixture.releaseBoot());
+    }
     await until(async () => sessions[index]?.peer.keepAliveReplies === 1 &&
       await state.getAttribute('data-state') === 'active' &&
       await canvas.getAttribute('data-fixture-render-active') === 'true', 'trusted Join did not reach continuous Play');
     assert.equal(await join.isDisabled(), true);
-    assert.equal(await canvas.evaluate(element => originalCombinedCanvas === element), true);
+    assert.equal(await state.getAttribute('data-renderer'), renderer);
+    if (renderer === 'webgl2') assert.equal(await state.getAttribute('data-renderer-fallback'), 'true');
+    const same = await canvas.evaluate(element => previousCombinedCanvas === element);
+    assert.equal(same, !expectsGpu, 'GPU attach or explicit retry after GPU loss requires a separate canvas');
+    if (mode === 'no-gpu') {
+      assert.equal(await canvas.evaluate(element => originalCombinedCanvas === element), true);
+      assert.equal(requests.includes('/webgpu.js'), false, 'no GPU helper fetched on unavailable navigator.gpu');
+    }
     const entry = sessions[index];
     assert.deepEqual(entry.peer.trace, expectedDirectInteractiveTrace(), 'exact Radio v5/776 handshake and spawn echo');
     assert.equal(entry.peer.chunkAcks, 1);
@@ -198,16 +303,50 @@ try {
     assert.equal(await canvas.getAttribute('data-fixture-render-active'), 'false');
   }
 
-  const profiles = [
-    { chat: true, inventory: true, move: true, complete: true },
+  async function loseRenderer(entry) {
+    entry.expectedLoss = true;
+    const count = sockets.length;
+    await page.evaluate(real => {
+      if (real) return localFixtureRealDevice.destroy();
+      return localGpuFixture.lose();
+    }, realGpu);
+    await until(async () => entry.transportClosed && await state.getAttribute('data-state') === 'error' &&
+      await join.isEnabled() && await canvas.getAttribute('data-fixture-render-active') === 'false', 'renderer loss did not abort the owning local socket');
+    const ticked = await page.evaluate(() => new Promise(resolve => {
+      let frame;
+      let remaining = 8;
+      const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 2500);
+      const tick = () => {
+        if (--remaining === 0) { clearTimeout(timer); resolve(true); }
+        else frame = requestAnimationFrame(tick);
+      };
+      frame = requestAnimationFrame(tick);
+    }));
+    assert.ok(ticked);
+    assert.equal(sockets.length, count, 'device loss must not auto-dial another socket');
+    assert.equal(await readonly.count(), 0);
+    assert.equal(await action.count(), 0);
+    assert.equal(await page.locator('#fixture-system-chat').count(), 0);
+    await join.evaluate(button => button.click());
+    assert.equal(sockets.length, count, 'script-triggered recovery cannot dial');
+    if (mockGpu) assert.deepEqual(await page.evaluate(() => [localGpuFixture.attempts, localGpuFixture.disposals]), [1, 1]);
+  }
+
+  const full = { chat: true, inventory: true, move: true, complete: true };
+  const profiles = mode === 'no-gpu' ? [
+    full,
     { chat: true, inventory: false, move: true, complete: false },
     { chat: false, inventory: true, move: true, complete: false },
     { chat: true, inventory: true, move: false, complete: false },
-    { chat: true, inventory: true, move: true, complete: true },
-  ];
+    full,
+  ] : expectsGpu ? [{ ...full, loss: true }, full] : [full];
   for (const [index, profile] of profiles.entries()) {
-    const entry = await begin(index);
-    if (index === 0 || index === profiles.length - 1) await visibleTerrain();
+    const renderer = index === 0 && expectsGpu ? 'webgpu' : 'webgl2';
+    const entry = await begin(index, renderer);
+    if (mockGpu && renderer === 'webgpu') {
+      await until(() => page.evaluate(() => localGpuFixture.draws > 0 && localGpuFixture.vertices > 0),
+        'combined GPU hooks did not receive real Rust triangles and draw');
+    } else if (index === 0 || index === profiles.length - 1) await visibleTerrain();
     const line = `Fresh local ${index + 1}: <b>literal</b>`;
     const bar = `Current overlay ${index + 1}`;
     if (profile.chat) {
@@ -252,12 +391,18 @@ try {
     } else {
       assert.equal(entry.peer.movement.some(pose => Math.abs(pose.z - 12) > 0.01), false);
     }
-    await finish(entry, profile.complete);
+    if (profile.loss) await loseRenderer(entry);
+    else await finish(entry, profile.complete);
   }
-  assert.deepEqual(sockets, Array(5).fill(endpoint), 'all joins used only the fixed same-origin socket');
+  if (mockReject) assert.equal(await page.evaluate(() => localGpuFixture.attempts), 1);
+  if (mockGpu && !mockReject) assert.equal(await page.evaluate(() => localGpuFixture.attempts), 1,
+    'explicit retry after loss must bypass the GPU bootstrap');
+  if (realGpu) assert.ok(requests.filter(url => url === '/webgpu.js').length > gpuRequestsBeforeJoin,
+    'production helper was genuinely attempted after the trusted join');
+  assert.deepEqual(sockets, Array(profiles.length).fill(endpoint), 'each trusted Join opened exactly one fixed same-origin socket');
   assert.equal(canonicalDocuments - beforeCanonical, 1, 'every reconnect reused the same document');
   assert.deepEqual(failures, []);
-  console.log('Packaged local-play page requires trusted Join and all three live proofs, with read-only panes and clean same-canvas rejoin.');
+  console.log(`Packaged local play ${mode}: trusted one-socket Join, preserved live proofs and cleanup${expectsGpu ? ', loss without redial and trusted WebGL2 retry' : ''}.`);
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
