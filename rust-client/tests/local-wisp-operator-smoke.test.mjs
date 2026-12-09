@@ -138,7 +138,7 @@ function playDisconnect(kind, mode) {
 }
 
 async function liveSyntheticTcp(t, {
-  closeEarly = false, soak = false, disconnect = null,
+  closeEarly = false, soak = false, disconnect = null, withholdFin = false,
   modes = ['/compression-mixed', '/compression-mixed'], splitLogin = false, dimension,
 } = {}) {
   const connections = [];
@@ -148,7 +148,7 @@ async function liveSyntheticTcp(t, {
   const body = Buffer.alloc(9);
   body[0] = 0x2c;
   body.writeBigInt64BE(-0x4312ab1098765432n, 1);
-  const peerServer = createServer(socket => {
+  const peerServer = createServer({ allowHalfOpen: withholdFin }, socket => {
     if (socket.remoteAddress !== '127.0.0.1' || connections.length >= 2) return socket.destroy();
     socket.setNoDelay(true);
     let total = 0;
@@ -170,10 +170,16 @@ async function liveSyntheticTcp(t, {
       loginTimers.push(setTimeout(() => write(bytes), part * 35));
     }, 'radio-fixture.invalid', true, true, true, undefined, dimension);
     let sawFin = false;
-    socket.once('end', () => { sawFin = true; });
+    socket.once('end', () => {
+      sawFin = true;
+      if (withholdFin) clearInterval(interval);
+    });
     const closed = new Promise(resolve => socket.once('close', hadError => resolve({ hadError, sawFin })));
     const soakConnection = soak && connections.length === 0;
-    connections.push({ socket, peer, closed, get heartbeats() { return heartbeats; }, get loginParts() { return loginParts; } });
+    connections.push({
+      socket, peer, closed, get sawFin() { return sawFin; },
+      get heartbeats() { return heartbeats; }, get loginParts() { return loginParts; },
+    });
     const interval = setInterval(() => {
       if (peer.trace.at(-1) !== 'play-spawn-position') return;
       ++heartbeats;
@@ -321,6 +327,24 @@ test('explicit read-only wall probe confirms y=1 footing and blocking on both st
       assert.deepEqual(peer.selections, []);
       assert.equal(peer.swung + peer.entityAttacks + peer.entitySwings, 0, 'no mutation packets');
     }
+    assert.deepEqual(errors, []);
+  });
+
+test('packaged operator reports missing peer FIN as teardown failure, never a successful reconnect',
+  { skip: !packaged, timeout: 12_000 }, async t => {
+    const { port, connections, errors } = await liveSyntheticTcp(t, { withholdFin: true });
+    const report = await runOperatorSmoke({
+      backendPort: port, authorized: true, mode: 'observe', syntheticObservationMs: 1600,
+    });
+    assert.equal(report.ok, false, JSON.stringify(report));
+    assert.equal(report.stage, 'observe-teardown');
+    assert.equal(report.reason, 'local TCP relay did not observe an orderly FIN in both directions');
+    assert.deepEqual(report.observations, []);
+    assert.equal(connections.length, 1, 'failed drain must not start a second session');
+    const { peer, sawFin, socket } = connections[0];
+    assert.equal(sawFin, true, 'synthetic backend did receive client-side FIN');
+    assert.equal(socket.writableEnded, false, 'synthetic backend intentionally never replied with FIN');
+    assert.ok(peer.movement.length >= 2 && peer.playPongs >= 2, 'only drain should fail after actual Play');
     assert.deepEqual(errors, []);
   });
 
