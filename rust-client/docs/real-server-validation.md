@@ -98,6 +98,15 @@ network drop. The synthetic Direct fixture uses an absolute correction and
 distinct chunk layouts; the native tests cover stock layout decoding. Neither
 path tests portals, vanilla load completion, or actual server agreement.
 
+On an authorized disposable 26.2 server, distinguish chunk-batch receipt
+from client readiness. For the normal compiled-terrain path, check that the
+server observes one empty Player Loaded (`0x2c`) only once the player’s
+section in the new world has been compiled. Then test fresh movement on
+the same connection. In a log, record only whether the acknowledgement
+occurred, whether it was early or repeated, and whether the server accepted
+the later movement. Do not assume passing the synthetic Java and Direct
+fixtures proves real-server acceptance or vanilla fallback behavior.
+
 ## Terrain scope
 
 The strict preview recognizes dry and moist farmland states 5319–5326 and
