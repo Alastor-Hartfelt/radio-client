@@ -14,8 +14,14 @@ impl Input {
         }
     }
     pub fn movement(&self)->[f32;2] {
-        let x=self.right as i32-self.left as i32;
-        let z=self.forward as i32-self.back as i32;
+        self.movement_with_touch([0.0;2])
+    }
+    /// Merge axis intents, not speeds: holding W and Forward is still one
+    /// Forward press, and diagonals have the same maximum speed.
+    pub fn movement_with_touch(&self, touch:[f32;2])->[f32;2] {
+        let [side,forward]=touch.map(|axis|if axis.is_finite(){axis}else{0.0});
+        let x=(self.right || side>0.0) as i32-(self.left || side<0.0) as i32;
+        let z=(self.forward || forward>0.0) as i32-(self.back || forward<0.0) as i32;
         let length=((x*x+z*z) as f32).sqrt().max(1.0);
         [x as f32/length,z as f32/length]
     }
@@ -28,6 +34,15 @@ impl Input {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn soft_and_physical_controls_combine_without_double_speed() {
+        let mut i=Input::default();
+        i.key("KeyW",true);
+        assert_eq!(i.movement_with_touch([0.0,1.0]),[0.0,1.0]);
+        assert_eq!(i.movement_with_touch([0.0,-1.0]),[0.0,0.0]);
+        let [x,z]=i.movement_with_touch([1.0,0.0]);
+        assert!((x*x+z*z-1.0).abs()<0.00001);
+        assert_eq!(i.movement_with_touch([f32::NAN,0.0]),[0.0,1.0]);
+    }
     #[test] fn diagonal_and_focus_loss(){
         let mut i=Input::default();
         i.key("KeyW",true);i.key("KeyD",true);
