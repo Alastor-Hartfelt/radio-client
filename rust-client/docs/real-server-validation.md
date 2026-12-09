@@ -80,6 +80,18 @@ the authorized real-world checks below.
 
 
 
+## Integrated local Direct preview
+
+The standalone `local-play.html` accepts a trusted Join click only on
+its exact `http://127.0.0.1:<port>/local-play.html` harness address, with a
+fixed same-origin WebSocket path. The page never accepts an alternative
+server or authenticates an account. The test demands actual browser
+terrain pixels and movement, literal server text, and a verified read-only
+hotbar before a clean close counts as completed. It tests omission of each
+piece separately and confirms the same canvas can join again without stale
+panels or controls. This remains an independently authored synthetic peer,
+not the actual-server and gameplay check below.
+
 ## Separate transport smoke from playability
 
 Start with a configuration or first-column smoke test through the selected transport. A successful configuration proves only that the offline login and configuration exchange completed. The first-column probe closes once it can render one recognized world column; moving afterward is local and does not prove the server accepted movement. The ordinary interactive fixture has a short timeout. The separate observer can verify a longer route and reconnect, but its no-item-action scope cannot establish the full playability check below.
