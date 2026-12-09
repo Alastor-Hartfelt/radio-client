@@ -174,6 +174,8 @@ pub mod player_info_wire;
 mod preview_dimension;
 mod preview_player_presence;
 mod preview_vitals;
+#[cfg(any(target_arch = "wasm32", test))]
+mod scoped_survival_dirt;
 pub mod player_input_wire;
 pub mod recipe_sync_wire;
 
