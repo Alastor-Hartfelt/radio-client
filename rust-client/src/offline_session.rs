@@ -2336,4 +2336,26 @@ mod tests {
         assert_eq!(state.step(&input), Err(SessionError::WrongPhase));
         assert_eq!(state.phase, Phase::Stopped);
     }
+
+    #[test]
+    fn item_and_animation_notices_do_not_remove_or_change_entities() {
+        let mut state = swap_fixture_session();
+        let generation = spawn_combat_peer(&mut state, 42);
+        let snapshot = *state.entities().get(42).unwrap();
+        let revision = state.entity_revision();
+        let status = state.status_snapshot();
+        state.take_scene_updates();
+
+        let swing: &[u8] = &[0x02, 42, 0];
+        let take: &[u8] = &[0x7c, 42, 23, 3];
+        for body in [swing, take] {
+            let wire = state.encode_body(body).unwrap();
+            assert!(state.step(&wire).unwrap().send.is_empty());
+            assert_eq!(state.entities().generation(42), Some(generation));
+            assert_eq!(*state.entities().get(42).unwrap(), snapshot);
+            assert_eq!(state.entity_revision(), revision);
+            assert_eq!(state.status_snapshot(), status);
+            assert!(state.take_scene_updates().is_empty());
+        }
+    }
 }
