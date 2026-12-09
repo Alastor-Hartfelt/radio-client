@@ -95,3 +95,5 @@ pub mod entity_mesh;
 pub mod entity_wire;
 
 pub mod play_bundle;
+
+pub mod player_status;
