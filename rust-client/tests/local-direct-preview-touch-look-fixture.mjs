@@ -174,8 +174,10 @@ try {
     assert.equal(await page.locator('#status').getAttribute('data-renderer'), 'webgl2');
     assert.ok(Number(await canvas.getAttribute('data-vertices')) > 0);
     await active('#game[data-touch-look-enabled=true][data-touch-look-active=false]');
-    assert.equal(await panel.locator('button').count(), 4);
-    assert.equal(await panel.locator('[id*=jump], [id*=use], [id*=attack]').count(), 0);
+    assert.equal(await panel.locator('button').count(), 5);
+    assert.equal(await panel.locator('.fixture-dpad button').count(), 4);
+    assert.equal(await panel.getByRole('button', {name:'Jump', exact:true}).count(), 1);
+    assert.equal(await panel.locator('[id*=use], [id*=attack]').count(), 0);
     await canvas.focus();
     await active('#game[data-grounded=true]', 2500);
     const peer = sessions[expected - 1].peer;

@@ -267,8 +267,9 @@ try {
   };
   const panel = page.locator('#fixture-touch-controls[data-mode="readonly-preview"]');
   if (touchMode) {
-    assert.equal(await panel.locator('button').count(), 4);
-    assert.deepEqual(await panel.locator('button').allTextContents(), ['▲', '▼', '◀', '▶']);
+    assert.equal(await panel.locator('button').count(), 5);
+    assert.deepEqual(await panel.locator('.fixture-dpad button').allTextContents(), ['▲', '▼', '◀', '▶']);
+    assert.equal(await panel.getByRole('button', {name:'Jump', exact:true}).count(), 1);
     assert.match(await page.locator('#local-preview-controls').innerText(), /touch pad/);
     const forward = panel.getByRole('button', { name: 'Hold to move forward' });
     for (const control of await panel.getByRole('button').all()) {
