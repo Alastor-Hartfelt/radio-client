@@ -125,10 +125,15 @@ custom formatting, or links, and scoreboard packets send no replies.
 The fixture sorts by descending score, then a deterministic owner comparison,
 hides internal owners, and caps visible rows at fifteen. Objective deletion,
 specific and all-objective score removal, sidebar clearing, and disconnect
-have separate lifecycles. The Chromium regression verifies immediate detach
-and then a fresh page and connection; the fixture does not support a second
-render loop in the same document. This is not exact vanilla rendering or a
-check on any live scoreboard.
+have separate lifecycles. A second regression joins again in the same page
+and canvas after both a clean close and abrupt transport loss. The old input
+listeners and frame scheduling stop, the last draw can remain visible, and
+the next fixture starts with no inherited input or sidebar. Standalone demo
+and capture-only terrain keep their existing lifetime. The same-document
+test is synthetic Direct WebGL2, not hardware WebGPU or a live-server check.
+
+Validated animation and item-take notices are accepted through Play without
+predicting damage, causing an animation, or removing entities or items.
 
 ## Evidence to collect
 
