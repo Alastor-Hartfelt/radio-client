@@ -1271,7 +1271,7 @@ impl OfflineSession {
         let event = play::decode_clientbound_packet(packet.id, &packet.payload)
             .map_err(SessionError::Play)?;
         match event {
-            PlayPacket::IgnoredServerLinks | PlayPacket::IgnoredStartupMetadata
+            PlayPacket::IgnoredServerLinks | PlayPacket::IgnoredMetadata
                 if self.phase == Phase::Play =>
             {
                 Ok(Vec::new())

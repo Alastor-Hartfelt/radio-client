@@ -3,11 +3,14 @@
 //! These are packet fields only, not movement simulation or server interoperability.
 use crate::{
     attribute_wire::{self, AttributeError},
+    boss_bar_wire::{self, BossBarError},
     command_tree_wire::{self, CommandTreeError},
     entity_metadata_wire::{self, EntityMetadataError},
     equipment_wire::{self, EquipmentError},
     play_startup_wire::{self, PlayStartupError},
     system_chat_wire::{self, SystemChatError},
+    scoreboard_wire::{self, ScoreboardWireError},
+    teams_wire::{self, TeamError},
     framing::MAX_PACKET_BYTES,
     player_info_wire::{self, PlayerInfoError},
     recipe_sync_wire::{self, RecipeSyncError},
@@ -42,6 +45,9 @@ pub enum PlayError {
     TrailingBytes,
     ServerLinks(ServerLinksError),
     CommandTree(CommandTreeError),
+    BossBar(BossBarError),
+    Scoreboard(ScoreboardWireError),
+    Team(TeamError),
     EntityMetadata(EntityMetadataError),
     Equipment(EquipmentError),
     Attributes(AttributeError),
@@ -57,7 +63,7 @@ pub enum PlayPacket<'a> {
     Position(PlayerPosition),
     Respawn(Respawn<'a>),
     IgnoredServerLinks,
-    IgnoredStartupMetadata,
+    IgnoredMetadata,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -157,6 +163,13 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
             entity_metadata_wire::discard_entity_metadata(payload).map_err(PlayError::EntityMetadata)?,
         equipment_wire::PLAY_SET_EQUIPMENT_ID =>
             equipment_wire::validate_set_equipment(payload).map_err(PlayError::Equipment)?,
+        boss_bar_wire::CLIENTBOUND_PLAY =>
+            boss_bar_wire::discard_boss_bar(payload).map_err(PlayError::BossBar)?,
+        scoreboard_wire::SET_OBJECTIVE_ID | scoreboard_wire::SET_DISPLAY_OBJECTIVE_ID
+        | scoreboard_wire::SET_SCORE_ID | scoreboard_wire::RESET_SCORE_ID =>
+            scoreboard_wire::discard_scoreboard(id, payload).map_err(PlayError::Scoreboard)?,
+        teams_wire::PLAY_SET_TEAM_ID =>
+            teams_wire::validate_set_team(payload).map_err(PlayError::Team)?,
         command_tree_wire::CLIENTBOUND_COMMANDS =>
             command_tree_wire::validate_commands(payload).map_err(PlayError::CommandTree)?,
         player_info_wire::PLAY_PLAYER_INFO_UPDATE_ID =>
@@ -168,7 +181,7 @@ pub fn decode_clientbound_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'
         _ => return decode_player_packet(id, payload),
     }
     // Receipt only: don't transfer the payload into session storage or any UI.
-    Ok(PlayPacket::IgnoredStartupMetadata)
+    Ok(PlayPacket::IgnoredMetadata)
 }
 
 fn decode_player_packet(id: i32, payload: &[u8]) -> Result<PlayPacket<'_>, PlayError> {

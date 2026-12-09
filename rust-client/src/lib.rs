@@ -148,3 +148,7 @@ pub mod system_chat_wire;
 
 pub mod entity_metadata_wire;
 pub mod equipment_wire;
+
+pub mod boss_bar_wire;
+pub mod scoreboard_wire;
+pub mod teams_wire;
