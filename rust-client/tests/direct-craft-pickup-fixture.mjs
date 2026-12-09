@@ -125,13 +125,33 @@ try {
     return route.abort();
   });
   await page.goto(origin);
-  await page.evaluate(async ({ url, username }) => {
+  const preDial = await page.evaluate(async ({ url, username }) => {
     const wasm = await import('/pkg/radio_rust_web.js');
     await wasm.default();
     if (typeof wasm.probe_eagler_local_craft_pickup !== 'function') throw new Error('craft pickup fixture export unavailable');
+    const NativeWebSocket = window.WebSocket;
+    let dials = 0;
+    const receipt = [];
+    // No rejected request may start a dial; the test also prevents one even
+    // if a guard regresses. The synthetic address below is never contacted.
+    window.WebSocket = new Proxy(NativeWebSocket, {
+      construct() { ++dials; throw new Error('unexpected fixture dial attempt'); },
+    });
+    try {
+      for (const [target, profile] of [[url, 'NotRadio'], ['ws://192.0.2.1:9', username]]) {
+        try {
+          await wasm.probe_eagler_local_craft_pickup(target, profile);
+          receipt.push('unexpected success');
+        } catch (error) { receipt.push(String(error)); }
+      }
+    } finally { window.WebSocket = NativeWebSocket; }
     globalThis.craftPickupDone = wasm.probe_eagler_local_craft_pickup(url, username)
       .then(ok => ({ ok }), error => ({ error: String(error) }));
+    return { dials, receipt };
   }, { url: origin.replace(/^http:/, 'ws:') + path, username: directInteractiveUsername });
+  assert.deepEqual(preDial, { dials: 0, receipt: [
+    'craft pickup fixture requires the Radio profile', 'direct fixture requires ws://127.0.0.1:<port>',
+  ] });
   const canvas = page.locator('#game');
   const panel = page.locator('#fixture-craft');
   const fillButton = page.locator('#fixture-craft-request');
