@@ -26,3 +26,5 @@ pub mod framing;
 
 #[cfg(target_arch = "wasm32")]
 mod login_web;
+
+pub mod registry_catalog;

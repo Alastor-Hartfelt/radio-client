@@ -1,11 +1,12 @@
 //! A synthetic Java 26.2 Login → Configuration exchange.
 //! Implements the compression boundary, but not encryption, authentication,
-//! Eagler transport, registry setup, or actual Play.
+//! Eagler transport, registry installation, or actual Play.
 use crate::{
     configuration::{self, ConfigurationError, ConfigurationPacket},
     framing::{FrameCodec, FrameError, Packet},
     login::{self, ClientboundLogin, LoginError, WireUuid},
     protocol::{decode_uncompressed_frame, decode_varint, encode_login_handshake, StatusError},
+    registry_catalog::{CatalogError, RegistryCatalog},
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub enum SessionError {
     Login(LoginError),
     Configuration(ConfigurationError),
     Framing(FrameError),
+    Catalog(CatalogError),
     WrongPhase,
     RepeatedCompression,
     EncryptionRequired,
@@ -44,9 +46,15 @@ pub struct OfflineSession {
     pub phase: Phase,
     framing: FrameCodec,
     compression_negotiated: bool,
+    catalog: RegistryCatalog,
 }
 
 impl OfflineSession {
+    /// Ordered identifiers received in this exchange, not installed game data.
+    pub fn catalog(&self) -> &RegistryCatalog {
+        &self.catalog
+    }
+
     pub fn begin(
         &mut self,
         host: &str,
@@ -138,8 +146,16 @@ impl OfflineSession {
             ConfigurationPacket::KnownPacks(_) => {
                 self.encode_reply(&configuration::encode_empty_pack_selection())
             }
-            // Packet structure is validated above; installation for Play is a separate step.
-            ConfigurationPacket::RegistryData(_) | ConfigurationPacket::EnabledFeatures(_) => {
+            ConfigurationPacket::RegistryData(data) => {
+                self.catalog
+                    .record_registry(data)
+                    .map_err(SessionError::Catalog)?;
+                Ok(Vec::new())
+            }
+            ConfigurationPacket::EnabledFeatures(features) => {
+                self.catalog
+                    .record_features(features)
+                    .map_err(SessionError::Catalog)?;
                 Ok(Vec::new())
             }
             ConfigurationPacket::Finish => {
@@ -198,6 +214,25 @@ mod tests {
             login.as_slice()
         );
         state
+    }
+
+    #[test]
+    fn stores_registry_wire_order_and_rejects_duplicate_catalog_packets() {
+        let mut state = begin();
+        state.step(&login_finished()).unwrap();
+        let registry = b"testz a
+ ";
+        let frame = FrameCodec::new().encode(7, &registry[1..]).unwrap();
+        assert!(state.step(&frame).unwrap().send.is_empty());
+        let data = state.catalog().registry("minecraft:test").unwrap();
+        assert_eq!(data.entries[0].id, "minecraft:z");
+        assert_eq!(data.entries[1].id, "minecraft:a");
+        assert!(!data.entries[0].data_present && data.entries[1].data_present);
+        let flags = FrameCodec::new().encode(0x0c, b"vanilla").unwrap();
+        assert!(state.step(&flags).unwrap().send.is_empty());
+        assert_eq!(state.catalog().features().unwrap(), &["minecraft:vanilla"]);
+        assert!(matches!(state.step(&frame), Err(SessionError::Catalog(_))));
+        assert_eq!(state.phase, Phase::Stopped);
     }
 
     #[test]
