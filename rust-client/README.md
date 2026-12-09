@@ -205,6 +205,21 @@ Try `node tests/direct-durability-mining-fixture.mjs` after packaging; add
 route writes no inventory changes, predicts no drops, and does not establish
 survival mining parity on a real server.
 
+### Cave terrain and repeated lighting checks
+
+Strict 26.2 terrain recognizes ordinary moss block, rooted dirt, and
+dripstone block as opaque cubes. The full-height synthetic cave check proves
+their distinct original swatches, solid collision, and movement after a
+server-confirmed opening. Pointed dripstone and mud still require different
+shape handling. This is not full lush-cave or dripstone-biome coverage.
+
+An identical validated light receipt advances the session's receipt
+revision without forcing a mesh upload. In a four-column Chromium fixture,
+a repeat previously uploaded 470,016 bytes. The fixed path has no upload or
+pixel change for six repeats; a real light change still updates the affected
+column and framebuffer. These are measured fixture bytes, not a device FPS
+or memory benchmark.
+
 ### Reading build-size and startup measurements
 
 Run `node scripts/report-preview-size.mjs` after packaging, or open the Rust CI job summary. The report counts startup files the browser actually needs, not TypeScript declarations or the artifact ZIP. It lists forced WebGL2 and the additional WebGPU-attempt cost separately. Gzip sizes are estimates, not measured network transfer.
