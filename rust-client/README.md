@@ -126,6 +126,13 @@ focus does not replay the held press. The browser never removes blocks or
 changes inventory without a server update. This does not implement full
 survival mining, enchantments, durability, drops, or touch controls.
 
+The opt-in local Direct system chat and action bar show bounded printable
+ASCII literal messages and literal child text. They keep the latest eight
+chat lines and one replaceable bar, retire with the connection, and send no
+chat or acknowledgements. Unsupported styles, interactive metadata,
+translations, and signed player chat do not display. The ordinary preview
+still only validates and discards these packets.
+
 ## References and license boundaries
 
 - [Incari’s Rust browser architecture](https://github.com/incari-client/incari-client/blob/main/rust/README.md) and [pinned versions](https://github.com/incari-client/incari-client/blob/main/incari.properties): useful for shared modules and backend structure, but targets 26.3. [Incari’s license](https://github.com/incari-client/incari-client/blob/main/LICENSE) is GPL; its [Minecraft exception](https://github.com/incari-client/incari-client/blob/main/LICENSE-EXCEPTION.txt) is not an asset redistribution grant. No source copied.
