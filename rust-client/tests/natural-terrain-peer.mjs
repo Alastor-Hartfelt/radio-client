@@ -9,6 +9,7 @@ export const oreTerrainPath = '/ore-terrain';
 export const netherTerrainPath = '/nether-terrain';
 export const masonryTerrainPath = '/masonry-terrain';
 export const woodTerrainPath = '/wood-terrain';
+export const glassTerrainPath = '/glass-terrain';
 export const naturalTerrainUsername = directInteractiveUsername;
 export const naturalCamera = Object.freeze({ position: Object.freeze([8.5, 1, 12.5]), yaw: 180, pitch: 0 });
 // Air, grass, sand, gravel, clay, diorite. Original registry IDs, not renderer colors.
@@ -17,6 +18,8 @@ const orePalette = [0, 9, 131, 132, 5307, 5308];
 const netherPalette = [0, 9, 6997, 6999, 7001, 32069];
 const masonryPalette = [0, 9, 14, 3368, 7754, 13480];
 const woodPalette = [0, 9, 18, 151, 222, 25];
+// Four verified frame colors plus a solid red-orange red-sandstone witness.
+const glassPalette = [0, 9, 7_112, 7_109, 562, 27_161, 13_249];
 
 function varint(value) {
   const bytes = [];
@@ -28,7 +31,7 @@ function varint(value) {
 }
 
 export function fixtureNaturalColumn(kind = "natural") {
-  const palette = { natural: naturalPalette, ore: orePalette, nether: netherPalette, masonry: masonryPalette, wood: woodPalette }[kind];
+  const palette = { natural: naturalPalette, ore: orePalette, nether: netherPalette, masonry: masonryPalette, wood: woodPalette, glass: glassPalette }[kind];
   assert.ok(palette, "unknown terrain fixture palette");
   const longs = Buffer.alloc(2048);
   let occupied = 0;
@@ -36,7 +39,9 @@ export function fixtureNaturalColumn(kind = "natural") {
     for (let z = 0; z < 16; z++) {
       let word = 0n;
       for (let x = 0; x < 16; x++) {
-        const index = y === 0 ? 1 : y <= 3 && z === 7 && x >= 4 && x < 12 ? 2 + ((x - 4) >> 1) : 0;
+        const index = y === 0 ? 1
+          : kind === 'glass' && x === 8 && y === 2 && z === 6 ? 6
+          : y <= 3 && z === 7 && x >= 4 && x < 12 ? 2 + ((x - 4) >> 1) : 0;
         if (index) ++occupied;
         word |= BigInt(index) << BigInt(x * 4);
       }
@@ -58,15 +63,37 @@ function removeCenter() {
   return body; // Block Update to Air [8,2,7].
 }
 
-function removeRemaining() {
-  // Section Block Update for origin section, two state-0 changes at x/z/y offsets.
-  return Buffer.concat([Buffer.from([0x54]), Buffer.alloc(8), varint(2), varint(0x871), varint(0x873)]);
+function removeRemaining(withWitness = false) {
+  // One authoritative section update; include the backdrop witness only for glass.
+  const cells = withWitness ? [0x871, 0x873, 0x862] : [0x871, 0x873];
+  return Buffer.concat([Buffer.from([0x54]), Buffer.alloc(8), varint(cells.length), ...cells.map(varint)]);
 }
 
 export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
   let stage = 'wall';
+  const hits = [];
   const peer = createDirectInteractivePeer({
     send, column: () => fixtureNaturalColumn(kind),
+    onPlayMessage: kind === 'glass' ? message => {
+      if (message[0] === 0x3f) {
+        assert.deepEqual(message, Buffer.from([0x3f, 0]), 'one right-click main-hand swing');
+        return true;
+      }
+      if (message[0] !== 0x42) return false;
+      const expectedZ = stage === 'wall' ? 7 : 6;
+      assert.equal(message.length, 26);
+      assert.equal(message[1], 0);
+      assert.equal(message.readBigUInt64BE(2), (8n << 38n) | (BigInt(expectedZ) << 12n) | 2n);
+      assert.equal(message[10], 3, 'a South face must be selected through the frame center');
+      assert.ok(Math.abs(message.readFloatBE(11) - 0.5) < 0.001);
+      assert.ok(Math.abs(message.readFloatBE(15) - 0.62) < 0.001);
+      assert.equal(message.readFloatBE(19), 1);
+      const sequence = hits.length + 1;
+      assert.equal(message[25], sequence);
+      hits.push(expectedZ);
+      send(Buffer.from([0x04, sequence]));
+      return true;
+    } : null,
     validateMovement({ x, y, z, onGround, collided }) {
       const passage = stage === 'passage';
       return onGround && Math.abs(x - 8.5) < 0.01 && Math.abs(y - 1) < 0.01 &&
@@ -74,6 +101,7 @@ export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
     },
   });
   return Object.assign(peer, {
+    hits,
     clearCenter() {
       assert.ok(peer.complete && peer.chunkAcks === 1 && stage === 'wall');
       peer.sendPlay(removeCenter());
@@ -81,7 +109,7 @@ export function createNaturalTerrainPeer({ send, kind = 'natural' }) {
     },
     clearPassage() {
       assert.equal(stage, 'hole');
-      peer.sendPlay(removeRemaining());
+      peer.sendPlay(removeRemaining(kind === 'glass'));
       stage = 'passage';
     },
   });
@@ -127,6 +155,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const band = packet.readBigUInt64BE(storage + (2 * 16 + 7) * 8);
       assert.deepEqual([4, 6, 8, 10].map(x => Number((band >> BigInt(4*x)) & 15n)), [2, 3, 4, 5]);
     }
+  });
+
+  test('glass fixtures use exact framed cube IDs, one solid witness and one final update', () => {
+    const packet = fixtureNaturalColumn('glass');
+    const at = packet.length - 7 - 2 - 2048;
+    const expected = Buffer.from('0009c837c537b20499d401c167', 'hex');
+    assert.deepEqual(packet.subarray(at - expected.length, at), expected);
+    assert.equal(packet.readUInt16BE(at - expected.length - 6), 281);
+    const witness = packet.readBigUInt64BE(at + (2 * 16 + 6) * 8);
+    assert.equal((witness >> 32n) & 15n, 6n);
+    assert.deepEqual(removeRemaining(true), Buffer.from('54000000000000000003f110f310e210', 'hex'));
   });
 
 }
