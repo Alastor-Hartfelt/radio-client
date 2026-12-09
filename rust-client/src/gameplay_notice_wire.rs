@@ -2,12 +2,33 @@
 //! IDs and layout: pinned mc26-data v0.262.2 packets.json and packet_schema.json.
 //! Animation action constants independently checked in ClientboundAnimatePacket
 //! from Mojang's 26.2 client artifact (SHA-1 2dc72797acbc1b63fc16a11c4ac393605f453754).
-//! No animation, damage, pickup confirmation, inventory, or entity updates.
+//! No damage, pickup confirmation, inventory, or authoritative entity updates.
 
 use crate::protocol::{decode_varint, DecodeError};
 
 pub const ANIMATE_ID: i32 = 0x02;
 pub const TAKE_ITEM_ENTITY_ID: i32 = 0x7c;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TakeItem {
+    pub item: i32,
+    pub collector: i32,
+    pub amount: i32,
+}
+
+pub(crate) fn decode_take_item(mut body: &[u8]) -> Result<TakeItem, GameplayNoticeError> {
+    use GameplayNoticeError::*;
+    let item = entity_id(&mut body)?;
+    let collector = entity_id(&mut body)?;
+    let amount = varint(&mut body)?;
+    if amount < 0 {
+        return Err(InvalidAmount);
+    }
+    if !body.is_empty() {
+        return Err(TrailingBytes);
+    }
+    Ok(TakeItem { item, collector, amount })
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum GameplayNoticeError {
@@ -35,16 +56,7 @@ pub fn discard_gameplay_notice(id: i32, mut body: &[u8]) -> Result<(), GameplayN
             }
             body = rest;
         }
-        TAKE_ITEM_ENTITY_ID => {
-            entity_id(&mut body)?;
-            entity_id(&mut body)?; // Collector may be any living entity.
-                                   // The wire uses one signed 32-bit VarInt, and we don't allocate or
-                                   // consume anything based on its value. Reject negatives, but don't
-                                   // infer a stack-count limit or inventory mutation from this field.
-            if varint(&mut body)? < 0 {
-                return Err(InvalidAmount);
-            }
-        }
+        TAKE_ITEM_ENTITY_ID => return decode_take_item(body).map(|_| ()),
         _ => return Err(UnsupportedPacket),
     }
     if body.is_empty() {
@@ -54,11 +66,12 @@ pub fn discard_gameplay_notice(id: i32, mut body: &[u8]) -> Result<(), GameplayN
     }
 }
 
-fn entity_id(body: &mut &[u8]) -> Result<(), GameplayNoticeError> {
-    if varint(body)? < 0 {
+fn entity_id(body: &mut &[u8]) -> Result<i32, GameplayNoticeError> {
+    let value = varint(body)?;
+    if value < 0 {
         return Err(GameplayNoticeError::InvalidEntity);
     }
-    Ok(())
+    Ok(value)
 }
 
 fn varint(body: &mut &[u8]) -> Result<i32, GameplayNoticeError> {

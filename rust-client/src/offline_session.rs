@@ -14,6 +14,9 @@ use crate::{
     entity_cache::{EntityCache, EntityCacheError, EntitySnapshot},
     entity_combat_wire::{self, CombatPacket, CombatWireError},
     entity_interaction::{self, EntityInteractionError},
+    entity_hurt_visual::EntityLifetime,
+    entity_visual::PickupNotice,
+    gameplay_notice_wire::{self, TAKE_ITEM_ENTITY_ID},
     entity_registry::is_valid_entity_type_id,
     entity_wire::{self, EntityPacket, EntityWireError},
     fixture_craft::{
@@ -214,6 +217,8 @@ pub struct OfflineSession {
     inventory_swap: InventorySwap,
     fixture_craft: FixtureCraft,
     fixture_sidebar: Option<FixtureSidebar>,
+    fixture_pickup: bool,
+    pickup_notice: Option<PickupNotice>,
     fixture_menu_unsafe: bool,
     player_status: StatusSnapshot,
     sounds: Vec<SoundCue>,
@@ -225,6 +230,43 @@ pub struct OfflineSession {
 }
 
 impl OfflineSession {
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_pickup(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh || self.fixture_pickup {
+            return Err(SessionError::WrongPhase);
+        }
+        self.fixture_pickup = true;
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn take_fixture_pickup(&mut self) -> Option<PickupNotice> {
+        self.pickup_notice.take()
+    }
+
+    pub(crate) fn disconnect_fixture_pickup(&mut self) {
+        self.fixture_pickup = false;
+        self.pickup_notice = None;
+    }
+
+    fn observe_fixture_pickup(&mut self, payload: &[u8]) -> Result<(), SessionError> {
+        let take = gameplay_notice_wire::decode_take_item(payload)
+            .map_err(|error| SessionError::Play(PlayError::GameplayNotice(error)))?;
+        if take.amount == 0 || take.item == take.collector || self.pickup_notice.is_some() {
+            return Ok(());
+        }
+        let Some(item) = self.entities.generation(take.item) else { return Ok(()) };
+        let Some(collector) = self.entities.generation(take.collector) else { return Ok(()) };
+        if self.entities.get(take.item).is_none_or(|item| item.kind != crate::entity_registry::ITEM) {
+            return Ok(());
+        }
+        self.pickup_notice = Some(PickupNotice {
+            item: EntityLifetime { id: take.item, generation: item },
+            collector: EntityLifetime { id: take.collector, generation: collector },
+        });
+        Ok(())
+    }
+
     /// Only the explicitly opted-in synthetic Direct probe calls this while
     /// fresh. Other transports continue to validate and discard receipts.
     #[cfg(any(target_arch = "wasm32", test))]
@@ -737,6 +779,7 @@ impl OfflineSession {
         let mut bytes = encode_login_handshake(host, port).map_err(SessionError::Handshake)?;
         bytes.extend(login::encode_login_start(name, uuid).map_err(SessionError::Login)?);
         self.disconnect_fixture_sidebar();
+        self.disconnect_fixture_pickup();
         self.phase = Phase::Login;
         Ok(bytes)
     }
@@ -756,6 +799,7 @@ impl OfflineSession {
             self.phase = Phase::Stopped;
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
+            self.disconnect_fixture_pickup();
         }
         result
     }
@@ -802,6 +846,7 @@ impl OfflineSession {
             self.phase = Phase::Stopped;
             self.discard_combat_observations();
             self.disconnect_fixture_sidebar();
+            self.disconnect_fixture_pickup();
         }
         result
     }
@@ -838,6 +883,7 @@ impl OfflineSession {
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
         self.discard_combat_observations();
         self.disconnect_fixture_sidebar();
+        self.disconnect_fixture_pickup();
         self.play_bundle
             .finish_stream()
             .map_err(SessionError::PlayBundle)
@@ -1086,6 +1132,10 @@ impl OfflineSession {
 
     fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
         match packet.id {
+            TAKE_ITEM_ENTITY_ID if self.phase == Phase::Play && self.fixture_pickup => {
+                self.observe_fixture_pickup(&packet.payload)?;
+                return Ok(Vec::new());
+            }
             scoreboard_wire::SET_OBJECTIVE_ID
             | scoreboard_wire::SET_DISPLAY_OBJECTIVE_ID
             | scoreboard_wire::SET_SCORE_ID
@@ -1337,6 +1387,7 @@ impl OfflineSession {
             }
             PlayPacket::Login(login) if self.phase == Phase::AwaitingPlayLogin => {
                 self.reset_fixture_sidebar();
+                self.pickup_notice = None;
                 let layout = self
                     .dimension_layout(login.spawn.dimension_type)
                     .ok_or(SessionError::UnknownDimension(login.spawn.dimension_type))?;
@@ -1352,6 +1403,7 @@ impl OfflineSession {
             }
             PlayPacket::Respawn(respawn) if self.phase == Phase::Play => {
                 self.reset_fixture_sidebar();
+                self.pickup_notice = None;
                 self.disable_fixture_inventory_swaps();
                 let layout = self
                     .dimension_layout(respawn.spawn.dimension_type)
@@ -2257,6 +2309,49 @@ mod tests {
             assert!(state.take_scene_updates().is_empty());
             assert!(state.take_combat_observations().is_empty());
         }
+    }
+
+    #[test]
+    fn direct_pickup_notice_is_bounded_and_never_mutates_item_or_inventory() {
+        fn direct(s: &mut OfflineSession, id: i32, payload: &[u8]) -> Result<Vec<u8>, SessionError> {
+            s.step_direct_packet(Packet { id, payload: payload.to_vec() })
+        }
+        let mut session = OfflineSession::default();
+        session.arm_fixture_pickup().unwrap();
+        assert_eq!(session.arm_fixture_pickup(), Err(SessionError::WrongPhase));
+        session.begin_direct_configuration().unwrap();
+        let dimension = b"\x18minecraft:dimension_type\x01\x05local\x01\x0a\x03\x00\x05min_y\xff\xff\xff\xc0\x03\x00\x06height\x00\x00\x01\x80\x01\x00\x0chas_skylight\x01\x00";
+        direct(&mut session, 7, dimension).unwrap();
+        direct(&mut session, 3, &[]).unwrap();
+        session.enter_play().unwrap();
+        let login = b"\x00\x00\x00\x17\x00\x01\x13minecraft:overworld\x14\x08\x06\x00\x01\x00\x00\x13minecraft:overworld\x00\x00\x00\x00\x00\x00\x00\x2a\x01\xff\x00\x01\x00\x00\x3f\x00\x00";
+        direct(&mut session, play::CLIENTBOUND_LOGIN, login).unwrap();
+        let item = EntitySnapshot { id: 42, kind: crate::entity_registry::ITEM, position: [1.0, 2.0, 3.0], yaw: 0.0, pitch: 0.0, on_ground: false };
+        let pig = EntitySnapshot { id: 43, kind: crate::entity_registry::PIG, ..item };
+        session.entities.insert(item).unwrap();
+        session.entities.insert(pig).unwrap();
+        let hotbar = session.hotbar();
+        let revision = session.entity_revision();
+        for payload in [[42, 99, 1], [42, 42, 1], [42, 43, 0], [43, 42, 1]] {
+            assert!(direct(&mut session, TAKE_ITEM_ENTITY_ID, &payload).unwrap().is_empty());
+            assert!(session.take_fixture_pickup().is_none());
+        }
+
+        for _ in 0..32 {
+            assert!(direct(&mut session, TAKE_ITEM_ENTITY_ID, &[42, 43, 3]).unwrap().is_empty());
+        }
+        let notice = session.take_fixture_pickup().unwrap();
+        assert_eq!(notice.item.generation, session.entities.generation(42).unwrap());
+        assert_eq!(notice.collector.generation, session.entities.generation(43).unwrap());
+        assert!(session.take_fixture_pickup().is_none());
+        assert_eq!(*session.entities.get(42).unwrap(), item);
+        assert_eq!(session.entity_revision(), revision);
+        assert_eq!(session.hotbar(), hotbar);
+
+        direct(&mut session, TAKE_ITEM_ENTITY_ID, &[42, 43, 1]).unwrap();
+        assert!(direct(&mut session, TAKE_ITEM_ENTITY_ID, &[42, 43, 1, 0]).is_err());
+        assert_eq!(session.phase, Phase::Stopped);
+        assert!(session.take_fixture_pickup().is_none());
     }
 
     #[test]

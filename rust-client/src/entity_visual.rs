@@ -4,6 +4,30 @@ use std::collections::BTreeMap;
 
 use crate::entity_cache::{EntityCache, EntitySnapshot, MAX_TRACKED_ENTITIES, POSITION_LIMIT};
 
+use crate::{
+    entity_hurt_visual::EntityLifetime,
+    entity_registry::{entity_type, EntityKind, ITEM},
+};
+
+const PICKUP_MS: f64 = 300.0;
+const PICKUP_COOLDOWN_MS: f64 = 600.0;
+const PICKUP_RADIUS: f64 = 8.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PickupNotice {
+    pub item: EntityLifetime,
+    pub collector: EntityLifetime,
+}
+
+#[derive(Debug)]
+struct Pickup {
+    notice: PickupNotice,
+    since: f64,
+    from: [f64; 3],
+    target: [f64; 3],
+    authority: [f64; 3],
+}
+
 pub const INTERPOLATION_MS: f64 = 100.0;
 pub const SNAP_DISTANCE: f64 = 8.0;
 
@@ -60,6 +84,8 @@ impl Track {
 pub struct EntityVisual {
     tracks: BTreeMap<i32, Track>,
     last_ms: Option<f64>,
+    pickup: Option<Pickup>,
+    last_pickup_ms: Option<f64>,
 }
 
 impl EntityVisual {
@@ -67,6 +93,8 @@ impl EntityVisual {
     pub fn reset(&mut self) {
         self.tracks.clear();
         self.last_ms = None;
+        self.pickup = None;
+        self.last_pickup_ms = None;
     }
 
     /// Treat this as the complete set of current authoritative entities.
@@ -99,6 +127,7 @@ impl EntityVisual {
             let mode = if snap(snapshot.id) { UpdateMode::Snap } else { UpdateMode::Interpolate };
             self.apply(*snapshot, generation, now_ms, mode);
         }
+        self.invalidate_pickup();
         self.last_ms = Some(now_ms);
         Ok(())
     }
@@ -118,6 +147,7 @@ impl EntityVisual {
             return Err(EntityVisualError::Full);
         }
         self.apply(snapshot, generation, now_ms, mode);
+        self.invalidate_pickup();
         self.last_ms = Some(now_ms);
         Ok(())
     }
@@ -128,7 +158,70 @@ impl EntityVisual {
             return Err(EntityVisualError::InvalidSnapshot);
         }
         self.last_ms = Some(now_ms);
-        Ok(self.tracks.remove(&id).is_some())
+        let removed = self.tracks.remove(&id).is_some();
+        self.invalidate_pickup();
+        Ok(removed)
+    }
+
+    /// Start one bounded presentation-only effect using authoritative lifetime
+    /// tokens from packet receipt. This never rewrites the entity tracks.
+    pub(crate) fn observe_pickup(
+        &mut self,
+        notice: PickupNotice,
+        now_ms: f64,
+    ) -> Result<bool, EntityVisualError> {
+        self.check_time(now_ms)?;
+        self.invalidate_pickup();
+        if self.pickup.is_some()
+            || self.last_pickup_ms.is_some_and(|last| now_ms - last < PICKUP_COOLDOWN_MS)
+            || notice.item.id == notice.collector.id
+        {
+            return Ok(false);
+        }
+        let Some(item) = self.pickup_track(notice.item) else { return Ok(false) };
+        let Some(collector) = self.pickup_track(notice.collector) else { return Ok(false) };
+        let source = item.target.position;
+        let mut target = collector.target.position;
+        let Some(collector_kind @ (EntityKind::Player | EntityKind::Pig | EntityKind::Cow)) =
+            entity_type(collector.target.kind)
+        else { return Ok(false) };
+        if item.target.kind != ITEM || separation_squared(source, target) > PICKUP_RADIUS * PICKUP_RADIUS {
+            return Ok(false);
+        }
+        let Some(dimensions) = collector_kind.default_dimensions() else { return Ok(false) };
+        target[1] += f64::from(dimensions.height) * 0.5;
+        let from = self.tracks.get_mut(&notice.item.id)
+            .ok_or(EntityVisualError::InvalidGeneration)?
+            .sample(now_ms).position;
+        if target.iter().any(|p| p.abs() > POSITION_LIMIT)
+            || separation_squared(from, target) > PICKUP_RADIUS * PICKUP_RADIUS
+        {
+            return Ok(false);
+        }
+        self.pickup = Some(Pickup { notice, since: now_ms, from, target, authority: source });
+        self.last_ms = Some(now_ms);
+        self.last_pickup_ms = Some(now_ms);
+        Ok(true)
+    }
+
+    pub(crate) fn active_pickup(&self) -> Option<i32> {
+        self.pickup.as_ref().map(|pickup| pickup.notice.item.id)
+    }
+
+    fn pickup_track(&self, life: EntityLifetime) -> Option<&Track> {
+        self.tracks.get(&life.id).filter(|track| track.generation == life.generation)
+    }
+
+    fn invalidate_pickup(&mut self) {
+        if self.pickup.as_ref().is_some_and(|p| {
+            self.pickup_track(p.notice.item).is_none_or(|t| t.target.kind != ITEM || t.target.position != p.authority)
+                || self.pickup_track(p.notice.collector).is_none_or(|t| {
+                    !matches!(entity_type(t.target.kind), Some(EntityKind::Player | EntityKind::Pig | EntityKind::Cow))
+                        || separation_squared(t.target.position, p.target) > PICKUP_RADIUS * PICKUP_RADIUS
+                })
+        }) {
+            self.pickup = None;
+        }
     }
 
     /// Stable ID order, with the new target's identity/ground flag even while
@@ -136,13 +229,29 @@ impl EntityVisual {
     pub fn sample(&mut self, now_ms: f64) -> Result<Vec<EntitySnapshot>, EntityVisualError> {
         self.check_time(now_ms)?;
         self.last_ms = Some(now_ms);
-        Ok(self.tracks.values_mut().map(|track| track.sample(now_ms)).collect())
+        self.invalidate_pickup();
+        if self.pickup.as_ref().is_some_and(|p| now_ms - p.since >= PICKUP_MS) {
+            // The server still owns the item. Without explicit removal, the
+            // terminal frame restores its authoritative/smoothed pose.
+            self.pickup = None;
+        }
+        Ok(self.tracks.values_mut().map(|track| {
+            let mut visual = track.sample(now_ms);
+            if let Some(pickup) = self.pickup.as_ref().filter(|p| p.notice.item.id == visual.id) {
+                let ratio = ((now_ms - pickup.since) / PICKUP_MS).clamp(0.0, 1.0);
+                visual.position = std::array::from_fn(|i| {
+                    pickup.from[i] + (pickup.target[i] - pickup.from[i]) * ratio
+                });
+            }
+            visual
+        }).collect())
     }
 
     /// True until the final interpolated sample has emitted the exact target.
     /// In particular, a long frame still triggers one terminal render.
     pub fn is_animating(&self, now_ms: f64) -> bool {
-        self.check_time(now_ms).is_ok() && self.tracks.values().any(|track| track.start.is_some())
+        self.check_time(now_ms).is_ok()
+            && (self.pickup.is_some() || self.tracks.values().any(|track| track.start.is_some()))
     }
 
     fn check_time(&self, now_ms: f64) -> Result<(), EntityVisualError> {
@@ -212,6 +321,76 @@ mod tests {
 
     fn entity(id: i32, x: f64, yaw: f32, pitch: f32) -> EntitySnapshot {
         EntitySnapshot { id, kind: 10, position: [x, 1.0, 2.0], yaw, pitch, on_ground: true }
+    }
+
+    fn pickup_scene() -> (EntityCache, EntityVisual, PickupNotice) {
+        use crate::entity_registry::PIG;
+        let mut cache = EntityCache::new();
+        cache.insert(EntitySnapshot { kind: ITEM, ..entity(42, 1.0, 0.0, 0.0) }).unwrap();
+        cache.insert(EntitySnapshot { kind: PIG, ..entity(43, 5.0, 0.0, 0.0) }).unwrap();
+        let notice = PickupNotice {
+            item: EntityLifetime { id: 42, generation: cache.generation(42).unwrap() },
+            collector: EntityLifetime { id: 43, generation: cache.generation(43).unwrap() },
+        };
+        let mut visual = EntityVisual::default();
+        visual.sync_authoritative(&cache, 0.0).unwrap();
+        (cache, visual, notice)
+    }
+
+    #[test]
+    fn pickup_is_short_visual_only_and_does_not_extend_on_duplicate() {
+        let (cache, mut visual, notice) = pickup_scene();
+        assert!(visual.observe_pickup(notice, 0.0).unwrap());
+        assert_eq!(visual.active_pickup(), Some(42));
+        assert_eq!(visual.sample(0.0).unwrap()[0].position, [1.0, 1.0, 2.0]);
+        let copies = visual.sample(PICKUP_MS * 0.5).unwrap();
+        assert_eq!(copies[0].position[0], 3.0);
+        assert!(copies[0].position[1] > 1.1);
+        assert_eq!(copies[1], *cache.get(43).unwrap());
+        assert_eq!(cache.get(42).unwrap().position, [1.0, 1.0, 2.0]);
+        assert!(!visual.observe_pickup(notice, PICKUP_MS * 0.6).unwrap());
+        assert!(visual.is_animating(PICKUP_MS));
+        assert_eq!(visual.sample(PICKUP_MS).unwrap()[0], *cache.get(42).unwrap());
+        assert_eq!(visual.active_pickup(), None);
+        assert!(!visual.is_animating(PICKUP_MS));
+        assert!(!visual.observe_pickup(notice, PICKUP_MS + 1.0).unwrap());
+    }
+
+    #[test]
+    fn pickup_rejects_wrong_kind_stale_token_bad_clock_and_far_target() {
+        let (mut cache, mut visual, notice) = pickup_scene();
+        assert_eq!(visual.observe_pickup(notice, f64::NAN), Err(EntityVisualError::InvalidTime));
+        assert!(!visual.observe_pickup(PickupNotice { item: notice.collector, collector: notice.item }, 1.0).unwrap());
+        assert!(!visual.observe_pickup(PickupNotice { item: EntityLifetime { generation: 999, ..notice.item }, ..notice }, 1.0).unwrap());
+        cache.update_pose(43, Some([50.0, 1.0, 2.0]), None, false).unwrap();
+        visual.sync_authoritative(&cache, 1.0).unwrap();
+        assert!(!visual.observe_pickup(notice, 1.0).unwrap());
+        assert_eq!(visual.active_pickup(), None);
+    }
+
+    #[test]
+    fn pickup_stops_on_despawn_reuse_authoritative_correction_and_reset() {
+        for removed in [42, 43] {
+            let (mut cache, mut visual, notice) = pickup_scene();
+            assert!(visual.observe_pickup(notice, 0.0).unwrap());
+            let old = *cache.get(removed).unwrap();
+            cache.remove(removed);
+            visual.sync_authoritative(&cache, 12.0).unwrap();
+            assert_eq!(visual.active_pickup(), None);
+            assert!(visual.sample(13.0).unwrap().iter().all(|item| item.id != removed));
+            cache.insert(old).unwrap();
+            visual.sync_authoritative(&cache, 30.0).unwrap();
+            assert!(!visual.observe_pickup(notice, 900.0).unwrap());
+            assert_eq!(visual.sample(901.0).unwrap()[0], *cache.get(42).unwrap());
+        }
+        let (mut cache, mut visual, notice) = pickup_scene();
+        assert!(visual.observe_pickup(notice, 0.0).unwrap());
+        cache.update_pose(42, Some([2.0, 1.0, 2.0]), None, true).unwrap();
+        visual.sync_authoritative_with(&cache, 20.0, |id| id == 42).unwrap();
+        assert_eq!(visual.active_pickup(), None);
+        assert_eq!(visual.sample(21.0).unwrap()[0], *cache.get(42).unwrap());
+        visual.reset();
+        assert!(visual.sample(0.0).unwrap().is_empty());
     }
 
     #[test]

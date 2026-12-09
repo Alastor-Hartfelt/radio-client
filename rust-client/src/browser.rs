@@ -546,6 +546,7 @@ fn retire_fixture(owner: &Rc<()>) {
     let _ = fixture
         .canvas
         .set_attribute("data-fixture-render-active", "false");
+    let _ = fixture.canvas.remove_attribute("data-entity-pickup-id");
     if fixture.canvas.has_attribute("data-touch-active") {
         let _ = fixture.canvas.set_attribute("data-touch-active", "false");
     }
@@ -580,6 +581,8 @@ pub(crate) struct LiveTerrain {
     pub entities: Vec<EntitySnapshot>,
     pub visual_entities: Option<EntityVisual>,
     pub visual_update_ms: f64,
+    pub pickup_probe: bool,
+    pub pickup_rendered: bool,
     pub hurt_flash: Option<EntityHurtFlash>,
     pub hurt_update_ms: f64,
     pub scene_stamp: SceneRevisions,
@@ -1059,6 +1062,7 @@ fn start(
     let mut rendered_lead_x = None;
     let mut last_hurt_requested: Option<EntityLifetime> = None;
     let mut rendered_hurt_id = None;
+    let mut rendered_pickup_id = None;
     let mut motion_was_held = false;
     let mut revision = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => state.borrow().revision,
@@ -1420,6 +1424,9 @@ fn start(
                 };
                 let updated = visual.and_then(|entities| {
                     rendered_lead_x = entities.first().map(|entity| entity.position[0]);
+                    let pickup_id = world.visual_entities.as_ref()
+                        .and_then(EntityVisual::active_pickup)
+                        .filter(|id| entity_proxy_is_submitted(&entities, *id));
                     compose_live_mesh(
                         cache,
                         columns,
@@ -1431,6 +1438,7 @@ fn start(
                     .and_then(|(vertices, tinted)| {
                         renderer.replace_mesh(vertices)?;
                         rendered_hurt_id = tinted;
+                        rendered_pickup_id = pickup_id;
                         Ok(())
                     })
                 });
@@ -1523,7 +1531,7 @@ fn start(
                 }
             }
             if let Some(TerrainPreview::Live { state, .. }) = &terrain {
-                let scene = state.borrow();
+                let mut scene = state.borrow_mut();
                 let _ = canvas
                     .set_attribute("data-terrain-mesh-builds", &terrain_mesh_builds.to_string());
                 let _ = canvas.set_attribute(
@@ -1536,6 +1544,13 @@ fn start(
                         != Some(value.as_str())
                     {
                         let _ = canvas.set_attribute("data-entity-hurt-id", &value);
+                    }
+                }
+                if scene.pickup_probe {
+                    scene.pickup_rendered |= rendered_pickup_id.is_some();
+                    let value = rendered_pickup_id.map_or_else(String::new, |id| id.to_string());
+                    if canvas.get_attribute("data-entity-pickup-id").as_deref() != Some(&value) {
+                        let _ = canvas.set_attribute("data-entity-pickup-id", &value);
                     }
                 }
                 let _ = canvas.set_attribute("data-entities", &scene.entities.len().to_string());
@@ -1610,6 +1625,7 @@ fn start(
             "data-entity-lead-x",
             "data-entity-render-x",
             "data-entity-hurt-id",
+            "data-entity-pickup-id",
             "data-touch-active",
             "data-selected",
             "data-residency-blocked",

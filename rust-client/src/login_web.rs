@@ -116,6 +116,7 @@ struct LiveProbe {
     entity_visual_probe: bool,
     hurt_observed: bool,
     sidebar_probe: bool,
+    pickup_probe: bool,
     sidebar_observed: bool,
     sidebar_panel: Option<ScoreboardPanel>,
     sidebar_revision: Option<u64>,
@@ -145,6 +146,7 @@ impl LiveProbe {
             entity_visual_probe: false,
             hurt_observed: false,
             sidebar_probe: false,
+            pickup_probe: false,
             sidebar_observed: false,
             sidebar_panel: None,
             sidebar_revision: None,
@@ -166,6 +168,8 @@ impl LiveProbe {
                 entities: Vec::new(),
                 visual_entities: None,
                 visual_update_ms: 0.0,
+                pickup_probe: false,
+                pickup_rendered: false,
                 hurt_flash: None,
                 hurt_update_ms: 0.0,
                 scene_stamp: SceneRevisions::default(),
@@ -259,6 +263,7 @@ impl Probe {
         }
         self.engine.session_mut().disconnect_fixture_craft();
         self.engine.session_mut().disconnect_fixture_sidebar();
+        self.engine.session_mut().disconnect_fixture_pickup();
         self.engine.session_mut().discard_combat_observations();
         if let Transport::Wisp { stream, .. } = &mut self.transport {
             if stream.state() == WispState::Open {
@@ -534,8 +539,15 @@ impl Probe {
         let Some(live) = self.live.as_mut() else {
             return Ok(());
         };
+        let updates = self.engine.session_mut().take_scene_updates();
+        let reset_pickup = live.pickup_probe && updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
         {
             let mut display = live.terrain.borrow_mut();
+            if reset_pickup {
+                if let Some(visual) = display.visual_entities.as_mut() {
+                    visual.reset();
+                }
+            }
             display.hotbar = self.engine.session().hotbar();
             display.player_status = self.engine.session().status_snapshot();
             display.bundle_open = self.engine.session().bundle_open();
@@ -572,6 +584,23 @@ impl Probe {
                 display.scene_stamp.bump(SceneLayer::Entities);
                 display.revision = display.revision.wrapping_add(1);
                 live.entities_revision = entity_revision;
+            }
+
+            if live.pickup_probe {
+                if let Some(notice) = self.engine.session_mut().take_fixture_pickup() {
+                    let visible = [notice.item.id, notice.collector.id].into_iter()
+                        .all(|id| browser::entity_proxy_is_submitted(&display.entities, id));
+                    if live.started && visible {
+                        let now = self.window.performance()
+                            .ok_or_else(|| JsValue::from_str("browser performance clock required for pickup fixture"))?
+                            .now();
+                        if let Some(visual) = display.visual_entities.as_mut() {
+                            visual.observe_pickup(notice, now)
+                                .map_err(|_| JsValue::from_str("invalid pickup presentation time"))?;
+                            display.visual_update_ms = now;
+                        }
+                    }
+                }
             }
 
             // Only the explicit render fixture can consume these observations.
@@ -614,7 +643,6 @@ impl Probe {
                 }
             }
         }
-        let updates = self.engine.session_mut().take_scene_updates();
         if !updates.is_empty() {
             let mut state = live.terrain.borrow_mut();
             for update in updates {
@@ -1171,6 +1199,21 @@ pub fn probe_eagler_local_sidebar(url: &str, username: &str) -> Result<Promise, 
     )
 }
 
+/// Move an already-visible synthetic item proxy towards a known collector.
+/// No inventory or authoritative position changes are made here.
+#[wasm_bindgen]
+pub fn probe_eagler_local_pickup(url: &str, username: &str) -> Result<Promise, JsValue> {
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            entity_visual_probe: true,
+            pickup_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to conservative placeholder geometry for valid but not yet
 /// supported 26.2 block states. The standard probe remains strict.
 #[wasm_bindgen]
@@ -1199,6 +1242,7 @@ struct DirectFixtureOptions {
     entity_visual_probe: bool,
     hurt_probe: bool,
     sidebar_probe: bool,
+    pickup_probe: bool,
     projection_policy: ProjectionPolicy,
 }
 
@@ -1225,6 +1269,10 @@ fn local_direct_live(
         session.session_mut().arm_fixture_sidebar()
             .map_err(|_| JsValue::from_str("could not arm fixture sidebar"))?;
     }
+    if options.pickup_probe {
+        session.session_mut().arm_fixture_pickup()
+            .map_err(|_| JsValue::from_str("could not arm fixture pickup"))?;
+    }
     let first = session
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
@@ -1237,6 +1285,8 @@ fn local_direct_live(
     live.craft_probe = options.craft_probe;
     live.entity_visual_probe = options.entity_visual_probe;
     live.sidebar_probe = options.sidebar_probe;
+    live.pickup_probe = options.pickup_probe;
+    live.terrain.borrow_mut().pickup_probe = options.pickup_probe;
     if live.entity_visual_probe {
         live.terrain.borrow_mut().visual_entities = Some(EntityVisual::default());
     }
@@ -1382,6 +1432,8 @@ fn start_probe(
             let has_fixture_evidence = state.live.as_ref().is_some_and(|live| {
                 live.started && if live.sidebar_probe {
                     live.sidebar_observed
+                } else if live.pickup_probe {
+                    live.terrain.borrow().pickup_rendered
                 } else {
                     live.last_motion.is_some() || live.hurt_observed
                 }
