@@ -187,7 +187,7 @@ try {
   for (const [index, path] of paths.entries()) {
     const title = ['First fixture', 'Interrupted fixture', 'Third fixture'][index];
     const owner = ['Ada_1', 'Fir', 'Juniper'][index];
-    const code = index === 1 ? 1011 : 1000;
+    const code = index === 1 ? 1006 : 1000;
     await page.evaluate(async ({ url, username }) => {
       const wasm = await import('/pkg/radio_rust_web.js');
       await wasm.default();
@@ -233,7 +233,8 @@ try {
     await until(() => peer.movement.some(sample => sample.z < 11.99), 'new W does not drive the active connection');
     assert.deepEqual([...peers.values()].slice(0, index).map(previous => previous.raw.length), oldCounts);
     assert.equal((await facts()).maxPending, 1);
-    socket.close(code, 'local lifecycle fixture');
+    if (code === 1006) socket.terminate(); // No close handshake: the browser must still tear down.
+    else socket.close(code, 'local lifecycle fixture');
     const result = await settle(page.evaluate(() => globalThis.done), 'closing fixture did not settle');
     if (code === 1000) assert.deepEqual(result, { ok: 'Synthetic direct EaglerX interactive session completed' });
     else assert.deepEqual(result, { error: 'direct fixture closed before clean interactive completion' });
