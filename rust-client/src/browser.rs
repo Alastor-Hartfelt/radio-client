@@ -10,8 +10,9 @@ use crate::{
     camera::Camera,
     dimension::DimensionLayout,
     entity_cache::EntitySnapshot,
+    entity_hurt_visual::{EntityHurtFlash, EntityLifetime},
     entity_mesh::{
-        entity_vertices, EntityProxy, ProxyKind, MAX_ENTITY_PROXIES, MAX_PROXY_COORDINATE,
+        entity_vertices_with_hurt, EntityProxy, ProxyKind, MAX_ENTITY_PROXIES, MAX_PROXY_COORDINATE,
     },
     entity_registry::{entity_type, EntityKind},
     entity_target::{self, EntityHit, TargetBounds},
@@ -443,6 +444,8 @@ pub(crate) struct LiveTerrain {
     pub entities: Vec<EntitySnapshot>,
     pub visual_entities: Option<EntityVisual>,
     pub visual_update_ms: f64,
+    pub hurt_flash: Option<EntityHurtFlash>,
+    pub hurt_update_ms: f64,
     pub scene_stamp: SceneRevisions,
     pub revision: u64,
     pub correction: Option<Camera>,
@@ -514,8 +517,8 @@ fn resident_cell(cache: &TerrainCache, [x, y, z]: [i32; 3]) -> bool {
         })
 }
 
-fn live_entity_vertices(entities: &[EntitySnapshot]) -> Result<Vec<f32>, JsValue> {
-    let proxies: Vec<_> = entities
+fn submitted_entities(entities: &[EntitySnapshot]) -> impl Iterator<Item = &EntitySnapshot> {
+    entities
         .iter()
         .filter(|entity| {
             entity
@@ -524,19 +527,40 @@ fn live_entity_vertices(entities: &[EntitySnapshot]) -> Result<Vec<f32>, JsValue
                 .all(|p| p.abs() <= MAX_PROXY_COORDINATE)
         })
         .take(MAX_ENTITY_PROXIES)
-        .map(|entity| EntityProxy {
-            kind: match entity_type(entity.kind) {
-                Some(EntityKind::Player) => ProxyKind::Player,
-                Some(EntityKind::Pig | EntityKind::Cow) => ProxyKind::Pig,
-                Some(EntityKind::Item) => ProxyKind::Item,
-                _ => ProxyKind::Other,
-            },
-            position: entity.position,
-            yaw: entity.yaw,
-            pitch: entity.pitch,
+}
+
+pub(crate) fn entity_proxy_is_submitted(entities: &[EntitySnapshot], id: i32) -> bool {
+    submitted_entities(entities).any(|entity| entity.id == id && entity_type(entity.kind).is_some())
+}
+
+fn live_entity_vertices(
+    entities: &[EntitySnapshot],
+    hurt_id: Option<i32>,
+) -> Result<(Vec<f32>, Option<i32>), JsValue> {
+    let mut hurt_index = None;
+    let proxies: Vec<_> = submitted_entities(entities)
+        .enumerate()
+        .map(|(index, entity)| {
+            let kind = entity_type(entity.kind);
+            if hurt_id == Some(entity.id) && kind.is_some() {
+                hurt_index = Some(index);
+            }
+            EntityProxy {
+                kind: match kind {
+                    Some(EntityKind::Player) => ProxyKind::Player,
+                    Some(EntityKind::Pig | EntityKind::Cow) => ProxyKind::Pig,
+                    Some(EntityKind::Item) => ProxyKind::Item,
+                    _ => ProxyKind::Other,
+                },
+                position: entity.position,
+                yaw: entity.yaw,
+                pitch: entity.pitch,
+            }
         })
         .collect();
-    entity_vertices(&proxies).map_err(|e| err(&format!("invalid entity projection: {e:?}")))
+    entity_vertices_with_hurt(&proxies, hurt_index)
+        .map(|vertices| (vertices, hurt_index.and(hurt_id)))
+        .map_err(|e| err(&format!("invalid entity projection: {e:?}")))
 }
 
 fn aim_target(world: &LiveTerrain, camera: Camera) -> Option<ActionTarget> {
@@ -611,8 +635,9 @@ fn compose_live_mesh<'a>(
     state: &LiveTerrain,
     entities: &[EntitySnapshot],
     desired_outline: Option<[i32; 3]>,
-) -> Result<&'a [f32], JsValue> {
-    let figures = live_entity_vertices(entities)?;
+    hurt_id: Option<i32>,
+) -> Result<(&'a [f32], Option<i32>), JsValue> {
+    let (figures, tinted) = live_entity_vertices(entities, hurt_id)?;
     let outline = desired_outline
         .and_then(scene::placement_outline_vertices)
         .unwrap_or_default();
@@ -646,6 +671,7 @@ fn compose_live_mesh<'a>(
             || new_terrain.ok_or_else(|| err("missing changed terrain mesh")),
             &[figures.as_slice(), outline],
         )
+        .map(|vertices| (vertices, tinted))
         .map_err(|e| err(&format!("invalid live preview mesh: {e:?}")))
 }
 
@@ -679,6 +705,7 @@ pub(crate) fn start_live_fixture(
             &mut column_cache,
             &current,
             &current.entities,
+            None,
             None,
         )?;
     }
@@ -870,6 +897,8 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
         _ => None,
     };
     let mut rendered_lead_x = None;
+    let mut last_hurt_requested: Option<EntityLifetime> = None;
+    let mut rendered_hurt_id = None;
     let mut motion_was_held = false;
     let mut revision = match &terrain {
         Some(TerrainPreview::Live { state, .. }) => state.borrow().revision,
@@ -1175,11 +1204,28 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
             let stamp = world.scene_stamp;
             let work = stamp.plan_since(applied_scene);
             let sample_at = timestamp.max(world.visual_update_ms);
+            let hurt_at = timestamp.max(world.hurt_update_ms);
+            let active = world.hurt_flash.as_ref().and_then(EntityHurtFlash::active);
+            // The network bridge checks generations on every authoritative
+            // entity change. Recheck submission bounds here before recoloring.
+            let current =
+                active.filter(|actor| entity_proxy_is_submitted(&world.entities, actor.id));
+            let requested_hurt = if let Some(flash) = world.hurt_flash.as_mut() {
+                flash.advance(hurt_at, |id| {
+                    current
+                        .filter(|actor| actor.id == id)
+                        .map(|actor| actor.generation)
+                });
+                flash.active()
+            } else {
+                None
+            };
+            let hurt_changed = requested_hurt != last_hurt_requested;
             let animating = world
                 .visual_entities
                 .as_ref()
                 .is_some_and(|visual| visual.is_animating(sample_at));
-            if work.needs_upload() || animating {
+            if work.needs_upload() || animating || hurt_changed {
                 let visual = match world.visual_entities.as_mut() {
                     Some(visual) => visual
                         .sample(sample_at)
@@ -1188,8 +1234,19 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                 };
                 let updated = visual.and_then(|entities| {
                     rendered_lead_x = entities.first().map(|entity| entity.position[0]);
-                    compose_live_mesh(cache, columns, &world, &entities, past_destination)
-                        .and_then(|vertices| renderer.replace_mesh(vertices))
+                    compose_live_mesh(
+                        cache,
+                        columns,
+                        &world,
+                        &entities,
+                        past_destination,
+                        requested_hurt.map(|actor| actor.id),
+                    )
+                    .and_then(|(vertices, tinted)| {
+                        renderer.replace_mesh(vertices)?;
+                        rendered_hurt_id = tinted;
+                        Ok(())
+                    })
                 });
                 if let Err(error) = updated {
                     set_failed(&status, &error.as_string().unwrap_or_default());
@@ -1199,6 +1256,7 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                     terrain_mesh_builds = terrain_mesh_builds.wrapping_add(1);
                 }
                 applied_scene = Some(stamp);
+                last_hurt_requested = requested_hurt;
                 refreshed = true;
             } else if frame_index == 0 {
                 rendered_lead_x = world.entities.first().map(|entity| entity.position[0]);
@@ -1277,6 +1335,14 @@ fn start(renderer: Option<Renderer>, mut preview: Option<NetworkPreview>) -> Res
                     "data-entity-render-x",
                     &rendered_lead_x.map_or_else(String::new, |value| format!("{value:.5}")),
                 );
+                if scene.hurt_flash.is_some() || canvas.has_attribute("data-entity-hurt-id") {
+                    let value = rendered_hurt_id.map_or_else(String::new, |id| id.to_string());
+                    if canvas.get_attribute("data-entity-hurt-id").as_deref()
+                        != Some(value.as_str())
+                    {
+                        let _ = canvas.set_attribute("data-entity-hurt-id", &value);
+                    }
+                }
                 let _ = canvas.set_attribute("data-entities", &scene.entities.len().to_string());
                 let _ = canvas.set_attribute(
                     "data-entity-lead-x",
