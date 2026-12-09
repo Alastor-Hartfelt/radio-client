@@ -36,6 +36,10 @@ const CSS: &str = r#"
 #fixture-touch-controls [data-action="left"] { grid-row:2; grid-column:1; }
 #fixture-touch-controls [data-action="right"] { grid-row:2; grid-column:3; }
 #fixture-touch-controls [data-action="jump"] { border-radius:50%; }
+#fixture-touch-controls[data-mode="readonly-preview"] {
+    position:static; z-index:auto; justify-content:center; margin-block-start:.75rem;
+    --fixture-control-size:clamp(44px, 14vw, 56px);
+}
 "#;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -226,22 +230,50 @@ pub(crate) struct TouchControls {
     listeners: Vec<Listener>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MountMode {
+    Standard,
+    Door,
+    ReadonlyPreview,
+}
+
+impl MountMode {
+    fn includes(self, action: Action) -> bool {
+        match action {
+            Action::Jump => self == Self::Standard,
+            Action::DoorUse => self == Self::Door,
+            _ => true,
+        }
+    }
+}
+
 impl TouchControls {
     pub(crate) fn mount(parent: &Element) -> Result<Self, JsValue> {
-        Self::mount_mode(parent, false)
+        Self::mount_mode(parent, MountMode::Standard)
     }
 
     pub(crate) fn mount_door(parent: &Element) -> Result<Self, JsValue> {
-        Self::mount_mode(parent, true)
+        Self::mount_mode(parent, MountMode::Door)
     }
 
-    fn mount_mode(parent: &Element, door: bool) -> Result<Self, JsValue> {
+    /// The Local Preview mount has no route or input beyond directional touch.
+    pub(crate) fn mount_readonly_preview(parent: &Element) -> Result<Self, JsValue> {
+        Self::mount_mode(parent, MountMode::ReadonlyPreview)
+    }
+
+    fn mount_mode(parent: &Element, mode: MountMode) -> Result<Self, JsValue> {
+        let touch_only = mode == MountMode::ReadonlyPreview;
         let document = parent
             .owner_document()
             .ok_or_else(|| JsValue::from_str("touch controls require a document"))?;
         let window = document
             .default_view()
             .ok_or_else(|| JsValue::from_str("touch controls require a window"))?;
+        if touch_only && !document.get_element_by_id("local-preview-touch")
+            .is_some_and(|mount| mount.is_same_node(Some(parent.as_ref())))
+        {
+            return Err(JsValue::from_str("read-only touch controls require the Local Preview mount"));
+        }
         if document.get_element_by_id(PANEL_ID).is_some() {
             return Err(JsValue::from_str(
                 "fixture touch controls are already mounted",
@@ -251,6 +283,9 @@ impl TouchControls {
         panel.set_id(PANEL_ID);
         panel.set_attribute("data-state", "enabled")?;
         panel.set_attribute("aria-label", "Fixture movement controls")?;
+        if touch_only {
+            panel.set_attribute("data-mode", "readonly-preview")?;
+        }
         let css = document.create_element("style")?;
         css.set_text_content(Some(CSS));
         panel.append_child(&css)?;
@@ -263,7 +298,7 @@ impl TouchControls {
 
         let mut buttons = std::array::from_fn(|_| None);
         for (action, name, label, text) in BUTTONS {
-            if (door && action == Action::Jump) || (!door && action == Action::DoorUse) {
+            if !mode.includes(action) {
                 continue;
             }
             let button = document.create_element("button")?;
@@ -271,6 +306,11 @@ impl TouchControls {
             button.set_attribute("type", "button")?;
             button.set_attribute("data-action", name)?;
             button.set_attribute("aria-label", label)?;
+            if touch_only {
+                // Hardware keyboard stays on the canvas; these buttons are
+                // only for genuine held touch contacts.
+                button.set_attribute("tabindex", "-1")?;
+            }
             button.set_text_content(Some(text));
             let container = if matches!(action, Action::Jump | Action::DoorUse) {
                 &panel
@@ -302,7 +342,7 @@ impl TouchControls {
                 if action == Action::DoorUse {
                     control.attach_door_button(&document, &button)?;
                 } else {
-                    control.attach_button(action, &button)?;
+                    control.attach_button(action, &button, touch_only)?;
                 }
             }
         }
@@ -463,14 +503,21 @@ impl TouchControls {
         Ok(())
     }
 
-    fn attach_button(&mut self, action: Action, button: &Element) -> Result<(), JsValue> {
+    fn attach_button(
+        &mut self,
+        action: Action,
+        button: &Element,
+        touch_only: bool,
+    ) -> Result<(), JsValue> {
         let target = button.clone();
         let input = self.handle();
         self.listeners.push(Listener::install(
             button.as_ref(),
             "pointerdown",
             move |event: PointerEvent| {
-                if !event.is_trusted() || event.button() != 0 {
+                if !event.is_trusted() || event.button() != 0
+                    || (touch_only && (event.pointer_type() != "touch" || event.buttons() != 1))
+                {
                     return;
                 }
                 let pointer = event.pointer_id();
@@ -503,7 +550,7 @@ impl TouchControls {
                 button.as_ref(),
                 event,
                 move |event: PointerEvent| {
-                    if !event.is_trusted() {
+                    if !event.is_trusted() || (touch_only && event.pointer_type() != "touch") {
                         return;
                     }
                     let released = {
@@ -523,6 +570,21 @@ impl TouchControls {
             )?);
         }
 
+        if touch_only {
+            // No key listeners and no click-to-activate path. Prevent the
+            // secondary button activation generated by a touch or keyboard.
+            for event in ["click", "contextmenu"] {
+                self.listeners.push(Listener::install(
+                    button.as_ref(),
+                    event,
+                    move |event: Event| {
+                        event.prevent_default();
+                        event.stop_propagation();
+                    },
+                )?);
+            }
+            return Ok(());
+        }
         for (event, pressed) in [("keydown", true), ("keyup", false)] {
             let input = self.handle();
             self.listeners.push(Listener::install(
