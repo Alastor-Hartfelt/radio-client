@@ -506,6 +506,26 @@ mod tests {
     }
 
     #[test]
+    fn verified_basic_nether_shapes_do_not_alias_uncertain_soul_sand() {
+        use FullTerrainMaterial::*;
+        for (raw, expected) in [
+            (6_997, Netherrack), (6_999, SoulSoil), (7_000, Basalt), (7_001, Basalt),
+            (7_002, Basalt), (32_069, SmoothBasalt),
+        ] {
+            let model = shape(raw);
+            assert_eq!(model.bounds, FULL);
+            assert_eq!(model.visual_bounds(), FULL);
+            assert_eq!(model.collision_bounds(), Some(FULL));
+            assert_eq!(model.occlusion, SolidOcclusion::FullBlock);
+            assert_eq!(model.material, ShapeMaterial::FullTerrain(expected));
+            let projected = crate::terrain_view::network_preview_voxel(raw).unwrap().world_state();
+            assert_eq!(projected, expected.world_state());
+        }
+        assert_eq!(lookup_block_shape(6_998), ShapeLookup::Unverified);
+        assert!(crate::terrain_view::network_preview_voxel(6_998).is_none());
+    }
+
+    #[test]
     fn verified_ore_projection_keeps_full_collision_outline_and_occlusion() {
         use FullTerrainMaterial::*;
         let pairs = [
