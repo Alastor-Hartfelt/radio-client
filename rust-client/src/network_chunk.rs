@@ -456,6 +456,55 @@ mod tests {
     }
 
     #[test]
+    fn strict_wool_carpet_preserves_wire_state_target_and_thin_floor() {
+        use crate::{
+            block_updates::decode_block_update,
+            protocol::encode_varint,
+            terrain_cache::TerrainCache,
+            terrain_view::{unverified_raw_state, UNVERIFIED_STATE_TAG},
+            voxel_collision::{move_vertical, VerticalContact, EYE_HEIGHT},
+            voxel_target::target,
+        };
+        let nbt = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(nbt).unwrap().0).unwrap();
+        let column = |raw: u32| {
+            let mut data = vec![0; 9]; // x/z and no heightmaps
+            let mut section = vec![if raw == 0 { 0 } else { 0x10 }, 0, 0, 0, 0];
+            encode_varint(raw as i32, &mut section);
+            section.extend([0, 0]); // singleton biome
+            encode_varint(section.len() as i32, &mut data);
+            data.extend(section);
+            data.extend([0; 7]); // no block entities and empty light lists
+            data
+        };
+        let red = NetworkChunk::decode(&column(12_910), layout, 1).unwrap();
+        assert_eq!(red.world.block(3, 5, 5), 12_910);
+        assert_eq!(red.projected.solid_blocks, 4096);
+        let mut cache = TerrainCache::new(1).unwrap();
+        cache.insert(NetworkChunk::decode(&column(0), layout, 1).unwrap()).unwrap();
+        let cell = [3, 5, 5];
+        for raw in 12_896..=12_911 {
+            let mut update = vec![0, 0, 0, 0xc0, 0, 0, 0x50, 5];
+            encode_varint(raw as i32, &mut update);
+            let changed = decode_block_update(&update).unwrap();
+            assert_eq!([changed.x, changed.y, changed.z], cell);
+            assert_eq!(changed.state_id, raw);
+            assert_eq!(cache.apply_blocks(&[(cell, raw)]).unwrap().changed, 1);
+            assert_eq!(cache.world().block(3, 5, 5), raw);
+            assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 1);
+            assert_eq!(unverified_raw_state(UNVERIFIED_STATE_TAG | raw), None);
+        }
+        let world = cache.world();
+        let hit = target(world, [3.5, 6.7, 5.5], [0.0, -1.0, 0.0], 2.0).unwrap();
+        assert_eq!(hit.block, cell);
+        assert_eq!(hit.cursor[1], 0.0625);
+        assert!(target(world, [2.5, 5.125, 5.5], [1.0, 0.0, 0.0], 2.0).is_none());
+        let rest = move_vertical(world, [3.5, 7.2, 5.5], -0.75, |_| true);
+        assert_eq!(rest.contact, VerticalContact::Floor);
+        assert!((rest.eye[1] - (5.0625 + EYE_HEIGHT)).abs() < 0.0001);
+    }
+
+    #[test]
     fn visible_snow_only_first_column_has_no_physical_support() {
         use crate::{
             block_updates::{decode_block_update, BlockUpdateError},
