@@ -224,6 +224,18 @@ try {
   await until(async () => await number('frame') >= anchorFrame + 4, 'no live rendered frames after new anchor');
   assert.equal(session.peer.movement.length, oldPoseCount, 'held W must not replay across respawn');
 
+  await canvas.evaluate(element => {
+    element.addEventListener('keydown', event => {
+      globalThis.transitionRepeat = [event.code, event.isTrusted, event.repeat];
+    }, { once: true });
+  });
+  await page.keyboard.down('w'); // CDP emits a trusted repeat for an already-down key.
+  assert.deepEqual(await page.evaluate(() => globalThis.transitionRepeat), ['KeyW', true, true]);
+  const repeatFrame = await number('frame');
+  await heartbeat(5);
+  await until(async () => await number('frame') >= repeatFrame + 4, 'no live rendered frames after held-input repeat');
+  assert.equal(session.peer.movement.length, oldPoseCount, 'trusted repeat must not re-arm W after respawn');
+
   await page.keyboard.up('w');
   session.rearm();
   await page.keyboard.down('w');
@@ -231,7 +243,7 @@ try {
     await until(() => session.peer.movement.slice(oldPoseCount).some(sample =>
       sample.z < 11.98 && sample.onGround && !sample.collided), 'fresh trusted W did not move in replacement world');
   } finally { await page.keyboard.up('w'); }
-  await heartbeat(5);
+  await heartbeat(6);
   session.socket.close(1000, 'dimension transition complete');
   const abort = new AbortController();
   try {
