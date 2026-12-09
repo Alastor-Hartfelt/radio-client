@@ -220,6 +220,7 @@ impl Probe {
             }
         }
         self.engine.session_mut().disconnect_fixture_craft();
+        self.engine.session_mut().discard_combat_observations();
         if let Some(timer) = self.timer.take() {
             self.window.clear_timeout_with_handle(timer);
         }
