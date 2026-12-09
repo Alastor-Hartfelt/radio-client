@@ -152,8 +152,13 @@ try {
       peer.keepAlive(); // Response proves preceding receipt-only packets were decoded in Play order.
       await until(() => peer.keepAliveReplies === 2, 'metadata did not reach signed heartbeat barrier');
       assert.deepEqual(inbound.slice(beforeCalls).map(body => body[0]), [0x1c], 'no metadata replies');
-      const start = received.findIndex(body => Buffer.isBuffer(body) && body.equals(equipment));
-      assert.ok(start > 0);
+      // Server heartbeat can arrive before DevTools delivers the browser's
+      // incoming-frame events. Wait for both observables, not just the peer.
+      let start = -1;
+      await until(() => {
+        start = received.findIndex(body => Buffer.isBuffer(body) && body.equals(equipment));
+        return start > 0 && received.length >= start + 2;
+      }, 'browser did not report the exact equipment and metadata frames');
       assert.deepEqual(received.slice(start, start + 2), [equipment, metadata]);
       assert.equal(await canvas.getAttribute('data-entities'), '1');
       assert.equal(await canvas.getAttribute('data-terrain-column-builds'), builds);
@@ -177,7 +182,8 @@ try {
         : componentCase ? /Equipment.*UnsupportedComponent/ : /EntityMetadata.*Serializer/);
       await within(closed, 'malformed state did not close socket');
       assert.equal(inbound.length, beforeCalls, 'malformed packet generated a reply');
-      assert.ok(received.some(body => Buffer.isBuffer(body) && body.equals(packet)));
+      await until(() => received.some(body => Buffer.isBuffer(body) && body.equals(packet)),
+        'browser did not report the rejected wire frame');
       assert.equal(await canvas.getAttribute('data-entities'), '1');
       assert.equal(await canvas.getAttribute('data-terrain-column-builds'), builds);
       const after = PNG.sync.read(await canvas.screenshot());
