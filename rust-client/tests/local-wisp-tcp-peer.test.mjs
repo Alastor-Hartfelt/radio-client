@@ -14,6 +14,10 @@ const HOST = '127.0.0.1';
 const VIRTUAL_HOST = 'radio-fixture.invalid';
 const ORIGIN_PORT = 32129;
 const THRESHOLD = 8;
+// One built-in Website link, a reserved .invalid address that must remain inert.
+const LINK_BODY = Buffer.concat([
+  Buffer.from([1, 1, 6, 21]), Buffer.from('https://radio.invalid'),
+]);
 const PROFILE_ID = Buffer.alloc(16, 0x69);
 const LOGIN = Buffer.concat([
   Buffer.from([0, 12]), Buffer.from('RadioFixture'), PROFILE_ID,
@@ -150,12 +154,15 @@ test('actual local Wisp adapter carries protocol-776 TCP through first Play terr
   assert.equal(keepAlive[0], 4);
   assert.equal(ping[0], 5);
   await client.write(Buffer.concat([wrap(Buffer.from([7, 0])), wrap(keepAlive), wrap(ping)]));
-  for (const id of [7, 7, 0x0c, 3]) {
+  for (const id of [7, 7, 0x0c]) {
     assert.equal((await client.nextPacket())[0], id);
   }
+  assert.deepEqual(await client.nextPacket(), Buffer.concat([Buffer.from([0x10]), LINK_BODY]));
+  assert.deepEqual(await client.nextPacket(), Buffer.from([3]));
   await client.write(wrap(Buffer.from([3])));
 
   assert.equal((await client.nextPacket())[0], 0x31);
+  assert.deepEqual(await client.nextPacket(), Buffer.concat([Buffer.from([0x89, 1]), LINK_BODY]));
   const spawn = await client.nextPacket();
   assert.deepEqual(spawn.subarray(0, 3), Buffer.from([0x48, 0xac, 2]));
   const echo = Buffer.alloc(34);
