@@ -13,4 +13,5 @@ web-sys = { version = "0.3", features = [
     "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "Event",
     "EventTarget", "KeyboardEvent", "MouseEvent", "PointerEvent", "WebGl2RenderingContext",
     "WebGlBuffer", "WebGlProgram", "WebGlShader", "WebGlUniformLocation",
+    "BinaryType", "MessageEvent", "WebSocket",
 ] }
