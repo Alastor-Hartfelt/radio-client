@@ -4,22 +4,28 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import net.minestom.server.Auth;
 import net.minestom.server.MinecraftServer;
 import net.minestom.server.coordinate.Pos;
 import net.minestom.server.entity.GameMode;
+import net.minestom.server.entity.Player;
 import net.minestom.server.event.inventory.CreativeInventoryActionEvent;
 import net.minestom.server.event.inventory.InventoryPreClickEvent;
 import net.minestom.server.event.player.AsyncPlayerConfigurationEvent;
 import net.minestom.server.event.player.AsyncPlayerPreLoginEvent;
 import net.minestom.server.event.player.PlayerBlockBreakEvent;
 import net.minestom.server.event.player.PlayerBlockPlaceEvent;
+import net.minestom.server.event.player.PlayerLoadedEvent;
+import net.minestom.server.event.player.PlayerMoveEvent;
 import net.minestom.server.instance.ChunkLoader;
 import net.minestom.server.instance.Instance;
 import net.minestom.server.instance.LightingChunk;
 import net.minestom.server.instance.block.Block;
 import net.minestom.server.instance.block.BlockFace;
+import net.minestom.server.world.DimensionType;
 
 /** Disposable independent loopback target for a single Radio Wisp probe. */
 public final class MinestomInterop {
@@ -49,10 +55,82 @@ public final class MinestomInterop {
         return true;
     }
 
+    private static final String ROUND_TRIP = "--dimension-round-trip-test";
+    private static final Pos TRANSFER_SPAWN = new Pos(8.5, 1.0, 12.5, 180, 0);
+
+    private static boolean crossedTransferGoal(Pos pos) {
+        return pos.x() >= 7 && pos.x() <= 10 && Math.abs(pos.y() - 1) < 0.01
+                && pos.z() >= 9.4 && pos.z() <= 11.8;
+    }
+
+    private static void failTransfer(AtomicInteger stage, int inFlight) {
+        if (stage.compareAndSet(inFlight, -1))
+            System.out.println("MIN_INTEROP_DIMENSION_ROUND_TRIP_FAILED");
+    }
+
+    private static void queueTransfer(AtomicInteger stage, int inFlight, int awaitingLoad,
+                                      AtomicReference<Player> owner, Player player,
+                                      Instance from, Instance to, String marker) {
+        MinecraftServer.getSchedulerManager().scheduleNextTick(() -> {
+            if (stage.get() != inFlight || owner.get() != player
+                    || !player.getPlayerConnection().isOnline() || player.getInstance() != from
+                    || !crossedTransferGoal(player.getPosition())) {
+                failTransfer(stage, inFlight);
+                return;
+            }
+            try {
+                player.setInstance(to, TRANSFER_SPAWN).whenComplete((ignored, error) -> {
+                    if (error == null && player.getInstance() == to) {
+                        if (stage.compareAndSet(inFlight, awaitingLoad)) System.out.println(marker);
+                    } else {
+                        failTransfer(stage, inFlight);
+                    }
+                });
+            } catch (RuntimeException ignored) {
+                failTransfer(stage, inFlight);
+            }
+        });
+    }
+
+    private static void installRoundTrip(Instance overworld, Instance nether) {
+        // 0/3/6 await PlayerLoaded, 1/4 await movement, 2/5 are in flight, 7 is done.
+        var stage = new AtomicInteger();
+        var owner = new AtomicReference<Player>();
+        var events = MinecraftServer.getGlobalEventHandler();
+        events.addListener(PlayerLoadedEvent.class, event -> {
+            Player player = event.getPlayer();
+            if (!UUID_FIXTURE.equals(player.getUuid()) || !FIXTURE.equals(player.getUsername())
+                    || player.getGameMode() != GameMode.ADVENTURE) return;
+            Instance current = player.getInstance();
+            if (stage.get() == 0 && current == overworld) owner.compareAndSet(null, player);
+            if (owner.get() != player) return;
+            if (current == overworld && stage.compareAndSet(0, 1)) {
+                System.out.println("MIN_INTEROP_INITIAL_OVERWORLD_LOADED");
+            } else if (current == nether && stage.compareAndSet(3, 4)) {
+                System.out.println("MIN_INTEROP_NETHER_LOADED");
+            } else if (current == overworld && stage.compareAndSet(6, 7)) {
+                System.out.println("MIN_INTEROP_DIMENSION_ROUND_TRIP_OK");
+            }
+        });
+        events.addListener(PlayerMoveEvent.class, event -> {
+            Player player = event.getPlayer();
+            if (event.isCancelled() || owner.get() != player || !event.isOnGround()
+                    || !crossedTransferGoal(event.getNewPosition())) return;
+            if (player.getInstance() == overworld && stage.compareAndSet(1, 2)) {
+                queueTransfer(stage, 2, 3, owner, player, overworld, nether,
+                        "MIN_INTEROP_TRANSFER_NETHER");
+            } else if (player.getInstance() == nether && stage.compareAndSet(4, 5)) {
+                queueTransfer(stage, 5, 6, owner, player, nether, overworld,
+                        "MIN_INTEROP_TRANSFER_OVERWORLD");
+            }
+        });
+    }
+
     public static void main(String[] args) throws Exception {
         boolean oneShot = args.length == 2 && ONE_SHOT.equals(args[1]);
-        if ((!oneShot && args.length != 1) || !args[0].matches("[1-9][0-9]{3,4}"))
-            throw new IllegalArgumentException("Expected PORT [--one-shot-creative-test]");
+        boolean roundTrip = args.length == 2 && ROUND_TRIP.equals(args[1]);
+        if ((!oneShot && !roundTrip && args.length != 1) || !args[0].matches("[1-9][0-9]{3,4}"))
+            throw new IllegalArgumentException("Expected PORT [--one-shot-creative-test | --dimension-round-trip-test]");
         int port = Integer.parseInt(args[0]);
         if (port < 1024 || port > 65535)
             throw new IllegalArgumentException("Test port is outside its supported bounds");
@@ -82,6 +160,22 @@ public final class MinestomInterop {
                 world.setBlock(x, 1, 8, Block.DIRT, false);
                 world.setBlock(x, 2, 8, Block.STONE, false);
             }
+            if (roundTrip) {
+                var nether = MinecraftServer.getInstanceManager()
+                        .createInstanceContainer(DimensionType.THE_NETHER, ChunkLoader.noop());
+                nether.setChunkSupplier(LightingChunk::new);
+                nether.viewDistance(2);
+                nether.enableAutoChunkLoad(false);
+                nether.loadChunk(0, 0).orTimeout(10, TimeUnit.SECONDS).join();
+                for (int x = 0; x < 16; x++) {
+                    for (int z = 0; z < 16; z++) nether.setBlock(x, 0, z, Block.NETHERRACK, false);
+                }
+                for (int x = 5; x <= 10; x++) {
+                    nether.setBlock(x, 1, 8, Block.BASALT, false);
+                    nether.setBlock(x, 2, 8, Block.BASALT, false);
+                }
+                installRoundTrip(world, nether);
+            }
             var events = MinecraftServer.getGlobalEventHandler();
             events.addListener(AsyncPlayerPreLoginEvent.class, event -> {
                 var identity = event.getGameProfile();
@@ -95,11 +189,14 @@ public final class MinestomInterop {
                 player.setGameMode(oneShot ? GameMode.CREATIVE : GameMode.ADVENTURE);
             });
 
-            if (oneShot) {
-                var spent = new AtomicBoolean();
+            if (oneShot || roundTrip) {
                 events.addListener(PlayerBlockPlaceEvent.class, event -> event.setCancelled(true));
                 events.addListener(InventoryPreClickEvent.class, event -> event.setCancelled(true));
                 events.addListener(CreativeInventoryActionEvent.class, event -> event.setCancelled(true));
+            }
+            if (roundTrip) events.addListener(PlayerBlockBreakEvent.class, event -> event.setCancelled(true));
+            if (oneShot) {
+                var spent = new AtomicBoolean();
                 events.addListener(PlayerBlockBreakEvent.class, event -> {
                     var player = event.getPlayer();
                     var block = event.getBlockPosition();
