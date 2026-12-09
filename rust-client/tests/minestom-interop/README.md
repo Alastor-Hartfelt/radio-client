@@ -75,3 +75,17 @@ Cross-check exactly one each, in this order, in the server output:
 is not a passing server-side result. The browser independently requires two
 Respawns, three fresh local views/readiness packets, two physically held W
 repeats not moving the new world, and a clean stop on one connection.
+
+## Direct EaglerX read-only fixture
+
+Use a fresh disposable process with the numeric backend port followed by
+`--direct-read-only-test`. This mode is separate from the two Wisp test modes;
+it uses the proxy's canonical offline UUID for the same fixed synthetic
+profile and remains in Adventure. World and inventory mutation listeners
+reject changes. The normal fixture and its identity are unchanged.
+
+In the private no-egress loopback namespace, configure the already-authorized
+test proxy to forward only to this exact backend port. The browser connects
+to the proxy's separate loopback listener, never to this Java port. The
+[pinned test topology and operator command](../../docs/real-server-validation.md#independent-direct-eaglerx-first-column)
+are separate from the application runtime and distribution.

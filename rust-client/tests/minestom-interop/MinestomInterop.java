@@ -33,6 +33,11 @@ public final class MinestomInterop {
     private static final UUID UUID_FIXTURE =
             UUID.fromString("52616469-6f00-4000-8000-000000000001");
 
+    // The proxy advertises the ordinary offline UUID for the same dedicated
+    // synthetic username; keep the independent Wisp fixture identity intact.
+    private static final UUID UUID_DIRECT_FIXTURE =
+            UUID.fromString("0292787d-86c4-3f7a-9c35-507d3cc7457a");
+    private static final String DIRECT_READ_ONLY = "--direct-read-only-test";
     private static final String ONE_SHOT = "--one-shot-creative-test";
     private static final int TARGET_X = 8, TARGET_Y = 1, TARGET_Z = 8;
 
@@ -129,8 +134,12 @@ public final class MinestomInterop {
     public static void main(String[] args) throws Exception {
         boolean oneShot = args.length == 2 && ONE_SHOT.equals(args[1]);
         boolean roundTrip = args.length == 2 && ROUND_TRIP.equals(args[1]);
-        if ((!oneShot && !roundTrip && args.length != 1) || !args[0].matches("[1-9][0-9]{3,4}"))
-            throw new IllegalArgumentException("Expected PORT [--one-shot-creative-test | --dimension-round-trip-test]");
+        boolean directReadOnly = args.length == 2 && DIRECT_READ_ONLY.equals(args[1]);
+        if ((!oneShot && !roundTrip && !directReadOnly && args.length != 1)
+                || !args[0].matches("[1-9][0-9]{3,4}"))
+            throw new IllegalArgumentException(
+                    "Expected PORT [--one-shot-creative-test | --dimension-round-trip-test | --direct-read-only-test]");
+        UUID identityForRun = directReadOnly ? UUID_DIRECT_FIXTURE : UUID_FIXTURE;
         int port = Integer.parseInt(args[0]);
         if (port < 1024 || port > 65535)
             throw new IllegalArgumentException("Test port is outside its supported bounds");
@@ -179,7 +188,7 @@ public final class MinestomInterop {
             var events = MinecraftServer.getGlobalEventHandler();
             events.addListener(AsyncPlayerPreLoginEvent.class, event -> {
                 var identity = event.getGameProfile();
-                if (!FIXTURE.equals(identity.name()) || !UUID_FIXTURE.equals(identity.uuid()))
+                if (!FIXTURE.equals(identity.name()) || !identityForRun.equals(identity.uuid()))
                     event.getConnection().disconnect();
             });
             events.addListener(AsyncPlayerConfigurationEvent.class, event -> {
@@ -189,12 +198,12 @@ public final class MinestomInterop {
                 player.setGameMode(oneShot ? GameMode.CREATIVE : GameMode.ADVENTURE);
             });
 
-            if (oneShot || roundTrip) {
+            if (oneShot || roundTrip || directReadOnly) {
                 events.addListener(PlayerBlockPlaceEvent.class, event -> event.setCancelled(true));
                 events.addListener(InventoryPreClickEvent.class, event -> event.setCancelled(true));
                 events.addListener(CreativeInventoryActionEvent.class, event -> event.setCancelled(true));
             }
-            if (roundTrip) events.addListener(PlayerBlockBreakEvent.class, event -> event.setCancelled(true));
+            if (roundTrip || directReadOnly) events.addListener(PlayerBlockBreakEvent.class, event -> event.setCancelled(true));
             if (oneShot) {
                 var spent = new AtomicBoolean();
                 events.addListener(PlayerBlockBreakEvent.class, event -> {
