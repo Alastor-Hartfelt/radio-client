@@ -7,10 +7,12 @@
 
 use crate::framing::MAX_PACKET_BYTES;
 use crate::protocol::{decode_varint, encode_varint};
+use std::collections::HashSet;
 
 pub const COOKIE_REQUEST_ID: i32 = 0x00;
 pub const CUSTOM_PAYLOAD_ID: i32 = 0x01;
 pub const STORE_COOKIE_ID: i32 = 0x0a;
+pub const UPDATE_TAGS_ID: i32 = 0x0d;
 
 const CLIENT_INFORMATION_ID: i32 = 0x00;
 const MAX_LOCALE_UNITS: usize = 16;
@@ -19,12 +21,30 @@ const MAX_STRING_UNITS: usize = 32_767;
 const MAX_COOKIE_BYTES: usize = 5_120;
 // Budget for opaque clientbound channels. This is not negotiated.
 const MAX_CUSTOM_PAYLOAD_BYTES: usize = 1 << 20;
+// Local defensive limits on one packet's nested maps and aggregate members.
+const MAX_TAG_REGISTRIES: usize = 256;
+const MAX_TAGS: usize = 65_536;
+const MAX_TAG_MEMBERS: usize = 1 << 20;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RegistryTags<'a> {
+    pub registry: &'a str,
+    pub tags: Vec<Tag<'a>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Tag<'a> {
+    pub name: &'a str,
+    /// Nonnegative wire IDs. Resolving them to registry entries is separate.
+    pub members: Vec<i32>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClientboundConfigExtra<'a> {
     CookieRequest { key: &'a str },
     StoreCookie { key: &'a str, payload: &'a [u8] },
     CustomPayload { channel: &'a str, data: &'a [u8] },
+    UpdateTags(Vec<RegistryTags<'a>>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +59,12 @@ pub enum ConfigExtraError {
     CookieTooLarge,
     PayloadTooLarge,
     TrailingBytes,
+    TagRegistryLimit,
+    TagLimit,
+    TagMemberLimit,
+    InvalidTagMember(i32),
+    DuplicateTagRegistry,
+    DuplicateTag,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -136,10 +162,61 @@ pub fn decode_clientbound(
             }
             ClientboundConfigExtra::CustomPayload { channel, data }
         }
+        UPDATE_TAGS_ID => ClientboundConfigExtra::UpdateTags(decode_tags(&mut reader)?),
         _ => return Err(ConfigExtraError::UnsupportedPacket(id)),
     };
     reader.finish()?;
     Ok(packet)
+}
+
+fn decode_tags<'a>(reader: &mut Reader<'a>) -> Result<Vec<RegistryTags<'a>>, ConfigExtraError> {
+    let registry_count = reader.length()?;
+    if registry_count > MAX_TAG_REGISTRIES {
+        return Err(ConfigExtraError::TagRegistryLimit);
+    }
+    // Registry ID takes >=2 bytes (one length, one path); tag count takes >=1.
+    if registry_count > reader.0.len() / 3 {
+        return Err(ConfigExtraError::InvalidLength);
+    }
+    let mut seen_registries = HashSet::with_capacity(registry_count);
+    let mut registries = Vec::with_capacity(registry_count);
+    let mut remaining_tags = MAX_TAGS;
+    let mut remaining_members = MAX_TAG_MEMBERS;
+    for _ in 0..registry_count {
+        let registry = reader.identifier()?;
+        if !seen_registries.insert(Identifier::parse(registry)?) {
+            return Err(ConfigExtraError::DuplicateTagRegistry);
+        }
+        let count = reader.length()?;
+        remaining_tags = remaining_tags.checked_sub(count).ok_or(ConfigExtraError::TagLimit)?;
+        if count > reader.0.len() / 3 {
+            return Err(ConfigExtraError::InvalidLength);
+        }
+        let mut seen_tags = HashSet::with_capacity(count);
+        let mut tags = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name = reader.identifier()?;
+            if !seen_tags.insert(Identifier::parse(name)?) {
+                return Err(ConfigExtraError::DuplicateTag);
+            }
+            let count = reader.length()?;
+            remaining_members = remaining_members.checked_sub(count).ok_or(ConfigExtraError::TagMemberLimit)?;
+            if count > reader.0.len() {
+                return Err(ConfigExtraError::InvalidLength);
+            }
+            let mut members = Vec::with_capacity(count);
+            for _ in 0..count {
+                let id = reader.varint()?;
+                if id < 0 {
+                    return Err(ConfigExtraError::InvalidTagMember(id));
+                }
+                members.push(id);
+            }
+            tags.push(Tag { name, members });
+        }
+        registries.push(RegistryTags { registry, tags });
+    }
+    Ok(registries)
 }
 
 /// Respond without a stored value. This does not accept or persist server cookies.
@@ -293,6 +370,43 @@ mod tests {
         assert!(information.encode().is_ok());
         information.language = "💜💜💜💜💜💜💜💜a";
         assert_eq!(information.encode(), Err(ConfigExtraError::InvalidLocale));
+    }
+
+    #[test]
+    fn tags_preserve_nested_order_empty_tags_and_multibyte_ids() {
+        assert_eq!(
+            decode_clientbound(13, b"\x02\x03a:z\x02\x01b\x02\x00\xac\x02\x01a\x00\x01r\x00"),
+            Ok(ClientboundConfigExtra::UpdateTags(vec![
+                RegistryTags { registry: "a:z", tags: vec![
+                    Tag { name: "b", members: vec![0, 300] },
+                    Tag { name: "a", members: vec![] },
+                ] },
+                RegistryTags { registry: "r", tags: vec![] },
+            ]))
+        );
+        assert_eq!(decode_clientbound(13, &[0]), Ok(ClientboundConfigExtra::UpdateTags(vec![])));
+    }
+
+    #[test]
+    fn tags_reject_duplicate_names_and_malformed_fields() {
+        assert_eq!(decode_clientbound(13, b"\x02\x01r\x00\x02:r\x00"), Err(ConfigExtraError::DuplicateTagRegistry));
+        assert_eq!(decode_clientbound(13, b"\x01\x01r\x02\x01a\x00\x02:a\x00"), Err(ConfigExtraError::DuplicateTag));
+        assert_eq!(decode_clientbound(13, b"\x01\x01r\x01\x01a\x01\xff\xff\xff\xff\x0f"), Err(ConfigExtraError::InvalidTagMember(-1)));
+        assert_eq!(decode_clientbound(13, b"\x01\x01r\x01\x01a\x01\x80"), Err(ConfigExtraError::InvalidVarInt));
+        assert_eq!(decode_clientbound(13, b"\x00\x00"), Err(ConfigExtraError::TrailingBytes));
+    }
+
+    #[test]
+    fn tags_reject_counts_before_allocating() {
+        for (prefix, limit, error) in [
+            (&b""[..], MAX_TAG_REGISTRIES, ConfigExtraError::TagRegistryLimit),
+            (&b"\x01\x01r"[..], MAX_TAGS, ConfigExtraError::TagLimit),
+            (&b"\x01\x01r\x01\x01a"[..], MAX_TAG_MEMBERS, ConfigExtraError::TagMemberLimit),
+        ] {
+            let mut payload = prefix.to_vec();
+            encode_varint((limit + 1) as i32, &mut payload);
+            assert_eq!(decode_clientbound(13, &payload), Err(error));
+        }
     }
 
 }
