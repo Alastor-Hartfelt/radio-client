@@ -257,6 +257,7 @@ struct LiveProbe {
     input_observed: bool,
     observation_started: Option<f64>,
     readonly_inventory_probe: bool,
+    local_preview_inventory: bool,
     readonly_inventory_panel: Option<(ReadonlyInventoryPanel, ReadonlyInventoryView)>,
     sidebar_observed: bool,
     sidebar_panel: Option<ScoreboardPanel>,
@@ -322,6 +323,7 @@ impl LiveProbe {
             input_observed: false,
             observation_started: None,
             readonly_inventory_probe: false,
+            local_preview_inventory: false,
             readonly_inventory_panel: None,
             sidebar_observed: false,
             sidebar_panel: None,
@@ -1452,11 +1454,27 @@ impl Probe {
         session: &OfflineSession,
         live: &mut LiveProbe,
     ) -> Result<(), JsValue> {
-        if !live.readonly_inventory_probe || live.combined_play || live.door_probe {
+        if !(live.readonly_inventory_probe || live.local_preview_inventory)
+            || live.combined_play || live.door_probe
+            || (live.local_preview_inventory && session.bundle_open())
+        {
             return Ok(());
         }
-        let Some(next) = session.readonly_inventory_view() else {
+        let preview_document = if live.local_preview_inventory {
+            Some(window.document().ok_or_else(|| JsValue::from_str("preview inventory needs a document"))?)
+        } else { None };
+        let waiting = preview_document.as_ref()
+            .and_then(|doc| doc.get_element_by_id("local-preview-inventory-status"));
+        let next = if live.local_preview_inventory {
+            session.local_preview_inventory_view()
+        } else {
+            session.readonly_inventory_view()
+        };
+        let Some(next) = next else {
             live.readonly_inventory_panel.take();
+            if let Some(status) = waiting {
+                status.remove_attribute("hidden")?;
+            }
             return Ok(());
         };
         if let Some((panel, last)) = live.readonly_inventory_panel.as_mut() {
@@ -1466,10 +1484,18 @@ impl Probe {
             }
         } else {
             let document = window.document().ok_or_else(|| JsValue::from_str("read-only inventory needs a document"))?;
-            let parent = document.body().ok_or_else(|| JsValue::from_str("read-only inventory needs a body"))?;
+            let parent: web_sys::Element = if live.local_preview_inventory {
+                document.get_element_by_id("local-preview-inventory-view")
+                    .ok_or_else(|| JsValue::from_str("Local Preview requires its inventory container"))?
+            } else {
+                document.body().ok_or_else(|| JsValue::from_str("read-only inventory needs a body"))?.into()
+            };
             let panel = ReadonlyInventoryPanel::mount(&document, &parent)?;
             panel.set(next);
             live.readonly_inventory_panel = Some((panel, next));
+        }
+        if let Some(status) = waiting {
+            status.set_attribute("hidden", "")?;
         }
         Ok(())
     }
@@ -3063,7 +3089,11 @@ fn local_direct_live_impl(
         session.session_mut().arm_fixture_pickup()
             .map_err(|_| JsValue::from_str("could not arm fixture pickup"))?;
     }
-    if options.readonly_inventory_probe && !options.door_probe {
+    let local_preview_inventory = preview.is_some();
+    if local_preview_inventory {
+        session.session_mut().arm_local_preview_inventory()
+            .map_err(|_| JsValue::from_str("could not arm optional read-only preview inventory"))?;
+    } else if options.readonly_inventory_probe && !options.door_probe {
         session.session_mut().arm_fixture_readonly_inventory()
             .map_err(|_| JsValue::from_str("could not arm the read-only fixture inventory"))?;
     }
@@ -3129,6 +3159,7 @@ fn local_direct_live_impl(
     live.head_yaw_probe = options.head_yaw_probe;
     live.player_input_probe = options.player_input_probe;
     live.readonly_inventory_probe = options.readonly_inventory_probe;
+    live.local_preview_inventory = local_preview_inventory;
     live.terrain.borrow_mut().pickup_probe = options.pickup_probe;
     // This admission belongs only to the distinct read-only Direct routes.
     live.scoped_entity_motion = observation.is_some() || preview.is_some();
