@@ -178,6 +178,8 @@ mod preview_vitals;
 mod scoped_survival_dirt;
 #[cfg(any(target_arch = "wasm32", test))]
 mod dirt_lease;
+#[cfg(any(target_arch = "wasm32", test))]
+mod sandbox_action;
 pub mod player_input_wire;
 pub mod recipe_sync_wire;
 
