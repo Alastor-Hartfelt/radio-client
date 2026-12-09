@@ -19,6 +19,7 @@ const MAX_SESSIONS = 16;
 const ASSETS = new Map([
   [PAGE, ['text/html; charset=utf-8', 128 * 1024]],
   ['/local-preview.js', ['text/javascript; charset=utf-8', 1024 * 1024]],
+  ['/webgpu.js', ['text/javascript; charset=utf-8', 1024 * 1024]],
   ['/pkg/radio_rust_web.js', ['text/javascript; charset=utf-8', 1024 * 1024]],
   ['/pkg/radio_rust_web_bg.wasm', ['application/wasm', 16 * 1024 * 1024]],
 ]);

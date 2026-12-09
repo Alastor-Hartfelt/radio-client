@@ -38,6 +38,7 @@ test('exact loopback page forwards binary only and never launders an upstream fa
   const assets = new Map([
     ['/local-preview.html', '<!doctype html><title>Local</title>'],
     ['/local-preview.js', '// local script'],
+    ['/webgpu.js', '// local renderer helper'],
     ['/pkg/radio_rust_web.js', '// package script'],
     ['/pkg/radio_rust_web_bg.wasm', Buffer.from([0, 97, 115, 109])],
   ]);
@@ -75,7 +76,7 @@ test('exact loopback page forwards binary only and never launders an upstream fa
       });
     }
     assert.equal(await rawStatus('/local-preview.html'), 200);
-    for (const path of ['/', '/index.html', '/local-preview.html?', '/local-preview.js?x=1', '/local-direct-preview']) {
+    for (const path of ['/', '/index.html', '/local-preview.html?', '/local-preview.js?x=1', '/webgpu.js?', '/webgpu.js?x=1', '/local-direct-preview']) {
       assert.equal(await rawStatus(path), 404, 'exact request-target ' + path);
     }
     assert.equal((await fetch(page, { headers: { Origin: 'http://127.0.0.1:1' } })).status, 403);
