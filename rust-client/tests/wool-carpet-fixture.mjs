@@ -319,7 +319,7 @@ try {
     await until(async () => (await floor.canvas.getAttribute('data-camera'))?.startsWith('10.500,3.020'),
       'authoritative drop anchor did not reach the camera before sampled ticks');
     // At 1.4 feet Y, three 50ms ticks land on the carpet. The final frame
-    // leaves a 39ms remainder, so another tick can occur just 11ms later.
+    // leaves about 39ms in the accumulator, so a short next frame can step again.
     await step(50);
     await step(50);
     await step(89);
@@ -336,7 +336,9 @@ try {
     await until(() => floor.peer.keepAliveReplies === 2, 'floor removal heartbeat fence missing');
     // The old and new wire poses are both grounded. This succeeds only if
     // the client sends the 1/16 drop despite the usual 45ms movement throttle.
-    await step(11);
+    // Use 12ms, not exactly 11ms: fractional RAF rounding around the 50ms
+    // accumulator boundary could otherwise leave this frame a fraction short.
+    await step(12);
     const settled = await floor.canvas.evaluate(canvas => ({
       camera: canvas.dataset.camera, grounded: canvas.dataset.grounded,
       mesh: [Number(canvas.dataset.terrainRemeshSerial), Number(canvas.dataset.terrainColumnBuilds),
