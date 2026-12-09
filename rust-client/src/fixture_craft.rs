@@ -11,6 +11,8 @@ use crate::{
 };
 
 pub const FIXTURE_CRAFT_CONTAINER_ID: i32 = 2;
+/// Mojang 26.2 ServerPlayer.nextContainerCounter uses (counter % 100) + 1.
+pub const MAX_AIMED_CRAFT_CONTAINER_ID: i32 = 100;
 pub const FIXTURE_RECIPE_DISPLAY_ID: i32 = 7;
 pub const CRAFTING_TABLE_SLOTS: usize = 46;
 // Pinned Java 26.2 item registry (mc26-data v0.262.2).
@@ -27,6 +29,8 @@ pub enum FixtureCraftAuthorization {
     LoopbackOakPlanks,
     /// Separately consented one-shot pickup after the same bounded fill.
     LoopbackOakPlanksWithPickup,
+    /// Require a preceding armed table interaction; bind the server-assigned ID once.
+    AimedLoopbackOakPlanksWithPickup,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -86,6 +90,8 @@ struct PickupRequest {
 pub struct FixtureCraft {
     status: FixtureCraftStatus,
     pickup_enabled: bool,
+    aimed_menu: bool,
+    bound_container_id: Option<i32>,
     latest_revision: Option<i32>,
     snapshot: Option<CraftSnapshot>,
     submitted: Option<Request>,
@@ -129,8 +135,9 @@ impl FixtureCraft {
         if self.status != FixtureCraftStatus::Disarmed {
             return Err(FixtureCraftError::AlreadyArmed);
         }
-        self.pickup_enabled =
-            authorization == FixtureCraftAuthorization::LoopbackOakPlanksWithPickup;
+        self.pickup_enabled = authorization != FixtureCraftAuthorization::LoopbackOakPlanks;
+        self.aimed_menu =
+            authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithPickup;
         self.status = FixtureCraftStatus::WaitingForMenu;
         Ok(())
     }
@@ -141,9 +148,27 @@ impl FixtureCraft {
         self.pickup_enabled = false;
     }
 
-    /// Bind the one fixture menu only from its authoritative Open Screen.
-    /// A second open, even with the same ID, cannot reuse this authorization.
+    /// A menu is authoritative only after the accepted Open Screen in its
+    /// chosen fixture mode; terminal contexts never keep a reusable binding.
+    pub fn bound_container_id(&self) -> Option<i32> {
+        self.bound_container_id
+    }
+
+    /// Legacy mode accepts only the prearranged container ID. Calling this
+    /// on an aimed fixture does not stand in for a pending world interaction.
     pub fn observe_open(&mut self, open: &OpenScreen<'_>) -> Result<bool, FixtureCraftError> {
+        self.bind_open(open, false)
+    }
+
+    /// Only the reducer's pending, trusted table-use path can call this.
+    pub(crate) fn observe_aimed_open(
+        &mut self,
+        open: &OpenScreen<'_>,
+    ) -> Result<bool, FixtureCraftError> {
+        self.bind_open(open, true)
+    }
+
+    fn bind_open(&mut self, open: &OpenScreen<'_>, aimed: bool) -> Result<bool, FixtureCraftError> {
         use FixtureCraftStatus as Status;
         if matches!(
             self.status,
@@ -151,13 +176,20 @@ impl FixtureCraft {
         ) {
             return Ok(false);
         }
+        let expected_id = if self.aimed_menu {
+            (1..=MAX_AIMED_CRAFT_CONTAINER_ID).contains(&open.container_id)
+        } else {
+            open.container_id == FIXTURE_CRAFT_CONTAINER_ID
+        };
         if self.status != Status::WaitingForMenu
-            || open.container_id != FIXTURE_CRAFT_CONTAINER_ID
+            || self.aimed_menu != aimed
+            || !expected_id
             || open.menu_id != CRAFTING_TABLE_MENU_ID
         {
             self.invalidate();
             return Err(FixtureCraftError::UnexpectedScreen);
         }
+        self.bound_container_id = Some(open.container_id);
         self.status = Status::WaitingForSnapshot;
         Ok(true)
     }
@@ -197,17 +229,18 @@ impl FixtureCraft {
     fn observe(&mut self, packet: &InventoryPacket) -> Result<bool, FixtureCraftError> {
         match packet {
             InventoryPacket::Content {
-                container_id: FIXTURE_CRAFT_CONTAINER_ID,
+                container_id,
                 state_id,
                 slots,
                 carried,
-            } => self.observe_contents(*state_id, slots, *carried),
+            } if Some(*container_id) == self.bound_container_id =>
+                self.observe_contents(*container_id, *state_id, slots, *carried),
             InventoryPacket::Slot {
-                container_id: FIXTURE_CRAFT_CONTAINER_ID,
+                container_id,
                 state_id,
                 slot,
                 stack,
-            } => {
+            } if Some(*container_id) == self.bound_container_id => {
                 checked_revision(self.latest_revision, *state_id)?;
                 if !usize::try_from(*slot).is_ok_and(|index| index < CRAFTING_TABLE_SLOTS) {
                     return Err(FixtureCraftError::InvalidSlot(*slot));
@@ -238,6 +271,7 @@ impl FixtureCraft {
 
     fn observe_contents(
         &mut self,
+        container_id: i32,
         revision: i32,
         slots: &[Option<ItemStack>],
         carried: Option<ItemStack>,
@@ -256,7 +290,7 @@ impl FixtureCraft {
             }
             checked_revision(Some(pickup.before.revision), revision)?;
             let snapshot = CraftSnapshot {
-                container_id: FIXTURE_CRAFT_CONTAINER_ID,
+                container_id,
                 revision,
                 slots,
                 carried,
@@ -267,7 +301,7 @@ impl FixtureCraft {
             } else {
                 Status::NotConfirmed
             };
-            self.snapshot = Some(snapshot);
+            self.store_snapshot(snapshot);
             return Ok(true);
         }
         if self
@@ -284,7 +318,7 @@ impl FixtureCraft {
         }
 
         let snapshot = CraftSnapshot {
-            container_id: FIXTURE_CRAFT_CONTAINER_ID,
+            container_id,
             revision,
             slots,
             carried,
@@ -296,8 +330,16 @@ impl FixtureCraft {
             None if can_fill(&snapshot) => Status::Ready,
             None => Status::WaitingForSnapshot,
         };
-        self.snapshot = Some(snapshot);
+        self.store_snapshot(snapshot);
         Ok(true)
+    }
+
+    fn store_snapshot(&mut self, snapshot: CraftSnapshot) {
+        if self.aimed_menu && self.status == FixtureCraftStatus::NotConfirmed {
+            self.invalidate();
+        } else {
+            self.snapshot = Some(snapshot);
+        }
     }
 
     fn withdraw_snapshot(&mut self) {
@@ -321,10 +363,11 @@ impl FixtureCraft {
             return Err(FixtureCraftError::NotReady);
         }
         let snapshot = self.snapshot.as_ref().ok_or(FixtureCraftError::NotReady)?;
-        let packet = crafting_wire::encode_place_recipe_once(
-            FIXTURE_CRAFT_CONTAINER_ID,
-            FIXTURE_RECIPE_DISPLAY_ID,
-        )
+        let container_id = self.bound_container_id.ok_or(FixtureCraftError::NotReady)?;
+        if snapshot.container_id != container_id {
+            return Err(FixtureCraftError::NotReady);
+        }
+        let packet = crafting_wire::encode_place_recipe_once(container_id, FIXTURE_RECIPE_DISPLAY_ID)
         .map_err(FixtureCraftError::Wire)?;
         self.submitted = Some(Request {
             revision: snapshot.revision,
@@ -348,7 +391,7 @@ impl FixtureCraft {
         }
         let before = self.snapshot.as_ref().ok_or(FixtureCraftError::NotReady)?;
         let fill = self.submitted.ok_or(FixtureCraftError::NotReady)?;
-        if before.container_id != FIXTURE_CRAFT_CONTAINER_ID
+        if Some(before.container_id) != self.bound_container_id
             || self.latest_revision != Some(before.revision)
             || !output_verified(before, fill)
         {
@@ -390,30 +433,38 @@ impl FixtureCraft {
     /// A ghost display is not output; the bounded peer may report rejection
     /// this way. No decoding of general recipe catalogs is needed here.
     pub fn observe_ghost(&mut self, container_id: i32) {
-        if container_id == FIXTURE_CRAFT_CONTAINER_ID
-            && matches!(
-                self.status,
-                FixtureCraftStatus::FillPending | FixtureCraftStatus::PickupPending
-            )
+        if self.bound_container_id.is_some()
+            && ((self.aimed_menu && self.bound_container_id != Some(container_id))
+                || (self.bound_container_id == Some(container_id)
+                    && matches!(self.status, FixtureCraftStatus::FillPending | FixtureCraftStatus::PickupPending)))
         {
             self.invalidate();
         }
     }
 
     pub fn observe_close(&mut self, container_id: i32) {
-        if container_id == FIXTURE_CRAFT_CONTAINER_ID
-            && !matches!(
-                self.status,
-                FixtureCraftStatus::Disarmed | FixtureCraftStatus::Disconnected
-            )
-        {
-            self.snapshot = None;
-            self.status = FixtureCraftStatus::Closed;
+        match self.bound_container_id {
+            Some(bound) if bound == container_id => {
+                self.snapshot = None;
+                self.bound_container_id = None;
+                self.status = FixtureCraftStatus::Closed;
+            }
+            Some(_) if self.aimed_menu => self.invalidate(),
+            None if !self.aimed_menu
+                && container_id == FIXTURE_CRAFT_CONTAINER_ID
+                && !matches!(self.status, FixtureCraftStatus::Disarmed | FixtureCraftStatus::Disconnected) =>
+            {
+                // Preserve the legacy fixed-ID close even before Open Screen.
+                self.snapshot = None;
+                self.status = FixtureCraftStatus::Closed;
+            }
+            _ => {}
         }
     }
 
     pub fn disconnect(&mut self) {
         self.snapshot = None;
+        self.bound_container_id = None;
         self.status = FixtureCraftStatus::Disconnected;
     }
 
@@ -425,6 +476,7 @@ impl FixtureCraft {
                 | FixtureCraftStatus::Disconnected
         ) {
             self.snapshot = None;
+            self.bound_container_id = None;
             self.status = FixtureCraftStatus::NotConfirmed;
         }
     }
