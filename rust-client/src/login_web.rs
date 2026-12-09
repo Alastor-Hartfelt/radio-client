@@ -4,7 +4,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use js_sys::{ArrayBuffer, Function, Promise, Uint8Array};
+use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
 
@@ -51,6 +51,9 @@ const FIXTURE_CRAFT_CHOICE: CraftChoice = CraftChoice {
 const MESSAGE_LIMIT: usize = MAX_FRAME_BYTES + 3;
 const MAX_BROWSER_BUFFER: usize = 2 * 1024 * 1024;
 const EXCHANGE_LIMIT: usize = 8 * 1024 * 1024;
+const OBSERVATION_EXCHANGE_LIMIT: usize = 64 * 1024 * 1024;
+const OBSERVATION_JOIN_GRACE_MS: i32 = 15_000;
+const OBSERVATION_COMPLETE: &str = "Synthetic read-only Wisp observation completed";
 const DIRECT_SUSTAINED: &str = "Synthetic direct EaglerX interactive session completed";
 const SUSTAINED: &str = "Synthetic interactive session completed";
 const TERRAIN: &str = "Synthetic network terrain loaded";
@@ -124,6 +127,7 @@ struct LiveProbe {
     head_yaw_observed: bool,
     player_input_probe: bool,
     input_observed: bool,
+    observation_started: Option<f64>,
     readonly_inventory_probe: bool,
     readonly_inventory_panel: Option<(ReadonlyInventoryPanel, ReadonlyInventoryView)>,
     sidebar_observed: bool,
@@ -160,6 +164,7 @@ impl LiveProbe {
             head_yaw_observed: false,
             player_input_probe: false,
             input_observed: false,
+            observation_started: None,
             readonly_inventory_probe: false,
             readonly_inventory_panel: None,
             sidebar_observed: false,
@@ -232,6 +237,7 @@ struct Probe {
     window: Window,
     timer: Option<i32>,
     received: usize,
+    observation_minimum_ms: Option<i32>,
     opened: bool,
     done: bool,
     waiting_for_flush: bool,
@@ -301,7 +307,9 @@ impl Probe {
             Ok(()) => {
                 let _ = self.resolve.call1(
                     &JsValue::UNDEFINED,
-                    &JsValue::from_str(if matches!(self.transport, Transport::Direct) {
+                    &JsValue::from_str(if self.observation_minimum_ms.is_some() {
+                        OBSERVATION_COMPLETE
+                    } else if matches!(self.transport, Transport::Direct) {
                         DIRECT_SUSTAINED
                     } else if self.live.is_some() {
                         SUSTAINED
@@ -318,6 +326,28 @@ impl Probe {
                 let _ = self.reject.call1(&JsValue::UNDEFINED, &error);
             }
         }
+    }
+
+    fn stop_observation(&mut self) {
+        if self.done {
+            return;
+        }
+        let Some(minimum) = self.observation_minimum_ms else { return };
+        let quiet_transport = matches!(&self.transport, Transport::Wisp { stream, outbox, .. }
+            if stream.state() == WispState::Open && outbox.is_empty());
+        let observed = self.live.as_ref().is_some_and(|live| {
+            let now = self.window.performance().map(|clock| clock.now());
+            live.started && live.last_motion.is_some() &&
+                now.zip(live.observation_started)
+                    .is_some_and(|(now, start)| now - start >= f64::from(minimum))
+        });
+        if !observed || !quiet_transport || self.socket.ready_state() != WebSocket::OPEN {
+            self.settle(Err(JsValue::from_str("read-only observation ended before its duration, motion, or transport completed")));
+            return;
+        }
+        let result = self.engine.session_mut().finish_play_input()
+            .map_err(|err| JsValue::from_str(&format!("incomplete read-only observation: {err:?}")));
+        self.settle(result);
     }
 
     fn send_session_frames(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
@@ -416,6 +446,7 @@ impl Probe {
                 .live
                 .as_ref()
                 .is_some_and(|live| live.started && !live.craft_probe)
+            || self.observation_minimum_ms.is_some()
         {
             return Ok(());
         }
@@ -478,7 +509,7 @@ impl Probe {
     }
 
     fn send_selection(&mut self, slot: u8) -> Result<(), JsValue> {
-        if self.done || !self.live.as_ref().is_some_and(|live| live.started) {
+        if self.done || self.observation_minimum_ms.is_some() || !self.live.as_ref().is_some_and(|live| live.started) {
             return Ok(());
         }
         let bytes = self
@@ -878,6 +909,9 @@ impl Probe {
             )?;
             live.renderer = Some(renderer);
             live.started = true;
+            if self.observation_minimum_ms.is_some() {
+                live.observation_started = self.window.performance().map(|clock| clock.now());
+            }
             live.correction_revision = revision;
             Self::sync_sidebar(&self.window, self.engine.session(), live)?;
             if live.inventory_probe {
@@ -977,7 +1011,12 @@ impl Probe {
             Engine::Direct(_) => 1 + 2 + 2 + 2 * (1 + 255) + 4,
             Engine::Java(_) => MESSAGE_LIMIT,
         };
-        if size == 0 || size > limit || size > EXCHANGE_LIMIT.saturating_sub(self.received) {
+        let exchange_limit = if self.observation_minimum_ms.is_some() {
+            OBSERVATION_EXCHANGE_LIMIT
+        } else {
+            EXCHANGE_LIMIT
+        };
+        if size == 0 || size > limit || size > exchange_limit.saturating_sub(self.received) {
             return Err(JsValue::from_str(
                 "login fixture exceeded its receive limits",
             ));
@@ -1156,6 +1195,24 @@ pub fn probe_wisp_local_terrain(url: &str, username: &str) -> Result<Promise, Js
 #[wasm_bindgen]
 pub fn probe_wisp_local_interactive(url: &str, username: &str) -> Result<Promise, JsValue> {
     local_login(url, username, true, true, true, true)
+}
+
+/// An explicit, movement-only Wisp observer for an isolated operator backend.
+/// The TCP destination stays the same fixed virtual Wisp address; no public
+/// host, credentials, or permission changes can be supplied here.
+#[wasm_bindgen]
+pub fn probe_wisp_local_observe(
+    url: &str,
+    username: &str,
+    duration_ms: i32,
+) -> Result<Object, JsValue> {
+    if !(1_000..=600_000).contains(&duration_ms) {
+        return Err(JsValue::from_str("read-only observation duration must be 1000 through 600000 milliseconds"));
+    }
+    let output = Object::new();
+    let done = local_login_impl(url, username, true, true, true, true, Some((output.clone(), duration_ms)))?;
+    Reflect::set(&output, &JsValue::from_str("done"), &done)?;
+    Ok(output)
 }
 
 /// Keep a synthetic no-auth EaglerX v5 Play fixture on loopback alive.
@@ -1461,6 +1518,7 @@ fn local_direct_live(
         Some(live),
         true,
         true,
+        None,
     )
 }
 
@@ -1471,6 +1529,18 @@ fn local_login(
     test_spawn: bool,
     test_terrain: bool,
     interactive: bool,
+) -> Result<Promise, JsValue> {
+    local_login_impl(url, username, wisp, test_spawn, test_terrain, interactive, None)
+}
+
+fn local_login_impl(
+    url: &str,
+    username: &str,
+    wisp: bool,
+    test_spawn: bool,
+    test_terrain: bool,
+    interactive: bool,
+    observation: Option<(Object, i32)>,
 ) -> Result<Promise, JsValue> {
     let port = fixture_port(url)
         .ok_or_else(|| JsValue::from_str("login fixture requires ws://127.0.0.1:<port>"))?;
@@ -1510,6 +1580,7 @@ fn local_login(
         live,
         test_spawn,
         test_terrain,
+        observation,
     )
 }
 
@@ -1522,6 +1593,7 @@ fn start_probe(
     live: Option<LiveProbe>,
     test_spawn: bool,
     test_terrain: bool,
+    observation: Option<(Object, i32)>,
 ) -> Result<Promise, JsValue> {
     let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
@@ -1529,6 +1601,11 @@ fn start_probe(
             .take()
             .expect("Promise initializer executes once");
         let interactive = live.is_some();
+        let observation_minimum_ms = observation.as_ref().map(|(_, ms)| *ms);
+        let timeout_ms = observation_minimum_ms.map_or(
+            if interactive { 15_000 } else { DEADLINE_MS },
+            |ms| ms + OBSERVATION_JOIN_GRACE_MS,
+        );
         let probe = Rc::new(RefCell::new(Probe {
             transport,
             test_spawn,
@@ -1539,6 +1616,7 @@ fn start_probe(
             window: window.clone(),
             timer: None,
             received: 0,
+            observation_minimum_ms,
             opened: false,
             done: false,
             waiting_for_flush: false,
@@ -1546,6 +1624,20 @@ fn start_probe(
             reject,
         }));
 
+        if let Some((output, _)) = observation.as_ref() {
+            let weak = Rc::downgrade(&probe);
+            let stop = Closure::<dyn FnMut()>::new(move || {
+                if let Some(probe) = weak.upgrade() {
+                    if let Ok(mut state) = probe.try_borrow_mut() {
+                        state.stop_observation();
+                    }
+                }
+            }).into_js_value();
+            if !matches!(Reflect::set(output, &JsValue::from_str("stop"), &stop), Ok(true)) {
+                probe.borrow_mut().settle(Err(JsValue::from_str("could not mount the observation stop control")));
+                return;
+            }
+        }
         let state = Rc::clone(&probe);
         let open = Closure::wrap(Box::new(move |_: Event| {
             let mut state = state.borrow_mut();
@@ -1635,7 +1727,7 @@ fn start_probe(
         .into_js_value();
         match window.set_timeout_with_callback_and_timeout_and_arguments_0(
             timeout.unchecked_ref(),
-            if interactive { 15_000 } else { DEADLINE_MS },
+            timeout_ms,
         ) {
             Ok(timer) => probe.borrow_mut().timer = Some(timer),
             Err(e) => probe.borrow_mut().settle(Err(e)),
