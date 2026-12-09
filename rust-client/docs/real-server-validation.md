@@ -100,6 +100,28 @@ WebGPU lifecycle, and actual WebGPU pixels separate. This remains an
 independently authored synthetic peer, not the actual-server and gameplay
 check below.
 
+## Aimed crafting-table sequence
+
+The separate `local-craft.html` harness uses its own fixed same-origin
+loopback socket. It presents the single dry Crafting Table state 5310 as
+a full cube with original flat colors, not Mojang textures. A trusted
+desktop right-click on the resident, in-range table can send one main-hand
+Use Item On (Java 26.2 `0x42`), only after authoritative player inventory
+shows an empty selected slot. No swing, local menu, or optimistic
+inventory change is generated. An ACK does not open anything.
+
+The test requires the expected server Open Screen (`0x3b`), the exact
+fixture container 2 and crafting menu type 12, and a fresh whole-menu
+snapshot before recipe fill is enabled. One oak-plank pickup still needs
+a newer authoritative whole-menu snapshot showing the matching result,
+cleared inputs and carried stack. Slot updates and cursor updates alone
+lack a common transaction identifier and cannot prove acceptance.
+
+This is a desktop WebGL2 synthetic fixture, not proof of compatibility with
+a live world, arbitrary menu IDs, other recipes, or touch interactions.
+The ordinary Rust preview and the separate read-only Local Play page are
+not made into crafting clients by this test.
+
 ## Separate transport smoke from playability
 
 Start with a configuration or first-column smoke test through the selected transport. A successful configuration proves only that the offline login and configuration exchange completed. The first-column probe closes once it can render one recognized world column; moving afterward is local and does not prove the server accepted movement. The ordinary interactive fixture has a short timeout. The separate observer can verify a longer route and reconnect, but its no-item-action scope cannot establish the full playability check below.
