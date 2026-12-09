@@ -170,6 +170,8 @@ pub mod server_links;
 
 pub mod command_tree_wire;
 pub mod player_info_wire;
+#[cfg(any(target_arch = "wasm32", test))]
+mod preview_dimension;
 mod preview_player_presence;
 pub mod player_input_wire;
 pub mod recipe_sync_wire;
