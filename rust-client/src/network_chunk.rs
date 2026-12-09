@@ -6,7 +6,10 @@ use crate::{
     chunk_sections::{ChunkSections, ChunkSectionsError},
     chunk_wire::{decode_chunk_with_light, decode_light_update, ChunkError},
     dimension::DimensionLayout,
-    terrain_view::{network_preview_voxel, project_column, ProjectedColumn, TerrainViewError},
+    terrain_view::{
+        network_preview_voxel_with_policy, project_column, ProjectedColumn, ProjectionPolicy,
+        TerrainViewError,
+    },
     world::World,
 };
 
@@ -85,10 +88,35 @@ impl NetworkChunk {
         Self::decode_and_take_light(payload, layout, biome_id_limit).map(|(chunk, _)| chunk)
     }
 
+    /// A fixture may preserve otherwise unverified but valid raw states.
+    pub fn decode_with_policy(
+        payload: &[u8],
+        layout: DimensionLayout,
+        biome_id_limit: u32,
+        policy: ProjectionPolicy,
+    ) -> Result<Self, NetworkChunkError> {
+        Self::decode_and_take_light_with_policy(payload, layout, biome_id_limit, policy)
+            .map(|(chunk, _)| chunk)
+    }
+
     pub fn decode_and_take_light(
         payload: &[u8],
         layout: DimensionLayout,
         biome_id_limit: u32,
+    ) -> Result<(Self, NetworkLight), NetworkChunkError> {
+        Self::decode_and_take_light_with_policy(
+            payload,
+            layout,
+            biome_id_limit,
+            ProjectionPolicy::VerifiedOnly,
+        )
+    }
+
+    pub fn decode_and_take_light_with_policy(
+        payload: &[u8],
+        layout: DimensionLayout,
+        biome_id_limit: u32,
+        policy: ProjectionPolicy,
     ) -> Result<(Self, NetworkLight), NetworkChunkError> {
         let chunk = decode_chunk_with_light(payload).map_err(NetworkChunkError::Envelope)?;
         let column = [chunk.x, chunk.z];
@@ -103,9 +131,10 @@ impl NetworkChunk {
         )
         .map_err(NetworkChunkError::Sections)?;
         let mut world = World::default();
-        let projected =
-            project_column(&mut world, column, layout, &sections, network_preview_voxel)
-                .map_err(NetworkChunkError::Projection)?;
+        let projected = project_column(&mut world, column, layout, &sections, |state| {
+            network_preview_voxel_with_policy(state, policy)
+        })
+        .map_err(NetworkChunkError::Projection)?;
         Ok((
             Self {
                 column,
@@ -121,6 +150,99 @@ impl NetworkChunk {
 mod tests {
     use super::*;
     use crate::{network_nbt::decode_prefix, terrain_view::PreviewMaterial};
+
+    #[test]
+    fn opted_in_chunk_and_raw_updates_share_projection_and_bounds() {
+        use crate::{
+            protocol::encode_varint,
+            terrain_cache::{TerrainCache, TerrainCacheError},
+            terrain_view::unverified_raw_state,
+        };
+        let wire = b"\x0a\x03\x00\x05min_y\x00\x00\x00\x00\x03\x00\x06height\x00\x00\x00\x10\x01\x00\x0chas_skylight\x01\x00";
+        let layout = DimensionLayout::decode(decode_prefix(wire).unwrap().0).unwrap();
+        let payload = |raw| {
+            let mut payload = vec![0; 9]; // [0, 0] with no heightmaps
+            let mut section = vec![0x10, 0, 0, 0, 0];
+            encode_varint(raw as i32, &mut section);
+            section.extend([0, 0]);
+            encode_varint(section.len() as i32, &mut payload);
+            payload.extend(section);
+            payload.extend([0; 7]);
+            payload
+        };
+        let policy = ProjectionPolicy::IncludeUnverified;
+        let last = BLOCK_STATE_ID_LIMIT - 1;
+        let initial = payload(last);
+        assert!(matches!(
+            NetworkChunk::decode(&initial, layout, 1),
+            Err(NetworkChunkError::Projection(TerrainViewError::UnknownState {
+                state, position: [0, 0, 0]
+            })) if state == last
+        ));
+        assert!(matches!(
+            NetworkChunk::decode_with_policy(&payload(BLOCK_STATE_ID_LIMIT), layout, 1, policy),
+            Err(NetworkChunkError::Sections(_))
+        ));
+
+        let mut cache = TerrainCache::new(1).unwrap();
+        let rejected = NetworkChunk::decode_with_policy(&initial, layout, 1, policy).unwrap();
+        assert!(matches!(
+            cache.insert(rejected),
+            Err(TerrainCacheError::UnverifiedProjectionDisabled {
+                section: [0, 0, 0],
+                ..
+            })
+        ));
+        let (chunk, _) =
+            NetworkChunk::decode_and_take_light_with_policy(&initial, layout, 1, policy).unwrap();
+        cache.insert_with_policy(chunk, policy).unwrap();
+        let at = [0, 5, 8];
+        let initial_state = cache.world().block(0, 5, 8);
+        assert_eq!(unverified_raw_state(initial_state), Some(last));
+        assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 4096);
+        assert_eq!(
+            cache.apply_blocks(&[(at, 2)]),
+            Err(TerrainCacheError::UnmappedBlockState {
+                position: at,
+                state: 2
+            })
+        );
+        assert_eq!(
+            cache
+                .apply_blocks_with_policy(&[(at, 2)], policy)
+                .unwrap()
+                .changed,
+            1
+        );
+        assert_eq!(unverified_raw_state(cache.world().block(0, 5, 8)), Some(2));
+        assert_eq!(
+            cache
+                .apply_blocks_with_policy(&[(at, last)], policy)
+                .unwrap()
+                .changed,
+            1
+        );
+        assert_eq!(cache.world().block(0, 5, 8), initial_state);
+        let late_invalid = [([0, 5, 9], 1), (at, initial_state)];
+        assert_eq!(
+            cache.apply_blocks_with_policy(&late_invalid, policy),
+            Err(TerrainCacheError::InvalidBlockState {
+                position: at,
+                state: initial_state
+            })
+        );
+        assert_eq!(cache.world().block(0, 5, 9), initial_state);
+        assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 4096);
+        assert_eq!(
+            cache
+                .apply_blocks_with_policy(&[(at, 15_293)], policy)
+                .unwrap()
+                .changed,
+            1
+        );
+        assert_eq!(cache.world().block(0, 5, 8), 0);
+        assert_eq!(cache.column([0, 0]).unwrap().solid_blocks, 4095);
+    }
 
     #[test]
     fn authoritative_palette_and_neighbor_updates_keep_all_slab_properties() {

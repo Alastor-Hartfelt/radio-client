@@ -4,7 +4,10 @@ use std::collections::VecDeque;
 use crate::{
     block_registry::is_valid_state_id,
     network_chunk::NetworkChunk,
-    terrain_view::{network_preview_voxel, ProjectedColumn, MAX_PREVIEW_SECTIONS_PER_COLUMN},
+    terrain_view::{
+        is_verified_projected_state, network_preview_voxel_with_policy, unverified_raw_state,
+        ProjectedColumn, ProjectionPolicy, MAX_PREVIEW_SECTIONS_PER_COLUMN,
+    },
     world::{World, AIR},
 };
 
@@ -24,6 +27,8 @@ pub enum TerrainCacheError {
     InvalidColumnCoordinates { column: [i32; 2] },
     InvalidSectionRange { first: i32, count: usize },
     ForeignSection { section: [i32; 3] },
+    InvalidProjectedBlockState { section: [i32; 3], state: u32 },
+    UnverifiedProjectionDisabled { section: [i32; 3], state: u32 },
     SolidBlockCountMismatch { declared: usize, actual: usize },
     TooManyBlockUpdates { count: usize },
     BlockCoordinatesOutOfBounds { position: [i32; 3] },
@@ -82,7 +87,17 @@ impl TerrainCache {
     /// written column is evicted only when inserting a new column at capacity.
     /// The return value identifies the evicted column for renderer invalidation.
     pub fn insert(&mut self, chunk: NetworkChunk) -> Result<Option<[i32; 2]>, TerrainCacheError> {
-        validate(&chunk)?;
+        self.insert_with_policy(chunk, ProjectionPolicy::VerifiedOnly)
+    }
+
+    /// Accept canonical unverified markers only when this fixture explicitly
+    /// opts in. A malformed column never evicts or modifies loaded data.
+    pub fn insert_with_policy(
+        &mut self,
+        chunk: NetworkChunk,
+        policy: ProjectionPolicy,
+    ) -> Result<Option<[i32; 2]>, TerrainCacheError> {
+        validate(&chunk, policy)?;
         let existing = self.unload(chunk.column);
         let evicted = if !existing && self.columns.len() == self.capacity {
             self.columns.pop_front().map(|(column, _)| {
@@ -105,6 +120,16 @@ impl TerrainCache {
         &mut self,
         updates: &[([i32; 3], u32)],
     ) -> Result<BlockBatchReport, TerrainCacheError> {
+        self.apply_blocks_with_policy(updates, ProjectionPolicy::VerifiedOnly)
+    }
+
+    /// Use the same raw-state projection policy selected for full columns.
+    /// Wire updates always carry raw IDs, never pre-tagged World values.
+    pub fn apply_blocks_with_policy(
+        &mut self,
+        updates: &[([i32; 3], u32)],
+        policy: ProjectionPolicy,
+    ) -> Result<BlockBatchReport, TerrainCacheError> {
         if updates.len() > MAX_BLOCK_UPDATES_PER_BATCH {
             return Err(TerrainCacheError::TooManyBlockUpdates {
                 count: updates.len(),
@@ -123,7 +148,7 @@ impl TerrainCache {
             if !is_valid_state_id(state) {
                 return Err(TerrainCacheError::InvalidBlockState { position, state });
             }
-            let material = network_preview_voxel(state)
+            let material = network_preview_voxel_with_policy(state, policy)
                 .ok_or(TerrainCacheError::UnmappedBlockState { position, state })?;
             let Some(index) = self.columns.iter().position(|entry| entry.0 == column) else {
                 report.ignored_unloaded += 1;
@@ -171,7 +196,7 @@ fn valid_column(column: [i32; 2]) -> bool {
         .all(|coord| (-HORIZONTAL_COLUMN_LIMIT..HORIZONTAL_COLUMN_LIMIT).contains(&coord))
 }
 
-fn validate(chunk: &NetworkChunk) -> Result<(), TerrainCacheError> {
+fn validate(chunk: &NetworkChunk, policy: ProjectionPolicy) -> Result<(), TerrainCacheError> {
     if !valid_column(chunk.column) {
         return Err(TerrainCacheError::InvalidColumnCoordinates {
             column: chunk.column,
@@ -199,7 +224,17 @@ fn validate(chunk: &NetworkChunk) -> Result<(), TerrainCacheError> {
         if [x, z] != chunk.column || !(first..end).contains(&y) {
             return Err(TerrainCacheError::ForeignSection { section });
         }
-        actual += blocks.iter().filter(|&&block| block != AIR).count();
+        for &state in blocks.iter().filter(|&&block| block != AIR) {
+            if !is_verified_projected_state(state) {
+                if unverified_raw_state(state).is_none() {
+                    return Err(TerrainCacheError::InvalidProjectedBlockState { section, state });
+                }
+                if policy != ProjectionPolicy::IncludeUnverified {
+                    return Err(TerrainCacheError::UnverifiedProjectionDisabled { section, state });
+                }
+            }
+            actual += 1;
+        }
     }
     if solid_blocks != actual {
         return Err(TerrainCacheError::SolidBlockCountMismatch {
@@ -347,6 +382,35 @@ mod tests {
             cache.world().block(0, -16, 0),
             PreviewMaterial::Stone as u32
         );
+    }
+
+    #[test]
+    fn forged_world_tags_and_untagged_unknowns_cannot_evict_resident_data() {
+        let mut cache = TerrainCache::new(1).unwrap();
+        cache.insert(decoded([0, 0], 1)).unwrap();
+        for state in [
+            13_336,
+            0x8000,
+            0x8000 | 9,
+            0x8000 | 13_398,
+            0xffff,
+            0x1_8002,
+        ] {
+            let mut foreign = decoded([1, 0], 1);
+            foreign.world.set_block(16, -16, 0, state);
+            assert_eq!(
+                cache.insert_with_policy(foreign, ProjectionPolicy::IncludeUnverified),
+                Err(TerrainCacheError::InvalidProjectedBlockState {
+                    section: [1, -1, 0],
+                    state,
+                })
+            );
+            assert_eq!(cache.columns().len(), 1);
+            assert_eq!(
+                cache.world().block(0, -16, 0),
+                PreviewMaterial::Stone as u32
+            );
+        }
     }
 
     #[test]
