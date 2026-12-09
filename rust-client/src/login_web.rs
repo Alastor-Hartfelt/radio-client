@@ -1707,6 +1707,7 @@ impl Probe {
                 live.half_step_probe,
                 live.stair_ascent_probe,
                 live.creative_trial.is_some(),
+                false, // no placement entry enabled yet
                 self.direct_observation.is_some() || self.direct_preview_leaving.is_some(),
                 self.direct_preview_leaving.is_some()
                     && self.window.navigator().max_touch_points() > 0
