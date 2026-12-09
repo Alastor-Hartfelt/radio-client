@@ -27,7 +27,7 @@ use crate::{
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
-    loopback_fixture::{combined_target_from_href, craft_target_from_href, port as fixture_port, HOST},
+    loopback_fixture::{combined_target_from_href, craft_target_from_href, door_target_from_href, port as fixture_port, HOST},
     offline_session::{CombatVictim, OfflineSession, Phase, PlayerLoadRequest, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     player_input_wire::PlayerInput,
@@ -59,6 +59,7 @@ const OBSERVATION_EXCHANGE_LIMIT: usize = 64 * 1024 * 1024;
 const OBSERVATION_JOIN_GRACE_MS: i32 = 15_000;
 const OBSERVATION_COMPLETE: &str = "Synthetic read-only Wisp observation completed";
 const COMBINED_WEBGPU_ABORTED: &str = "combined WebGPU fixture aborted";
+const DIRECT_DOOR: &str = "Synthetic direct EaglerX door passage completed";
 const DIRECT_COMBINED: &str = "Synthetic direct EaglerX combined local play completed";
 const DIRECT_SUSTAINED: &str = "Synthetic direct EaglerX interactive session completed";
 const SUSTAINED: &str = "Synthetic interactive session completed";
@@ -118,6 +119,53 @@ fn enqueue_wisp(outbox: &mut WispOutbox, bytes: &[u8]) -> Result<(), JsValue> {
         .map_err(|e| JsValue::from_str(&format!("Wisp outbox exceeded its limits: {e:?}")))
 }
 
+/// Sent movement samples must enter an end of the scoped door cell,
+/// traverse its center while grounded, and exit through the opposite end.
+struct DoorPassage {
+    lower: BlockPosition,
+    from_north: Option<bool>,
+    entered: bool,
+    last_z: Option<f64>,
+    crossed: bool,
+}
+
+impl DoorPassage {
+    fn new(lower: BlockPosition) -> Self {
+        Self { lower, from_north: None, entered: false, last_z: None, crossed: false }
+    }
+
+    fn observe(&mut self, camera: Camera, grounded: bool, collided: bool) {
+        let [x, eye, z] = camera.position.map(f64::from);
+        let relative_z = z - f64::from(self.lower.z);
+        if !grounded || collided
+            || (x - f64::from(self.lower.x) - 0.5).abs() > 0.22
+            || (eye - f64::from(EYE_HEIGHT) - f64::from(self.lower.y)).abs() > 0.2
+            || !(-5.0..=6.0).contains(&relative_z)
+        {
+            *self = Self::new(self.lower);
+            return;
+        }
+        if self.last_z.is_some_and(|last| (last - z).abs() > 1.25) {
+            *self = Self::new(self.lower);
+        }
+        self.last_z = Some(z);
+        let side = if relative_z <= 0.0 {
+            Some(true)
+        } else if relative_z >= 1.0 {
+            Some(false)
+        } else {
+            None
+        };
+        match (self.from_north, side) {
+            (None, Some(side)) => self.from_north = Some(side),
+            (Some(_), None) => self.entered = true,
+            (Some(start), Some(side)) if side != start && self.entered => self.crossed = true,
+            (Some(start), Some(side)) if side == start && !self.crossed => self.entered = false,
+            _ => {}
+        }
+    }
+}
+
 struct LiveProbe {
     gpu: Option<LiveGpuHooks>,
     inventory_probe: bool,
@@ -128,6 +176,7 @@ struct LiveProbe {
     craft_probe: bool,
     craft_pickup_probe: bool,
     craft_table_probe: bool,
+    door_probe: bool,
     entity_visual_probe: bool,
     hurt_observed: bool,
     sidebar_probe: bool,
@@ -158,6 +207,7 @@ struct LiveProbe {
     craft_close_proof: FixtureCraftCloseProof,
     craft_close_origin: Option<[f64; 2]>,
     craft_resume_observed: bool,
+    door_passage: Option<DoorPassage>,
     terrain: Rc<RefCell<LiveTerrain>>,
     renderer: Option<LiveFixtureHandle>,
     started: bool,
@@ -180,6 +230,7 @@ impl LiveProbe {
             craft_probe: false,
             craft_pickup_probe: false,
             craft_table_probe: false,
+            door_probe: false,
             entity_visual_probe: false,
             hurt_observed: false,
             sidebar_probe: false,
@@ -210,6 +261,7 @@ impl LiveProbe {
             craft_close_proof: FixtureCraftCloseProof::None,
             craft_close_origin: None,
             craft_resume_observed: false,
+            door_passage: None,
             terrain: Rc::new(RefCell::new(LiveTerrain {
                 cache: TerrainCache::new(4)
                     .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
@@ -233,6 +285,8 @@ impl LiveProbe {
                 motion_anchor_ready: false,
                 motion_epoch: 0,
                 player_load_request: None,
+                door_open_proof: None,
+                door_rendered_open: None,
                 mining_hand: None,
                 mining_attempt_interrupted: false,
                 mining_continuation: false,
@@ -371,6 +425,8 @@ impl Probe {
                     &JsValue::UNDEFINED,
                     &JsValue::from_str(if self.observation_minimum_ms.is_some() {
                         OBSERVATION_COMPLETE
+                    } else if self.live.as_ref().is_some_and(|live| live.door_probe) {
+                        DIRECT_DOOR
                     } else if self.live.as_ref().is_some_and(|live| live.combined_play) {
                         DIRECT_COMBINED
                     } else if matches!(self.transport, Transport::Direct) {
@@ -497,11 +553,28 @@ impl Probe {
             let dz = f64::from(camera.position[2]) - z;
             dx * dx + dz * dz >= 0.05_f64.powi(2)
         });
+        let rendered_door = if live.door_probe {
+            let terrain = live.terrain.borrow();
+            terrain.door_rendered_open.filter(|lower| terrain.door_open_proof == Some(*lower))
+        } else {
+            None
+        };
         self.send_session_frames(&bytes)?;
         if !bytes.is_empty() {
             if let Some(live) = &mut self.live {
                 live.combined_motion_observed |= displaced;
                 live.craft_resume_observed |= resumed_craft_motion;
+                if let Some(lower) = rendered_door {
+                    let passage = live.door_passage.get_or_insert_with(|| DoorPassage::new(lower));
+                    if passage.lower != lower {
+                        *passage = DoorPassage::new(lower);
+                    }
+                    if !passage.crossed {
+                        passage.observe(camera, on_ground, collided);
+                    }
+                } else if live.door_probe {
+                    live.door_passage = None;
+                }
             }
         }
         Ok(())
@@ -528,6 +601,9 @@ impl Probe {
     }
 
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+        if self.live.as_ref().is_some_and(|live| live.door_probe) {
+            return self.send_fixture_door_use(target, command);
+        }
         if self.live.as_ref().is_some_and(|live| live.craft_table_probe) {
             return self.send_fixture_table_use(target, command);
         }
@@ -585,6 +661,26 @@ impl Probe {
             .session_mut()
             .encode_block_action(Self::block_action_hit(hit), matches!(command, FixtureAction::Break))
             .map_err(|e| JsValue::from_str(&format!("fixture action failed: {e:?}")))?;
+        if !bytes.is_empty() {
+            self.send_session_frames(&bytes)?;
+        }
+        Ok(())
+    }
+
+    fn send_fixture_door_use(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
+        let ActionTarget::Block(hit) = target else { return Ok(()) };
+        if self.done
+            || !matches!(command, FixtureAction::Use)
+            || !matches!(&self.transport, Transport::Direct)
+            || !self.engine.session().fixture_door_use_ready()
+        {
+            return Ok(());
+        }
+        let pair = self.live.as_ref().filter(|live| live.started && live.door_probe)
+            .and_then(|live| browser::verified_oak_door_pair(&live.terrain.borrow(), hit));
+        let Some(pair) = pair else { return Ok(()) };
+        let bytes = self.engine.session_mut().encode_fixture_door_use(Self::block_action_hit(hit), pair)
+            .map_err(|_| JsValue::from_str("could not encode fixture oak-door use"))?;
         if !bytes.is_empty() {
             self.send_session_frames(&bytes)?;
         }
@@ -701,7 +797,7 @@ impl Probe {
     fn send_selection(&mut self, slot: u8) -> Result<(), JsValue> {
         if self.done || self.observation_minimum_ms.is_some()
             || !self.live.as_ref().is_some_and(|live| {
-                live.started && !live.system_chat_probe && !live.craft_table_probe && live.terrain.borrow().motion_anchor_ready
+                live.started && !live.system_chat_probe && !live.craft_table_probe && !live.door_probe && live.terrain.borrow().motion_anchor_ready
             })
         {
             return Ok(());
@@ -948,6 +1044,7 @@ impl Probe {
         let updates = self.engine.session_mut().take_scene_updates();
         let reset_scene = updates.iter().any(|update| matches!(update, SceneUpdate::Reset));
         if reset_scene {
+            live.door_passage = None;
             live.combined_anchor = None;
             live.combined_motion_observed = false;
             if live.craft_table_probe {
@@ -1177,6 +1274,14 @@ impl Probe {
             let session = self.engine.session();
             let mut terrain = live.terrain.borrow_mut();
             terrain.player_load_request = session.player_load_request();
+            if live.door_probe {
+                let proof = session.fixture_door_open_proof();
+                if terrain.door_open_proof != proof {
+                    terrain.door_open_proof = proof;
+                    terrain.door_rendered_open = None;
+                    live.door_passage = None;
+                }
+            }
             if live.mining_probe {
                 Self::sync_mining(session, &mut terrain);
             }
@@ -1204,6 +1309,7 @@ impl Probe {
             browser::camera_from_spawn(spawn.position, spawn.rotation.yaw, spawn.rotation.pitch)?;
         live.terrain.borrow_mut().motion_anchor_ready = true;
         if live.started && live.correction_revision != revision {
+            live.door_passage = None;
             if live.combined_play {
                 live.combined_anchor = Some([camera.position[0], camera.position[2]]);
             }
@@ -1296,6 +1402,7 @@ impl Probe {
                 }),
                 mining,
                 live.craft_table_probe,
+                live.door_probe,
             )?;
             live.renderer = Some(renderer);
             live.started = true;
@@ -1872,6 +1979,26 @@ pub fn probe_eagler_local_craft_table() -> Result<Promise, JsValue> {
     )
 }
 
+/// Exercise one authoritative oak-door passage on the exact loopback page.
+#[wasm_bindgen]
+pub fn probe_eagler_local_door() -> Result<Promise, JsValue> {
+    let invalid = || JsValue::from_str("door requires the exact loopback fixture page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location"))
+        .map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let url = door_target_from_href(&href).ok_or_else(invalid)?;
+    local_direct_live(
+        &url,
+        "Radio",
+        DirectFixtureOptions {
+            door_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Start the strict combined fixture from its exact same-origin loopback page.
 #[wasm_bindgen]
 pub fn probe_eagler_local_combined_play() -> Result<Promise, JsValue> {
@@ -2058,6 +2185,7 @@ struct DirectFixtureOptions {
     craft_probe: bool,
     craft_pickup_probe: bool,
     craft_table_probe: bool,
+    door_probe: bool,
     entity_visual_probe: bool,
     hurt_probe: bool,
     sidebar_probe: bool,
@@ -2083,6 +2211,10 @@ fn local_direct_live(
         .session_mut()
         .set_fixture_projection(options.projection_policy)
         .map_err(|e| JsValue::from_str(&format!("invalid fixture projection: {e:?}")))?;
+    if options.door_probe {
+        session.session_mut().arm_fixture_door_use()
+            .map_err(|_| JsValue::from_str("could not arm fixture oak-door use"))?;
+    }
     if options.craft_table_probe {
         session.session_mut().arm_fixture_table_acquisition()
             .map_err(|_| JsValue::from_str("could not arm fixture crafting table acquisition"))?;
@@ -2132,6 +2264,7 @@ fn local_direct_live(
     live.craft_probe = options.craft_probe;
     live.craft_pickup_probe = options.craft_pickup_probe;
     live.craft_table_probe = options.craft_table_probe;
+    live.door_probe = options.door_probe;
     live.entity_visual_probe = options.entity_visual_probe;
     live.sidebar_probe = options.sidebar_probe;
     live.system_chat_probe = options.system_chat_probe;
@@ -2355,7 +2488,14 @@ fn start_probe(
                 return;
             }
             let has_fixture_evidence = state.live.as_ref().is_some_and(|live| {
-                live.started && if live.combined_play {
+                live.started && if live.door_probe {
+                    live.door_passage.as_ref().is_some_and(|passage| {
+                        let terrain = live.terrain.borrow();
+                        passage.crossed
+                            && terrain.door_open_proof == Some(passage.lower)
+                            && terrain.door_rendered_open == Some(passage.lower)
+                    })
+                } else if live.combined_play {
                     live.combined_motion_observed
                         && live.system_chat_observed
                         && live.system_chat_panel.as_ref().and_then(Weak::upgrade).is_some()
@@ -2391,7 +2531,9 @@ fn start_probe(
                     })
                 } else {
                     Err(JsValue::from_str(
-                        if state.live.as_ref().is_some_and(|live| live.combined_play) {
+                        if state.live.as_ref().is_some_and(|live| live.door_probe) {
+                            "direct door fixture closed before authoritative passage"
+                        } else if state.live.as_ref().is_some_and(|live| live.combined_play) {
                             "direct combined local fixture closed before complete evidence"
                         } else {
                             "direct fixture closed before clean interactive completion"
