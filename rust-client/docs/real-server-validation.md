@@ -43,9 +43,20 @@ terms. Configuration mode stops before Play. Terrain mode stops after its
 first rendered column; neither is a sustained playability test. Do not run it
 against a production world or assume it proves Direct EaglerX compatibility.
 
+The separately opted-in local Wisp observer may be used on that same authorized,
+already-running disposable backend to check five minutes after rendered Play
+and a fresh reconnect. Run `--mode observe` with the same numeric port and
+authorization. It sends ordinary protocol replies and bounded movement, not
+block, item, inventory, or entity actions. The disposable requirement still
+matters: vanilla login and movement can generate chunks or persist player state
+even without item interactions. The observer reports bounded evidence, does
+not print packet payloads or credentials, and stops on a first failure. Testing
+the observer against the synthetic TCP peer does not verify a real server.
+
+
 ## Separate transport smoke from playability
 
-Start with a configuration or first-column smoke test through the selected transport. A successful configuration proves only that the offline login and configuration exchange completed. The first-column probe closes once it can render one recognized world column; moving afterward is local and does not prove the server accepted movement. The current interactive fixture also has a short safety timeout, so it cannot stand in for the five-minute acceptance test below.
+Start with a configuration or first-column smoke test through the selected transport. A successful configuration proves only that the offline login and configuration exchange completed. The first-column probe closes once it can render one recognized world column; moving afterward is local and does not prove the server accepted movement. The ordinary interactive fixture has a short timeout. The separate observer can verify a longer route and reconnect, but its no-item-action scope cannot establish the full playability check below.
 
 A pass through Wisp does not verify Direct EaglerX. Keep the two results separate and record the first unsupported packet or block state by numeric ID if a check stops. Never relax the normal protocol checks just to make a smoke result pass. A placeholder-render test, if explicitly requested, is separate from block-for-block accuracy.
 
@@ -69,7 +80,7 @@ proxies cover compact snow and the plain, chiseled, cut and smooth sandstone
 and red sandstone variants. Verified oak, spruce and birch planks, logs
 and wood also use full-cube flat proxies; log and wood axes share one bark
 color per species, not vanilla texture or rotation behavior. Ice, glass,
-stripped logs, leaves and fluids remain outside this slice.
+stripped logs, leaves and fluids remain outside this slice. Soul sand keeps its full outline and mesh but its separate collision box is 14/16 high. Slowdown, Soul Speed, soul fire and textures are not simulated.
 
 ## Entity feedback scope
 
