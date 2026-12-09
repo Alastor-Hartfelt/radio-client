@@ -21,7 +21,7 @@ use crate::{
     entity_hurt_visual::{EntityHurtFlash, EntityLifetime},
     entity_visual::EntityVisual,
     fixture_craft::FixtureCraftStatus,
-    interactions::{BlockFace, BlockHit, BlockPosition},
+    interactions::{BlockFace, BlockHit, BlockPosition, DigAction},
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
@@ -34,7 +34,7 @@ use crate::{
     terrain_cache::TerrainCache,
     terrain_view::ProjectionPolicy,
     voxel_collision::EYE_HEIGHT,
-    voxel_target::Face,
+    voxel_target::{Face, Hit},
     wisp_outbox::WispOutbox,
     wisp_v1::{WispClientClose, WispError, WispEvent, WispServerClose, WispState, WispTcpStream},
 };
@@ -118,6 +118,7 @@ struct LiveProbe {
     jump_probe: bool,
     touch_probe: bool,
     placement_probe: bool,
+    mining_probe: bool,
     craft_probe: bool,
     entity_visual_probe: bool,
     hurt_observed: bool,
@@ -155,6 +156,7 @@ impl LiveProbe {
             jump_probe: false,
             touch_probe: false,
             placement_probe: false,
+            mining_probe: false,
             craft_probe: false,
             entity_visual_probe: false,
             hurt_observed: false,
@@ -197,6 +199,7 @@ impl LiveProbe {
                 motion_anchor_ready: false,
                 motion_epoch: 0,
                 player_load_request: None,
+                mining_empty_hand: false,
             })),
             renderer: None,
             started: false,
@@ -455,7 +458,8 @@ impl Probe {
                 .live
                 .as_ref()
                 .is_some_and(|live| {
-                    live.started && !live.craft_probe && live.terrain.borrow().motion_anchor_ready
+                    live.started && !live.craft_probe && !live.mining_probe
+                        && live.terrain.borrow().motion_anchor_ready
                 })
             || self.observation_minimum_ms.is_some()
         {
@@ -492,6 +496,18 @@ impl Probe {
                 return Ok(());
             }
         };
+        let bytes = self
+            .engine
+            .session_mut()
+            .encode_block_action(Self::block_action_hit(hit), matches!(command, FixtureAction::Break))
+            .map_err(|e| JsValue::from_str(&format!("fixture action failed: {e:?}")))?;
+        if !bytes.is_empty() {
+            self.send_session_frames(&bytes)?;
+        }
+        Ok(())
+    }
+
+    fn block_action_hit(hit: Hit) -> BlockHit {
         let [x, y, z] = hit.block;
         let face = match hit.face {
             Face::Down => BlockFace::Down,
@@ -501,22 +517,39 @@ impl Probe {
             Face::West => BlockFace::West,
             Face::East => BlockFace::East,
         };
-        let hit = BlockHit {
+        BlockHit {
             position: BlockPosition { x, y, z },
             face,
             cursor: hit.cursor,
             inside_block: false,
             world_border: false,
-        };
+        }
+    }
+
+    fn send_mining(&mut self, hit: Hit, action: DigAction) -> Result<bool, JsValue> {
+        if self.done
+            || self.observation_minimum_ms.is_some()
+            || !matches!(&self.transport, Transport::Direct)
+            || !self.live.as_ref().is_some_and(|live| {
+                if !live.started || !live.mining_probe {
+                    return false;
+                }
+                let terrain = live.terrain.borrow();
+                terrain.connected && terrain.motion_anchor_ready && !terrain.bundle_open
+            })
+        {
+            return Ok(false);
+        }
         let bytes = self
             .engine
             .session_mut()
-            .encode_block_action(hit, matches!(command, FixtureAction::Break))
-            .map_err(|e| JsValue::from_str(&format!("fixture action failed: {e:?}")))?;
-        if !bytes.is_empty() {
-            self.send_session_frames(&bytes)?;
+            .encode_fixture_mining(Self::block_action_hit(hit), action)
+            .map_err(|e| JsValue::from_str(&format!("fixture mining failed: {e:?}")))?;
+        if bytes.is_empty() {
+            return Ok(false);
         }
-        Ok(())
+        self.send_session_frames(&bytes)?;
+        Ok(true)
     }
 
     fn send_selection(&mut self, slot: u8) -> Result<(), JsValue> {
@@ -536,7 +569,10 @@ impl Probe {
             self.send_session_frames(&bytes)?;
         }
         if let Some(live) = self.live.as_mut() {
-            live.terrain.borrow_mut().hotbar = self.engine.session().hotbar();
+            let mut terrain = live.terrain.borrow_mut();
+            terrain.hotbar = self.engine.session().hotbar();
+            terrain.mining_empty_hand = live.mining_probe
+                && self.engine.session().fixture_mining_empty_hand();
         }
         Ok(())
     }
@@ -686,6 +722,8 @@ impl Probe {
                 }
             }
             display.hotbar = self.engine.session().hotbar();
+            display.mining_empty_hand = live.mining_probe
+                && self.engine.session().fixture_mining_empty_hand();
             display.player_status = self.engine.session().status_snapshot();
             display.bundle_open = self.engine.session().bundle_open();
             display.layout = self.engine.session().play_entry().map(|entry| entry.layout);
@@ -928,6 +966,25 @@ impl Probe {
                 });
                 handle
             });
+            let mining = live.mining_probe.then(|| {
+                let weak = probe.clone();
+                let hook: browser::MiningHook = Box::new(move |hit, action| {
+                    let Some(probe) = weak.upgrade() else {
+                        return false;
+                    };
+                    let Ok(mut state) = probe.try_borrow_mut() else {
+                        return false;
+                    };
+                    match state.send_mining(hit, action) {
+                        Ok(sent) => sent,
+                        Err(error) => {
+                            state.settle(Err(error));
+                            false
+                        }
+                    }
+                });
+                hook
+            });
             let weak_player_loaded = probe.clone();
             let renderer = browser::start_live_fixture(
                 live.gpu.take(),
@@ -970,6 +1027,7 @@ impl Probe {
                         }
                     }
                 }),
+                mining,
             )?;
             live.renderer = Some(renderer);
             live.started = true;
@@ -1365,6 +1423,22 @@ pub fn probe_eagler_local_placement(url: &str, username: &str) -> Result<Promise
     )
 }
 
+/// Opt in to trusted-input survival mining on a synthetic Direct v5 peer.
+#[wasm_bindgen]
+pub fn probe_eagler_local_mining_fixture(url: &str, username: &str) -> Result<Promise, JsValue> {
+    if username != "Radio" {
+        return Err(JsValue::from_str("mining fixture requires the Radio profile"));
+    }
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            mining_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Opt in to a single recipe-fill request for an explicitly controlled
 /// crafting fixture. The read-only result requires an authoritative snapshot.
 #[wasm_bindgen]
@@ -1515,6 +1589,7 @@ struct DirectFixtureOptions {
     jump_probe: bool,
     touch_probe: bool,
     placement_probe: bool,
+    mining_probe: bool,
     craft_probe: bool,
     entity_visual_probe: bool,
     hurt_probe: bool,
@@ -1561,6 +1636,10 @@ fn local_direct_live(
         session.session_mut().arm_fixture_head_yaw()
             .map_err(|_| JsValue::from_str("could not arm the fixture head yaw"))?;
     }
+    if options.mining_probe {
+        session.session_mut().enable_fixture_mining()
+            .map_err(|e| JsValue::from_str(&format!("could not arm mining fixture: {e:?}")))?;
+    }
     let first = session
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
@@ -1570,6 +1649,7 @@ fn local_direct_live(
     live.jump_probe = options.jump_probe;
     live.touch_probe = options.touch_probe;
     live.placement_probe = options.placement_probe;
+    live.mining_probe = options.mining_probe;
     live.craft_probe = options.craft_probe;
     live.entity_visual_probe = options.entity_visual_probe;
     live.sidebar_probe = options.sidebar_probe;

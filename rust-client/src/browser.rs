@@ -20,15 +20,17 @@ use crate::{
     fixture_placement::preflight_placement,
     fixture_vertical::{FixtureVertical, VerticalInput},
     input::{FixtureInputIntent, Input},
-    interactions::{BlockFace, BlockHit, BlockPosition},
+    interactions::{BlockFace, BlockHit, BlockPosition, DigAction},
     light_cache::LightCache,
     live_mesh_cache::{LiveMeshCache, MAX_LIVE_MESH_FLOATS},
     mesh_upload::{MeshUploadPlanner, TerrainPrefix, UploadKind},
     offline_session::{HotbarSnapshot, PlayerLoadRequest, SoundCue, StatusSnapshot},
+    player_status::GameMode,
     scene,
     scene_revisions::SceneRevisions,
     sound_preview::browser::{AudioState, PlayOutcome, PreviewAudio},
     terrain_cache::TerrainCache,
+    terrain_view::PreviewMaterial,
     voxel_collision::{self, PlayerStance, EYE_HEIGHT},
     voxel_target::{self, Hit},
     world::World,
@@ -337,6 +339,46 @@ struct Controls {
     action: Option<FixtureAction>,
     selection: Option<u8>,
     jump_held: bool,
+    mining_contact: Option<u64>,
+    mining_serial: u64,
+}
+
+// Exact scope: the synthetic dry, grounded, empty-hand dirt target. Stone
+// is deliberately eligible only for a START followed by cancellation.
+const MINING_DIRT_MS: f64 = 15.0 * crate::fixture_vertical::TICK_MS;
+const MAX_MINING_FRAME_GAP_MS: f64 = 200.0;
+
+struct MiningHold {
+    contact: u64,
+    hit: Hit,
+    material: u32,
+    elapsed_ms: f64,
+    cancel: bool,
+}
+
+impl MiningHold {
+    fn advance(&mut self, contact: Option<u64>, target: Option<(Hit, u32)>, gap: f64) {
+        let valid_target = target.is_some_and(|(hit, material)|
+            hit.block == self.hit.block && hit.face == self.hit.face && material == self.material);
+        self.cancel |= contact != Some(self.contact)
+            || !valid_target
+            || !(0.0..=MAX_MINING_FRAME_GAP_MS).contains(&gap);
+        if !self.cancel {
+            self.elapsed_ms = (self.elapsed_ms + gap).min(MINING_DIRT_MS);
+        }
+    }
+
+    fn next(&self) -> Option<DigAction> {
+        if self.cancel {
+            Some(DigAction::Abort)
+        } else if self.material == PreviewMaterial::Soil as u32
+            && self.elapsed_ms >= MINING_DIRT_MS
+        {
+            Some(DigAction::Finish)
+        } else {
+            None
+        }
+    }
 }
 
 struct EventListener {
@@ -401,6 +443,7 @@ fn clear_fixture_controls(control: &RefCell<Controls>) -> Option<u8> {
     control.input.clear();
     control.pointer = None;
     control.click_origin = None;
+    control.mining_contact = None;
     control.action = None;
     control.selection = None;
     control.jump_held = false;
@@ -413,6 +456,7 @@ fn attach_controls(
     controls: &Rc<RefCell<Controls>>,
     interactive: bool,
     jump_enabled: bool,
+    mining_enabled: bool,
     input_intent: Option<SharedInputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
@@ -466,14 +510,30 @@ fn attach_controls(
     let target = canvas.clone();
     let hook = input_intent.clone();
     listen(listeners, canvas, "blur", move |event: Event| {
-        blur_controls(&control, &target, hook.as_ref(), &event);
+        if !mining_enabled || event.is_trusted() {
+            blur_controls(&control, &target, hook.as_ref(), &event);
+        }
     })?;
-    if let Some(hook) = input_intent {
+    if input_intent.is_some() || mining_enabled {
         let control = controls.clone();
         let target = canvas.clone();
         listen(listeners, window, "blur", move |event: Event| {
-            blur_controls(&control, &target, Some(&hook), &event);
+            if !mining_enabled || event.is_trusted() {
+                blur_controls(&control, &target, input_intent.as_ref(), &event);
+            }
         })?;
+    }
+
+    if mining_enabled {
+        if let Some(document) = window.document() {
+            let control = controls.clone();
+            let doc = document.clone();
+            listen(listeners, &document, "visibilitychange", move |event: Event| {
+                if event.is_trusted() && doc.hidden() {
+                    clear_fixture_controls(&control);
+                }
+            })?;
+        }
     }
 
     let control = controls.clone();
@@ -483,6 +543,12 @@ fn attach_controls(
         canvas,
         "pointerdown",
         move |event: PointerEvent| {
+            if mining_enabled && (!event.is_trusted()
+                || event.pointer_type() != "mouse" || !event.is_primary()
+                || event.button() != 0 || event.buttons() != 1)
+            {
+                return;
+            }
             if !matches!(event.button(), 0 | 2) || control.borrow().pointer.is_some() {
                 return;
             }
@@ -490,10 +556,16 @@ fn attach_controls(
                 return;
             }
             let _ = target.focus();
-            let _ = target.set_pointer_capture(event.pointer_id());
+            let capture = target.set_pointer_capture(event.pointer_id());
+            if mining_enabled && capture.is_err() {
+                return;
+            }
             let mut state = control.borrow_mut();
             state.pointer = Some((event.pointer_id(), event.client_x(), event.client_y()));
-            if interactive {
+            if mining_enabled {
+                state.mining_serial = state.mining_serial.wrapping_add(1);
+                state.mining_contact = Some(state.mining_serial);
+            } else if interactive {
                 let action = if event.button() == 0 {
                     FixtureAction::Break
                 } else {
@@ -516,9 +588,17 @@ fn attach_controls(
         canvas,
         "pointermove",
         move |event: PointerEvent| {
+            if mining_enabled && (!event.is_trusted() || event.pointer_type() != "mouse") {
+                return;
+            }
             let mut state = control.borrow_mut();
             if let Some((id, x, y)) = state.pointer {
                 if id == event.pointer_id() {
+                    if mining_enabled && event.buttons() != 1 {
+                        state.pointer = None;
+                        state.mining_contact = None;
+                        return;
+                    }
                     let (new_x, new_y) = (event.client_x(), event.client_y());
                     state.input.mouse_delta(
                         f64::from(new_x) - f64::from(x),
@@ -539,12 +619,16 @@ fn attach_controls(
     for name in ["pointerup", "pointercancel", "lostpointercapture"] {
         let control = controls.clone();
         listen(listeners, canvas, name, move |event: PointerEvent| {
+            if mining_enabled && (!event.is_trusted() || event.pointer_type() != "mouse") {
+                return;
+            }
             let mut state = control.borrow_mut();
             if state
                 .pointer
                 .is_some_and(|(id, _, _)| id == event.pointer_id())
             {
                 state.pointer = None;
+                state.mining_contact = None;
                 if let Some((_, x, y, action)) = state.click_origin.take() {
                     if name == "pointerup"
                         && x.abs_diff(event.client_x()) < 5
@@ -711,6 +795,7 @@ pub(crate) struct LiveTerrain {
     pub motion_anchor_ready: bool,
     pub motion_epoch: u64,
     pub player_load_request: Option<PlayerLoadRequest>,
+    pub mining_empty_hand: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -727,6 +812,7 @@ pub(crate) enum ActionTarget {
 type ActionHook = Box<dyn FnMut(ActionTarget, FixtureAction)>;
 type MotionHook = Box<dyn FnMut(f64, Camera, bool, bool, bool)>;
 pub(crate) type PlayerLoadHook = Box<dyn FnMut(PlayerLoadRequest)>;
+pub(crate) type MiningHook = Box<dyn FnMut(Hit, DigAction) -> bool>;
 
 enum TerrainPreview {
     Captured(World),
@@ -740,6 +826,7 @@ enum TerrainPreview {
         select: SelectionHook,
         input_intent: Option<InputIntentHook>,
         player_load: PlayerLoadHook,
+        mining: Option<MiningHook>,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -834,6 +921,34 @@ fn live_entity_vertices(
     entity_vertices_with_hurt_and_head(&proxies, hurt_index, |index| head_angles[index])
         .map(|vertices| (vertices, hurt_index.and(hurt_id), first_head))
         .map_err(|e| err(&format!("invalid entity projection: {e:?}")))
+}
+
+fn mining_target(
+    live: &LiveTerrain, camera: Camera, view: Camera, stance: PlayerStance,
+) -> Option<(Hit, u32)> {
+    let ActionTarget::Block(hit) = aim_target(live, view)? else { return None; };
+    if hit.distance > 4.5 || !resident_cell(&live.cache, hit.block) {
+        return None;
+    }
+    let world = live.cache.world();
+    let [x, y, z] = hit.block;
+    let material = world.block(x, y, z);
+    if material != PreviewMaterial::Soil as u32 && material != PreviewMaterial::Stone as u32 {
+        return None;
+    }
+    let support = voxel_collision::move_vertical_stance(world, camera.position, -0.001, stance,
+        |cell| resident_cell(&live.cache, cell));
+    if support.contact != voxel_collision::VerticalContact::Floor {
+        return None;
+    }
+    // The timer is scoped to dry movement. Unknown cells are not proof of air.
+    for sample_y in [camera.position[1] - EYE_HEIGHT + 0.01, view.position[1]] {
+        let cell = [view.position[0].floor() as i32, sample_y.floor() as i32, view.position[2].floor() as i32];
+        if !resident_cell(&live.cache, cell) || world.block(cell[0], cell[1], cell[2]) != 0 {
+            return None;
+        }
+    }
+    Some((hit, material))
 }
 
 fn aim_target(world: &LiveTerrain, camera: Camera) -> Option<ActionTarget> {
@@ -971,6 +1086,7 @@ pub(crate) fn start_live_fixture(
     select: SelectionHook,
     input_intent: Option<InputIntentHook>,
     player_load: PlayerLoadHook,
+    mining: Option<MiningHook>,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1016,6 +1132,7 @@ pub(crate) fn start_live_fixture(
                 select,
                 input_intent,
                 player_load,
+                mining,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1116,8 +1233,11 @@ fn start(
     // Only the distinct crouch loopback probe opts into both keyboard intent
     // and verified synthetic vertical collision. Legacy probes stay unchanged.
     let crouch_enabled = intent_enabled && jump_enabled;
+    let mining_enabled = preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { mining: Some(_), .. }));
     attach_controls(
-        &window, &canvas, &controls, interactive, jump_enabled, input_intent.clone(), &mut listeners,
+        &window, &canvas, &controls, interactive, jump_enabled, mining_enabled,
+        input_intent.clone(), &mut listeners,
     )?;
 
     let touch_controls = if preview.as_ref().is_some_and(|p| {
@@ -1236,6 +1356,8 @@ fn start(
         _ => 0,
     };
     let mut last_time = None::<f64>;
+    let mut mining_hold: Option<MiningHold> = None;
+    let mut consumed_contact = None;
     let mut frame_index = 0_u64;
     let mut last_touch_active = None;
     let mut last_bundle_open = None;
@@ -1279,6 +1401,8 @@ fn start(
             motion_ready = ready;
             let reset = epoch != last_motion_epoch;
             if reset {
+                // Never send a terminal action for a different Play world.
+                mining_hold = None;
                 last_motion_epoch = epoch;
                 stance = PlayerStance::Standing;
                 grounded = None;
@@ -1592,6 +1716,46 @@ fn start(
                     PlayerStance::Standing => "standing",
                     PlayerStance::Crouching => "crouching",
                 }.to_owned());
+        }
+        if let Some(TerrainPreview::Live { state, mining: Some(mine), .. }) = &mut terrain {
+            let contact = controls.borrow().mining_contact;
+            let focused = document.has_focus().unwrap_or(false)
+                && document.active_element().is_some_and(|element| element.is_same_node(Some(canvas.as_ref())));
+            let (can_send, target) = {
+                let world = state.borrow();
+                let can_send = world.connected && world.motion_anchor_ready && !world.bundle_open;
+                let target = if can_send && focused && contact.is_some()
+                    && world.player_status.mode == Some(GameMode::Survival)
+                    && world.mining_empty_hand
+                {
+                    mining_target(&world, camera, view, stance)
+                } else {
+                    None
+                };
+                (can_send, target)
+            };
+            if let Some(hold) = mining_hold.as_mut() {
+                hold.advance(contact, target, elapsed_ms);
+                // A temporary open bundle may delay a cancellation. The
+                // contact is spent and can never return to the hold state.
+                if let Some(command) = hold.next().filter(|_| can_send) {
+                    let sent = mine(hold.hit, command);
+                    if command == DigAction::Abort || sent {
+                        mining_hold = None;
+                    }
+                }
+                consumed_contact = contact.or(consumed_contact);
+            } else if let Some(contact) = contact.filter(|contact| Some(*contact) != consumed_contact) {
+                consumed_contact = Some(contact);
+                if let Some((hit, material)) = target.filter(|_| (0.0..=MAX_MINING_FRAME_GAP_MS).contains(&elapsed_ms)) {
+                    if mine(hit, DigAction::Start) {
+                        mining_hold = Some(MiningHold { contact, hit, material, elapsed_ms: 0.0, cancel: false });
+                    }
+                }
+            }
+            if !frame_is_current(&frame_owner) {
+                return;
+            }
         }
         if let Some(TerrainPreview::Live {
             state,
@@ -1952,4 +2116,41 @@ fn start(
         });
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod mining_input_tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_dirt_needs_fifteen_ticks_with_same_live_contact() {
+        let hit = Hit { block: [2, 5, -3], face: Face::North, cursor: [0.5; 3], distance: 2.0 };
+        let material = PreviewMaterial::Soil as u32;
+        let mut hold = MiningHold { contact: 1, hit, material, elapsed_ms: 0.0, cancel: false };
+        let target = Some((hit, material));
+        for _ in 0..14 {
+            hold.advance(Some(1), target, 50.0);
+            assert_eq!(hold.next(), None);
+        }
+        hold.advance(Some(1), target, 50.0);
+        assert_eq!(hold.next(), Some(DigAction::Finish));
+        hold.advance(None, target, 0.0);
+        assert_eq!(hold.next(), Some(DigAction::Abort));
+    }
+
+    #[test]
+    fn stone_never_finishes_and_discontinuous_dirt_never_resumes() {
+        let hit = Hit { block: [2, 5, -3], face: Face::North, cursor: [0.5; 3], distance: 2.0 };
+        for (material, gap) in [(PreviewMaterial::Stone as u32, 50.0), (PreviewMaterial::Soil as u32, 201.0)] {
+            let mut hold = MiningHold { contact: 1, hit, material, elapsed_ms: 0.0, cancel: false };
+            let target = Some((hit, material));
+            for _ in 0..20 {
+                hold.advance(Some(1), target, gap);
+            }
+            assert_eq!(hold.next(), if gap > 200.0 { Some(DigAction::Abort) } else { None });
+            hold.advance(Some(2), target, 16.0);
+            hold.advance(Some(1), target, 16.0);
+            assert_eq!(hold.next(), Some(DigAction::Abort));
+        }
+    }
 }
