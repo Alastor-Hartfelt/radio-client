@@ -6,6 +6,7 @@ use web_sys::{
 };
 
 use crate::{
+    block_registry::{FullTerrainMaterial, CRAFTING_TABLE_STATE},
     browser_craft::CraftPanel,
     browser_readonly_inventory::ReadonlyInventoryPanel,
     browser_system_chat::SystemChatPanel,
@@ -423,14 +424,19 @@ fn attach_controls(
     interactive: bool,
     jump_enabled: bool,
     mining_enabled: bool,
+    craft_table_use: bool,
     input_intent: Option<SharedInputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
+    let trusted_pointer_only = mining_enabled || craft_table_use;
     for (name, pressed) in [("keydown", true), ("keyup", false)] {
         let control = controls.clone();
         let target = canvas.clone();
         let input_intent = input_intent.clone();
         listen(listeners, canvas, name, move |event: KeyboardEvent| {
+            if craft_table_use && !event.is_trusted() {
+                return;
+            }
             let code = event.code();
             // A browser key repeat after a world reset is not a new press.
             // Do not re-arm movement from a key that belonged to the old world.
@@ -463,7 +469,7 @@ fn attach_controls(
             } else if jump_enabled && code == "Space" {
                 control.borrow_mut().jump_held = pressed;
                 event.prevent_default();
-            } else if interactive && pressed && !event.repeat() {
+            } else if interactive && !craft_table_use && pressed && !event.repeat() {
                 if let [b'D', b'i', b'g', b'i', b't', digit @ b'1'..=b'9'] = code.as_bytes() {
                     control.borrow_mut().selection = Some(*digit - b'1');
                     event.prevent_default();
@@ -476,21 +482,21 @@ fn attach_controls(
     let target = canvas.clone();
     let hook = input_intent.clone();
     listen(listeners, canvas, "blur", move |event: Event| {
-        if !mining_enabled || event.is_trusted() {
+        if !trusted_pointer_only || event.is_trusted() {
             blur_controls(&control, &target, hook.as_ref(), &event);
         }
     })?;
-    if input_intent.is_some() || mining_enabled {
+    if input_intent.is_some() || trusted_pointer_only {
         let control = controls.clone();
         let target = canvas.clone();
         listen(listeners, window, "blur", move |event: Event| {
-            if !mining_enabled || event.is_trusted() {
+            if !trusted_pointer_only || event.is_trusted() {
                 blur_controls(&control, &target, input_intent.as_ref(), &event);
             }
         })?;
     }
 
-    if mining_enabled {
+    if trusted_pointer_only {
         if let Some(document) = window.document() {
             let control = controls.clone();
             let doc = document.clone();
@@ -515,6 +521,12 @@ fn attach_controls(
             {
                 return;
             }
+            if craft_table_use && (!event.is_trusted()
+                || event.pointer_type() != "mouse" || !event.is_primary()
+                || !matches!((event.button(), event.buttons()), (0, 1) | (2, 2)))
+            {
+                return;
+            }
             if !matches!(event.button(), 0 | 2) || control.borrow().pointer.is_some() {
                 return;
             }
@@ -523,7 +535,7 @@ fn attach_controls(
             }
             let _ = target.focus();
             let capture = target.set_pointer_capture(event.pointer_id());
-            if mining_enabled && capture.is_err() {
+            if trusted_pointer_only && capture.is_err() {
                 return;
             }
             let mut state = control.borrow_mut();
@@ -531,7 +543,7 @@ fn attach_controls(
             if mining_enabled {
                 state.mining_serial = state.mining_serial.wrapping_add(1);
                 state.mining_contact = Some(state.mining_serial);
-            } else if interactive {
+            } else if interactive && (!craft_table_use || event.button() == 2) {
                 let action = if event.button() == 0 {
                     FixtureAction::Break
                 } else {
@@ -554,7 +566,7 @@ fn attach_controls(
         canvas,
         "pointermove",
         move |event: PointerEvent| {
-            if mining_enabled && (!event.is_trusted() || event.pointer_type() != "mouse") {
+            if trusted_pointer_only && (!event.is_trusted() || event.pointer_type() != "mouse") {
                 return;
             }
             let mut state = control.borrow_mut();
@@ -566,6 +578,21 @@ fn attach_controls(
                         return;
                     }
                     let (new_x, new_y) = (event.client_x(), event.client_y());
+                    if craft_table_use {
+                        if !matches!(event.buttons(), 1 | 2) {
+                            state.pointer = None;
+                            state.click_origin = None;
+                            return;
+                        }
+                        // An actual drag consumes table use even if the cursor
+                        // returns to its original coordinates before release.
+                        if state.click_origin.is_some_and(|(_, start_x, start_y, _)| {
+                            event.buttons() != 2 || start_x.abs_diff(new_x) >= 5
+                                || start_y.abs_diff(new_y) >= 5
+                        }) {
+                            state.click_origin = None;
+                        }
+                    }
                     state.input.mouse_delta(
                         f64::from(new_x) - f64::from(x),
                         f64::from(new_y) - f64::from(y),
@@ -585,7 +612,7 @@ fn attach_controls(
     for name in ["pointerup", "pointercancel", "lostpointercapture"] {
         let control = controls.clone();
         listen(listeners, canvas, name, move |event: PointerEvent| {
-            if mining_enabled && (!event.is_trusted() || event.pointer_type() != "mouse") {
+            if trusted_pointer_only && (!event.is_trusted() || event.pointer_type() != "mouse") {
                 return;
             }
             let mut state = control.borrow_mut();
@@ -597,6 +624,7 @@ fn attach_controls(
                 state.mining_contact = None;
                 if let Some((_, x, y, action)) = state.click_origin.take() {
                     if name == "pointerup"
+                        && (!craft_table_use || (event.button() == 2 && event.buttons() == 0))
                         && x.abs_diff(event.client_x()) < 5
                         && y.abs_diff(event.client_y()) < 5
                     {
@@ -858,6 +886,7 @@ enum TerrainPreview {
         input_intent: Option<InputIntentHook>,
         player_load: PlayerLoadHook,
         mining: Option<MiningHook>,
+        craft_table_use: bool,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -980,6 +1009,24 @@ fn mining_target(
         }
     }
     Some((hit, material))
+}
+
+pub(crate) fn verified_crafting_table_state(live: &LiveTerrain, hit: Hit) -> Option<u32> {
+    let [x, y, z] = hit.block;
+    (live.connected
+        && live.motion_anchor_ready
+        && !live.bundle_open
+        && hit.distance > 0.0
+        && hit.distance <= 4.5
+        && resident_cell(&live.cache, hit.block)
+        && live.cache.world().block(x, y, z) == FullTerrainMaterial::CraftingTable.world_state())
+        .then_some(CRAFTING_TABLE_STATE)
+}
+
+fn craft_table_target(live: &LiveTerrain, view: Camera) -> Option<Hit> {
+    let ActionTarget::Block(hit) = aim_target(live, view)? else { return None; };
+    verified_crafting_table_state(live, hit)?;
+    Some(hit)
 }
 
 fn aim_target(world: &LiveTerrain, camera: Camera) -> Option<ActionTarget> {
@@ -1118,6 +1165,7 @@ pub(crate) fn start_live_fixture(
     input_intent: Option<InputIntentHook>,
     player_load: PlayerLoadHook,
     mining: Option<MiningHook>,
+    craft_table_use: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1164,6 +1212,7 @@ pub(crate) fn start_live_fixture(
                 input_intent,
                 player_load,
                 mining,
+                craft_table_use,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1266,8 +1315,10 @@ fn start(
     let crouch_enabled = intent_enabled && jump_enabled;
     let mining_enabled = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { mining: Some(_), .. }));
+    let craft_table_use = preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { craft_table_use: true, .. }));
     attach_controls(
-        &window, &canvas, &controls, interactive, jump_enabled, mining_enabled,
+        &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, craft_table_use,
         input_intent.clone(), &mut listeners,
     )?;
 
@@ -1802,10 +1853,23 @@ fn start(
             state,
             action,
             placement_enabled,
+            craft_table_use,
             ..
         }) = &mut terrain
         {
-            if *placement_enabled {
+            if *craft_table_use {
+                if matches!(requested_action, Some(FixtureAction::Use))
+                    && !document.hidden()
+                    && document.has_focus().unwrap_or(false)
+                    && document.active_element().is_some_and(|element|
+                        element.is_same_node(Some(canvas.as_ref())))
+                {
+                    let hit = craft_table_target(&state.borrow(), view);
+                    if let Some(hit) = hit {
+                        action(ActionTarget::Block(hit), FixtureAction::Use);
+                    }
+                }
+            } else if *placement_enabled {
                 let scene = state.borrow();
                 let placement = placement_target(&scene, view);
                 let destination = placement.map(|(_, dest)| dest);
