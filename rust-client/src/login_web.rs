@@ -966,7 +966,7 @@ impl Probe {
         ).map_err(|_| JsValue::from_str("could not render fixture system chat"))?;
         let visible = snapshot.lines.iter().any(|line| !line.trim().is_empty())
             || snapshot.overlay.is_some_and(|line| !line.trim().is_empty());
-        if live.combined_play {
+        if live.combined_play || live.door_probe {
             live.system_chat_observed = visible;
         } else {
             live.system_chat_observed |= !snapshot.lines.is_empty() || snapshot.overlay.is_some();
@@ -979,7 +979,7 @@ impl Probe {
         session: &OfflineSession,
         live: &mut LiveProbe,
     ) -> Result<(), JsValue> {
-        if !live.readonly_inventory_probe || live.combined_play {
+        if !live.readonly_inventory_probe || live.combined_play || live.door_probe {
             return Ok(());
         }
         let Some(next) = session.readonly_inventory_view() else {
@@ -1006,7 +1006,7 @@ impl Probe {
         session: &OfflineSession,
         live: &mut LiveProbe,
     ) -> Result<(), JsValue> {
-        if !live.combined_play || session.bundle_open() {
+        if !(live.combined_play || live.door_probe) || session.bundle_open() {
             return Ok(());
         }
         let Some(renderer) = &live.renderer else {
@@ -1052,7 +1052,7 @@ impl Probe {
                 live.craft_close_origin = None;
                 live.craft_resume_observed = false;
             }
-            if live.combined_play {
+            if live.combined_play || live.door_probe {
                 live.system_chat_observed = false;
             }
             // Respawn supersedes only readiness still waiting for Wisp credit.
@@ -1408,8 +1408,8 @@ impl Probe {
             live.started = true;
             if live.combined_play {
                 live.combined_anchor = Some([camera.position[0], camera.position[2]]);
-                Self::sync_combined_inventory(&self.window, self.engine.session(), live)?;
             }
+            Self::sync_combined_inventory(&self.window, self.engine.session(), live)?;
             if live.system_chat_probe {
                 let document = self.window.document().ok_or_else(|| JsValue::from_str("fixture system chat requires a document"))?;
                 let panel = SystemChatPanel::mount(&document)
@@ -1994,6 +1994,8 @@ pub fn probe_eagler_local_door() -> Result<Promise, JsValue> {
         "Radio",
         DirectFixtureOptions {
             door_probe: true,
+            system_chat_probe: true,
+            readonly_inventory_probe: true,
             ..Default::default()
         },
     )
@@ -2212,7 +2214,7 @@ fn local_direct_live(
         .set_fixture_projection(options.projection_policy)
         .map_err(|e| JsValue::from_str(&format!("invalid fixture projection: {e:?}")))?;
     if options.door_probe {
-        session.session_mut().arm_fixture_door_use()
+        session.session_mut().arm_fixture_door_use_readonly_chat()
             .map_err(|_| JsValue::from_str("could not arm fixture oak-door use"))?;
     }
     if options.craft_table_probe {
@@ -2235,7 +2237,7 @@ fn local_direct_live(
         session.session_mut().arm_fixture_pickup()
             .map_err(|_| JsValue::from_str("could not arm fixture pickup"))?;
     }
-    if options.readonly_inventory_probe {
+    if options.readonly_inventory_probe && !options.door_probe {
         session.session_mut().arm_fixture_readonly_inventory()
             .map_err(|_| JsValue::from_str("could not arm the read-only fixture inventory"))?;
     }
@@ -2247,7 +2249,7 @@ fn local_direct_live(
         session.session_mut().enable_fixture_mining()
             .map_err(|e| JsValue::from_str(&format!("could not arm mining fixture: {e:?}")))?;
     }
-    if options.system_chat_probe {
+    if options.system_chat_probe && !options.door_probe {
         session.session_mut().arm_fixture_system_chat()
             .map_err(|_| JsValue::from_str("could not arm fixture system chat"))?;
     }
@@ -2489,13 +2491,28 @@ fn start_probe(
             }
             let has_fixture_evidence = state.live.as_ref().is_some_and(|live| {
                 live.started && if live.door_probe {
-                    live.door_passage.as_ref().is_some_and(|passage| {
-                        let terrain = live.terrain.borrow();
-                        passage.crossed
-                            && live.renderer.as_ref().is_some_and(LiveFixtureHandle::is_active)
-                            && terrain.door_open_proof == Some(passage.lower)
-                            && terrain.door_rendered_open == Some(passage.lower)
-                    })
+                    live.system_chat_observed
+                        && live.system_chat_panel.as_ref().and_then(Weak::upgrade).is_some()
+                        && live.combined_inventory.as_ref().is_some_and(|(panel, view)| {
+                            panel.upgrade().is_some()
+                                && view.cursor_count == 0
+                                && !view.cursor_has_components
+                                && view.selected_hotbar.is_some_and(|selected| {
+                                    let selected = usize::from(selected);
+                                    view.hotbar.get(selected).is_some_and(|slot| {
+                                        slot.count == 0 && !slot.has_components
+                                    }) && view.hotbar.iter().enumerate().any(|(index, slot)| {
+                                        index != selected && slot.count != 0
+                                    })
+                                })
+                        })
+                        && live.door_passage.as_ref().is_some_and(|passage| {
+                            let terrain = live.terrain.borrow();
+                            passage.crossed
+                                && live.renderer.as_ref().is_some_and(LiveFixtureHandle::is_active)
+                                && terrain.door_open_proof == Some(passage.lower)
+                                && terrain.door_rendered_open == Some(passage.lower)
+                        })
                 } else if live.combined_play {
                     live.combined_motion_observed
                         && live.system_chat_observed
