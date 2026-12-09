@@ -11,6 +11,8 @@ import {
 } from './direct-interactive-peer.mjs';
 import { fixtureRegistries } from './network-terrain-peer.mjs';
 
+const touch = process.argv.includes('--touch');
+const touchModule = touch ? await import('./touch-dimension-transition-input.mjs') : null;
 const host = '127.0.0.1';
 const path = '/fixture-dimension-transition';
 const mime = new Map([
@@ -97,7 +99,10 @@ relay.on('connection', socket => {
       // first post-respawn heartbeat response reaches the peer.
       const oldWorld = phase === 'first' ||
         (phase === 'between' && !previousWorldFenced && Math.abs(y - 1) < 0.001);
-      assert.ok(oldWorld || phase === 'second', 'held W leaked into the new dimension without a fresh trusted press');
+      const touchGroundingOnly = touch && phase === 'between' && nextBatch &&
+        Math.abs(y - 4) < 0.001 && Math.abs(z - 12) < 0.001;
+      assert.ok(oldWorld || phase === 'second' || touchGroundingOnly,
+        'held input leaked into the new dimension without a fresh trusted press');
       return Math.abs(x - 8) < 0.015 && Math.abs(y - (oldWorld ? 1 : 4)) < 0.001 &&
         onGround && z > 8.29 && z < 12.01;
     },
@@ -168,7 +173,9 @@ try {
   browser = await chromium.launch({
     args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
   });
-  const page = await browser.newPage({ viewport: { width: 760, height: 530 } });
+  const page = await browser.newPage({
+    viewport: { width: 760, height: 530 }, ...touchModule?.touchDevice,
+  });
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
@@ -177,12 +184,20 @@ try {
     return route.abort();
   });
   await page.goto(origin);
-  await page.evaluate(async ({ ws, username }) => {
+  const touchInput = touch ? await touchModule.createTouchTransitionInput(page) : null;
+  const controls = touchInput ?? {
+    hold: () => page.keyboard.down('w'),
+    release: () => page.keyboard.up('w'),
+  };
+  await page.evaluate(async ({ ws, username, probe }) => {
     const mod = await import('/pkg/radio_rust_web.js');
     await mod.default();
-    globalThis.transitionDone = mod.probe_eagler_local_interactive(ws, username)
+    globalThis.transitionDone = mod[probe](ws, username)
       .then(ok => ({ ok }), error => ({ error: String(error) }));
-  }, { ws: origin.replace(/^http:/, 'ws:') + path, username: directInteractiveUsername });
+  }, {
+    ws: origin.replace(/^http:/, 'ws:') + path, username: directInteractiveUsername,
+    probe: touchInput?.probeName ?? 'probe_eagler_local_interactive',
+  });
   const canvas = page.locator('#game');
   const number = async key => Number(await canvas.getAttribute('data-' + key));
   const pose = async () => (await canvas.getAttribute('data-camera'))?.split(';')[0].split(',').map(Number) ?? [];
@@ -191,8 +206,8 @@ try {
     (await pixels(canvas)).grass > 1000, 'original grass column not rendered');
   assert.deepEqual(session.peer.trace, expectedDirectInteractiveTrace());
 
-  await canvas.focus();
-  await page.keyboard.down('w');
+  if (!touch) await canvas.focus();
+  await controls.hold();
   await until(() => session.peer.movement.some(sample => sample.z < 11.98), 'trusted W never reached original world');
   const firstRemesh = await number('terrain-remesh-serial');
   session.transition(); // Deliberately leave the physical W down across reset.
@@ -222,27 +237,39 @@ try {
   const anchorFrame = await number('frame');
   await heartbeat(4);
   await until(async () => await number('frame') >= anchorFrame + 4, 'no live rendered frames after new anchor');
-  assert.equal(session.peer.movement.length, oldPoseCount, 'held W must not replay across respawn');
+  const assertNoReplay = () => {
+    const newPoses = session.peer.movement.slice(oldPoseCount);
+    if (touch) {
+      assert.ok(newPoses.every(({ z }) => Math.abs(z - 12) < 0.001),
+        'held touch must not replay horizontal movement across respawn');
+    } else {
+      assert.equal(newPoses.length, 0, 'held W must not replay across respawn');
+    }
+  };
+  assertNoReplay();
 
-  await canvas.evaluate(element => {
+  if (touch) await touchInput.assertResetWithHeldFinger();
+  else await canvas.evaluate(element => {
     element.addEventListener('keydown', event => {
       globalThis.transitionRepeat = [event.code, event.isTrusted, event.repeat];
     }, { once: true });
   });
-  await page.keyboard.down('w'); // CDP emits a trusted repeat for an already-down key.
-  assert.deepEqual(await page.evaluate(() => globalThis.transitionRepeat), ['KeyW', true, true]);
+  if (!touch) {
+    await page.keyboard.down('w'); // CDP emits a trusted repeat for an already-down key.
+    assert.deepEqual(await page.evaluate(() => globalThis.transitionRepeat), ['KeyW', true, true]);
+  }
   const repeatFrame = await number('frame');
   await heartbeat(5);
   await until(async () => await number('frame') >= repeatFrame + 4, 'no live rendered frames after held-input repeat');
-  assert.equal(session.peer.movement.length, oldPoseCount, 'trusted repeat must not re-arm W after respawn');
+  assertNoReplay();
 
-  await page.keyboard.up('w');
+  await controls.release();
   session.rearm();
-  await page.keyboard.down('w');
+  await controls.hold();
   try {
     await until(() => session.peer.movement.slice(oldPoseCount).some(sample =>
       sample.z < 11.98 && sample.onGround && !sample.collided), 'fresh trusted W did not move in replacement world');
-  } finally { await page.keyboard.up('w'); }
+  } finally { await controls.release(); }
   await heartbeat(6);
   session.socket.close(1000, 'dimension transition complete');
   const abort = new AbortController();
@@ -255,7 +282,8 @@ try {
   await until(() => session.peer.closed?.code === 1000, 'normal same-socket close not observed');
   assert.deepEqual(errors, []);
   assert.equal(await canvas.getAttribute('data-fixture-render-active'), 'false');
-  console.log('Chromium Direct respawn clears old pixels, accepts new layout/pose, then resumes only fresh trusted W on the same socket.');
+  await touchInput?.assertEnded();
+  console.log(`Chromium Direct respawn clears old pixels, accepts new layout/pose, then resumes only fresh trusted ${touch ? 'touch' : 'W'} on the same socket.`);
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
