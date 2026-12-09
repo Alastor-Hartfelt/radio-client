@@ -176,6 +176,8 @@ mod preview_player_presence;
 mod preview_vitals;
 #[cfg(any(target_arch = "wasm32", test))]
 mod scoped_survival_dirt;
+#[cfg(any(target_arch = "wasm32", test))]
+mod dirt_lease;
 pub mod player_input_wire;
 pub mod recipe_sync_wire;
 
