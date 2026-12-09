@@ -1722,6 +1722,23 @@ pub fn probe_eagler_local_craft_pickup(url: &str, username: &str) -> Result<Prom
 /// Start the strict combined fixture from its exact same-origin loopback page.
 #[wasm_bindgen]
 pub fn probe_eagler_local_combined_play() -> Result<Promise, JsValue> {
+    local_combined_play(None)
+}
+
+/// Use the packaged WebGPU renderer on the exact same combined fixture route.
+/// Renderer hooks do not supply a server address, profile, or gameplay input.
+#[wasm_bindgen]
+pub fn probe_eagler_local_combined_play_webgpu(
+    draw: Function,
+    replace_mesh: Function,
+) -> Result<Promise, JsValue> {
+    local_combined_play(Some(LiveGpuHooks {
+        draw,
+        upload: replace_mesh,
+    }))
+}
+
+fn local_combined_play(gpu: Option<LiveGpuHooks>) -> Result<Promise, JsValue> {
     let invalid = || JsValue::from_str("combined play requires the exact loopback fixture page");
     let window = web_sys::window().ok_or_else(invalid)?;
     let location = Reflect::get(window.as_ref(), &JsValue::from_str("location"))
@@ -1733,6 +1750,7 @@ pub fn probe_eagler_local_combined_play() -> Result<Promise, JsValue> {
         &url,
         "Radio",
         DirectFixtureOptions {
+            gpu,
             combined_play: true,
             system_chat_probe: true,
             readonly_inventory_probe: true,
