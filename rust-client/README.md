@@ -314,3 +314,10 @@ inventory actions.
 **Enable preview sound** is optional and resets on each Join. The
 [local test cue](docs/real-server-validation.md#trusted-sound-control-and-a-native-pig-cue)
 uses original audio generated in the browser.
+
+The read-only Local Preview also lets desktop users hold the left mouse
+button and drag inside the canvas to look around. No pointer lock is
+taken, and looking alone never sends a packet. Trusted WASD movement
+follows the new heading. The owned test server has also streamed an
+additional terrain column during ordinary movement; see the
+[native chunk validation](docs/real-server-validation.md#native-resident-and-streamed-chunk-boundaries).
