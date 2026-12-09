@@ -122,6 +122,49 @@ try {
     errors.push('unexpected resource request');
     return request.abort();
   });
+  await page.addInitScript(() => {
+    const prototype = WebGL2RenderingContext.prototype;
+    const drawArrays = prototype.drawArrays;
+    const records = [];
+    let armed = false;
+    let draws = 0;
+    window.pickupDrawProbe = {
+      arm() {
+        records.length = 0;
+        armed = true;
+        return draws;
+      },
+      stop() {
+        armed = false;
+        return { draws, records: records.slice() };
+      },
+      samples: () => records.slice(),
+    };
+    prototype.drawArrays = function (...args) {
+      const result = drawArrays.apply(this, args);
+      if (this.canvas.id !== 'game') return result;
+      ++draws;
+      if (!armed || records.length >= 8) return result;
+      const w = this.drawingBufferWidth;
+      const h = this.drawingBufferHeight;
+      if (!w || !h || w * h > 720 * 470) return result;
+      // Read while the default framebuffer still owns this submission, before
+      // Chromium can discard it. No extra draw, persistent buffer, or GPU option.
+      const rgba = new Uint8Array(w * h * 4);
+      this.readPixels(0, 0, w, h, this.RGBA, this.UNSIGNED_BYTE, rgba);
+      let gold = 0, pink = 0, grass = 0, nonOpaque = 0;
+      for (let i = 0; i < rgba.length; i += 4) {
+        const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+        if (r > 130 && r > g + 20 && g > b + 22) ++gold;
+        if (r > g + 26 && b > g + 20) ++pink;
+        if (g > r + 15 && g > b + 10) ++grass;
+        if (rgba[i + 3] !== 255) ++nonOpaque;
+      }
+      records.push({ draw: draws, submittedVertices: args[2], w, h, gold, pink, grass, nonOpaque,
+        previousDomFrame: this.canvas.dataset.frame, previousDomEntities: this.canvas.dataset.entities });
+      return result;
+    };
+  });
   await page.goto(origin);
   await page.evaluate(async ({ endpoint, username }) => {
     const wasm = await import('/pkg/radio_rust_web.js');
@@ -219,18 +262,64 @@ try {
     'replaced collector lifetime did not cancel pickup');
   assert.ok(performance.now() - repeatStart < 275, 'replacement canceled before natural expiry');
   assert.equal(Number(await canvas.getAttribute('data-entity-render-x')), startX);
-  await until(() => compositorFrameSince(replacementStarted,
+  const beforeRemoval = await until(() => compositorFrameSince(replacementStarted,
     ({ gold, goldX, pink, grass }) => gold > 30 && Math.abs(goldX - baseline.goldX) < 2 && pink > 100 && grass > 100),
   'item must still be visibly gold after the collector was replaced');
+  const readDom = () => canvas.evaluate(el => {
+    const { frame, entities, entityRenderX, entityLeadX, vertices, terrainRevision, terrainColumnBuilds } = el.dataset;
+    return { frame: Number(frame), entities: Number(entities), x: Number(entityRenderX), leadX: Number(entityLeadX), vertices: Number(vertices),
+      terrainRevision, terrainColumnBuilds };
+  });
+  const beforeDom = await readDom();
+  assert.equal(beforeDom.entities, 2);
+  assert.equal(beforeDom.x, startX);
+  const beforeDraw = await page.evaluate(() => window.pickupDrawProbe.arm());
   const itemRemovalStarted = performance.now();
   peer.sendPlay(remove(item));
-  await page.waitForFunction(() => document.querySelector('#game').dataset.entities === '1', null, { timeout: 4000 });
-  // Render attributes update in the RAF before Chromium presents those pixels.
-  // Demand an actually presented new frame: no item pixels, but still the same pig and terrain.
-  await until(() => compositorFrameSince(itemRemovalStarted,
-    ({ gold, pink, grass }) => gold === 0 && pink > 100 && grass > 100),
-  'explicit server removal clears all proxy pixels in a newly presented frame');
-  assert.equal(await canvas.getAttribute('data-terrain-column-builds'), builds);
+  let removed;
+  let afterDom;
+  let drawFacts;
+  let failure;
+  const itemProxyVertices = 72; // Two cuboids, six faces with six vertices each.
+  try {
+    await page.waitForFunction(() => document.querySelector('#game').dataset.entities === '1', null, { timeout: 4000 });
+    afterDom = await readDom();
+    assert.ok(afterDom.frame > beforeDom.frame, 'removal advances rendered frame');
+    assert.equal(afterDom.x, collectorX, 'remaining rendered proxy is the collector');
+    assert.equal(afterDom.leadX, collectorX, 'remaining authoritative proxy is the collector');
+    assert.equal(afterDom.vertices, beforeDom.vertices - itemProxyVertices, 'only item proxy mesh was removed');
+    assert.equal(afterDom.terrainColumnBuilds, builds);
+    removed = await until(async () => {
+      const samples = await page.evaluate(() => window.pickupDrawProbe.samples());
+      return samples.find(frame => frame.draw > beforeDraw && frame.submittedVertices === afterDom.vertices &&
+        frame.gold === 0 && frame.pink > 100 && frame.grass > 100 && frame.nonOpaque === 0);
+    }, 'removal never drew a nonblank framebuffer with zero item pixels');
+  } catch (error) {
+    failure = error;
+  } finally {
+    drawFacts = await page.evaluate(() => window.pickupDrawProbe.stop());
+  }
+  // The screencast can suppress a final static frame. Report it separately
+  // from the actual framebuffer and standalone page capture on this runner.
+  for (const frame of captures) {
+    if (frame.when >= itemRemovalStarted)
+      frame.pixels ??= masks(PNG.sync.read(Buffer.from(frame.data, 'base64')));
+  }
+  const compositorAfter = captures.filter(frame => frame.when >= itemRemovalStarted).map(frame => frame.pixels);
+  const screenAfter = masks(PNG.sync.read(await page.screenshot()));
+  const removalProof = {
+    beforeDom, afterDom: afterDom ?? await readDom(), beforeDraw, drawFacts,
+    oldCompositor: beforeRemoval.pixels,
+    compositor: {
+      frames: compositorAfter.length, masks: compositorAfter,
+      minGold: compositorAfter.length ? Math.min(...compositorAfter.map(frame => frame.gold)) : null,
+      clean: compositorAfter.some(({ gold, pink, grass }) => gold === 0 && pink > 100 && grass > 100),
+    },
+    screenAfter,
+  };
+  if (failure) throw new Error('Item removal proof failed: ' + JSON.stringify(removalProof), { cause: failure });
+  assert.ok(removed, 'requires true framebuffer pixels from explicit removal');
+  console.log('Removal framebuffer and Chromium compositor observations:', JSON.stringify(removalProof));
 
   // Preserve normal control and the public fixture's ordinary clean close.
   await canvas.focus();
