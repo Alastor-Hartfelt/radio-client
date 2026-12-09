@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Radio Client | Local Survival Dirt Check</title>
+  <link rel="stylesheet" href="./local-creative-roundtrip.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Radio Client · Isolated gameplay check</p>
+      <h1>Break one dirt block by hand</h1>
+      <p class="detail" id="local-dirt-scope">This desktop check runs in a disposable local world. Joining lets you attempt one guided dirt break with an empty hand. It won’t connect to a public server or modify another world.</p>
+    </header>
+    <section class="panel" aria-label="Survival dirt session">
+      <button id="local-join" type="button" aria-controls="game" aria-describedby="local-dirt-scope local-session-status" disabled>Join local Survival dirt check</button>
+      <p id="local-session-status" role="status" aria-live="polite" aria-atomic="true" data-state="idle">Waiting for the local controls.</p>
+      <p id="local-dirt-stage" aria-live="polite" aria-atomic="true" hidden></p>
+      <p id="status" aria-hidden="true" hidden></p>
+      <canvas id="game" tabindex="0" aria-label="Disposable Survival fixture world" aria-describedby="local-dirt-keys local-dirt-stage">This check requires a browser with WebGL2.</canvas>
+      <p id="local-dirt-keys" class="detail">Hold the left mouse button only when told. After the opening renders, release the button and press <kbd>W</kbd>. Actions not authorized for the current step do nothing.</p>
+    </section>
+  </main>
+  <script type="module" src="./local-survival-dirt.js"></script>
+</body>
+</html>
