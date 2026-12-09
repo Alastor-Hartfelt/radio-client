@@ -19,7 +19,7 @@ use crate::{
     entity_visual::EntityVisual,
     fixture_placement::preflight_placement,
     fixture_vertical::{FixtureVertical, VerticalInput},
-    input::Input,
+    input::{FixtureInputIntent, Input},
     interactions::{BlockFace, BlockHit, BlockPosition},
     light_cache::LightCache,
     live_mesh_cache::{LiveMeshCache, MAX_LIVE_MESH_FLOATS},
@@ -301,6 +301,7 @@ pub fn start_webgpu(draw: js_sys::Function, count: u32) -> Result<(), JsValue> {
 #[derive(Default)]
 struct Controls {
     input: Input,
+    fixture_intent: FixtureInputIntent,
     pointer: Option<(i32, i32, i32)>,
     click_origin: Option<(i32, i32, i32, FixtureAction)>,
     action: Option<FixtureAction>,
@@ -340,17 +341,78 @@ fn listen<E: JsCast + 'static>(
     Ok(())
 }
 
+pub(crate) type InputIntentHook = Box<dyn FnMut(u8)>;
+type SharedInputIntentHook = Rc<RefCell<InputIntentHook>>;
+
+const FIXTURE_INPUT_MASK: &str = "data-fixture-input-mask";
+
+fn send_input_intent(canvas: &HtmlCanvasElement, hook: &SharedInputIntentHook, mask: u8) {
+    let _ = canvas.set_attribute(FIXTURE_INPUT_MASK, &mask.to_string());
+    (hook.borrow_mut())(mask);
+}
+
+fn blur_controls(
+    control: &RefCell<Controls>,
+    canvas: &HtmlCanvasElement,
+    hook: Option<&SharedInputIntentHook>,
+    event: &Event,
+) {
+    if hook.is_some() && !event.is_trusted() {
+        return;
+    }
+    let changed = {
+        let mut control = control.borrow_mut();
+        control.input.clear();
+        control.pointer = None;
+        control.click_origin = None;
+        control.action = None;
+        control.selection = None;
+        control.jump_held = false;
+        control.fixture_intent.clear()
+    };
+    if let (Some(hook), Some(mask)) = (hook, changed) {
+        send_input_intent(canvas, hook, mask);
+    }
+}
+
 fn attach_controls(
+    window: &web_sys::Window,
     canvas: &HtmlCanvasElement,
     controls: &Rc<RefCell<Controls>>,
     interactive: bool,
     jump_enabled: bool,
+    input_intent: Option<InputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
+    let input_intent = input_intent.map(|hook| Rc::new(RefCell::new(hook)));
     for (name, pressed) in [("keydown", true), ("keyup", false)] {
         let control = controls.clone();
+        let target = canvas.clone();
+        let input_intent = input_intent.clone();
         listen(listeners, canvas, name, move |event: KeyboardEvent| {
             let code = event.code();
+            if let Some(intent) = input_intent.as_ref().filter(|_| FixtureInputIntent::supports(&code)) {
+                if !event.is_trusted() {
+                    return;
+                }
+                event.prevent_default();
+                if pressed && event.repeat() {
+                    return;
+                }
+                let changed = {
+                    let mut state = control.borrow_mut();
+                    if matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
+                        state.input.key(&code, pressed);
+                    } else if jump_enabled && code == "Space" {
+                        state.jump_held = pressed;
+                    }
+                    state.fixture_intent.set(&code, pressed)
+                };
+                if let Some(mask) = changed {
+                    send_input_intent(&target, intent, mask);
+                }
+                return;
+            }
             if matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
                 control.borrow_mut().input.key(&code, pressed);
                 event.prevent_default();
@@ -367,15 +429,18 @@ fn attach_controls(
     }
 
     let control = controls.clone();
-    listen(listeners, canvas, "blur", move |_: Event| {
-        let mut control = control.borrow_mut();
-        control.input.clear();
-        control.pointer = None;
-        control.click_origin = None;
-        control.action = None;
-        control.selection = None;
-        control.jump_held = false;
+    let target = canvas.clone();
+    let hook = input_intent.clone();
+    listen(listeners, canvas, "blur", move |event: Event| {
+        blur_controls(&control, &target, hook.as_ref(), &event);
     })?;
+    if let Some(hook) = input_intent {
+        let control = controls.clone();
+        let target = canvas.clone();
+        listen(listeners, window, "blur", move |event: Event| {
+            blur_controls(&control, &target, Some(&hook), &event);
+        })?;
+    }
 
     let control = controls.clone();
     let target = canvas.clone();
@@ -566,6 +631,7 @@ fn retire_fixture(owner: &Rc<()>) {
         .set_attribute("data-fixture-render-active", "false");
     let _ = fixture.canvas.remove_attribute("data-entity-pickup-id");
     let _ = fixture.canvas.remove_attribute("data-entity-head-yaw");
+    let _ = fixture.canvas.remove_attribute(FIXTURE_INPUT_MASK);
     if fixture.canvas.has_attribute("data-touch-active") {
         let _ = fixture.canvas.set_attribute("data-touch-active", "false");
     }
@@ -633,6 +699,7 @@ enum TerrainPreview {
         placement_enabled: bool,
         action: ActionHook,
         select: SelectionHook,
+        input_intent: Option<InputIntentHook>,
     },
 }
 
@@ -855,6 +922,7 @@ pub(crate) fn start_live_fixture(
     motion: MotionHook,
     action: ActionHook,
     select: SelectionHook,
+    input_intent: Option<InputIntentHook>,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -897,6 +965,7 @@ pub(crate) fn start_live_fixture(
                 placement_enabled,
                 action,
                 select,
+                input_intent,
             },
             vertices: Vec::new(),
             mesh_cache: Some((mesh_cache, column_cache)),
@@ -981,12 +1050,13 @@ fn start(
             }
         )
     });
+    let input_intent = preview.as_mut().and_then(|data| match &mut data.source {
+        TerrainPreview::Live { input_intent, .. } => input_intent.take(),
+        _ => None,
+    });
+    let intent_enabled = input_intent.is_some();
     attach_controls(
-        &canvas,
-        &controls,
-        interactive,
-        jump_enabled,
-        &mut listeners,
+        &window, &canvas, &controls, interactive, jump_enabled, input_intent, &mut listeners,
     )?;
 
     let touch_controls = if preview.as_ref().is_some_and(|p| {
@@ -1671,6 +1741,9 @@ fn start(
             "data-placement-outline",
         ] {
             let _ = mounted_canvas.remove_attribute(attr);
+        }
+        if intent_enabled {
+            let _ = mounted_canvas.set_attribute(FIXTURE_INPUT_MASK, "0");
         }
         let _ = mounted_canvas.set_attribute("data-fixture-render-active", "true");
     }
