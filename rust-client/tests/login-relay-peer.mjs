@@ -122,7 +122,7 @@ export function expectedTrace(mode, spawn = false) {
   const config = [...open, 'login-ack', 'client-info', 'empty-known-packs', 'keep-alive', 'pong'];
   if (mode === '/invalid-registry') return config;
   config.push('configuration-finish-ack');
-  if (spawn) config.push('play-teleport-ack');
+  if (spawn) config.push('play-teleport-ack', 'play-spawn-position');
   return config;
 }
 
@@ -232,6 +232,13 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
         assert.ok(spawn, 'unexpected packet after leaving configuration');
         assert.deepEqual(body, Buffer.from([0, 0xac, 2]), 'server teleport 300 acknowledged');
         trace.push('play-teleport-ack');
+        break;
+      case 9:
+        assert.ok(spawn && body.length === 34 && body[0] === 0x1f && body[33] === 0, 'initial Play position/rotation echo');
+        const expectedPosition = terrain ? terrainSpawn : [2, 72, -3];
+        assert.deepEqual([1, 9, 17].map(offset => body.readDoubleBE(offset)), expectedPosition);
+        assert.equal(body.readFloatBE(25), terrain ? terrainYaw : 90);
+        trace.push('play-spawn-position');
         if (terrain) {
           const chunk = packet(fixtureChunk(), threshold);
           send(chunk.subarray(0, 13));

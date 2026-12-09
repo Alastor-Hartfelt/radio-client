@@ -8,7 +8,8 @@ use crate::{
     framing::{FrameCodec, FrameError, Packet},
     login::{self, ClientboundLogin, LoginError, WireUuid},
     network_chunk::{NetworkChunk, NetworkChunkError},
-    play::{self, Movement, PlayError, PlayPacket, PlayerPosition},
+    play::{self, Movement, MovementChange, PlayError, PlayPacket, PlayerPosition},
+    play_updates::{self, Transform, UpdateError},
     protocol::{decode_uncompressed_frame, decode_varint, encode_login_handshake, StatusError},
     registry_catalog::{CatalogError, RegistryCatalog},
 };
@@ -40,6 +41,7 @@ pub enum SessionError {
     NetworkChunk(NetworkChunkError),
     RelativePositionUnsupported(u32),
     Play(PlayError),
+    PlayUpdate(UpdateError),
     WrongPhase,
     RepeatedCompression,
     EncryptionRequired,
@@ -72,6 +74,9 @@ pub struct OfflineSession {
     dimensions: Vec<Option<DimensionLayout>>,
     play_entry: Option<PlayEntry>,
     terrain: Option<NetworkChunk>,
+    unloaded_column: Option<[i32; 2]>,
+    dimension_reset: bool,
+    position_revision: u64,
 }
 
 impl OfflineSession {
@@ -104,6 +109,41 @@ impl OfflineSession {
     /// The latest bounded preview column received by this fixture session.
     pub fn take_terrain(&mut self) -> Option<NetworkChunk> {
         self.terrain.take()
+    }
+
+    pub fn take_unloaded_column(&mut self) -> Option<[i32; 2]> {
+        self.unloaded_column.take()
+    }
+
+    pub fn take_dimension_reset(&mut self) -> bool {
+        std::mem::take(&mut self.dimension_reset)
+    }
+
+    pub fn position_revision(&self) -> u64 {
+        self.position_revision
+    }
+
+    pub fn encode_and_record_movement(
+        &mut self,
+        motion: Movement,
+    ) -> Result<Vec<u8>, SessionError> {
+        let bytes = self.encode_play_movement(motion)?;
+        if let Some(player) = self
+            .play_entry
+            .as_mut()
+            .and_then(|entry| entry.position.as_mut())
+        {
+            match motion.change {
+                MovementChange::Position(position) => player.position = position,
+                MovementChange::PositionRotation(position, rotation) => {
+                    player.position = position;
+                    player.rotation = rotation;
+                }
+                MovementChange::Rotation(rotation) => player.rotation = rotation,
+                MovementChange::StatusOnly => {}
+            }
+        }
+        Ok(bytes)
     }
 
     /// Wire-only: the caller must obtain movement from its gameplay simulation.
@@ -281,6 +321,41 @@ impl OfflineSession {
     }
 
     fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
+        match packet.id {
+            play_updates::CLIENTBOUND_KEEP_ALIVE if self.phase == Phase::Play => {
+                let counter = play_updates::decode_keep_alive(&packet.payload)
+                    .map_err(SessionError::PlayUpdate)?;
+                let (id, response) = play_updates::encode_keep_alive(counter);
+                return self
+                    .framing
+                    .encode(id, &response)
+                    .map_err(SessionError::Framing);
+            }
+            play_updates::CLIENTBOUND_FORGET_CHUNK if self.phase == Phase::Play => {
+                let coords = play_updates::decode_forget_chunk(&packet.payload)
+                    .map_err(SessionError::PlayUpdate)?;
+                self.unloaded_column = Some([coords.x, coords.z]);
+                return Ok(Vec::new());
+            }
+            play_updates::CLIENTBOUND_PLAYER_ROTATION if self.phase == Phase::Play => {
+                let previous = self
+                    .play_entry()
+                    .and_then(|entry| entry.position)
+                    .ok_or(SessionError::WrongPhase)?;
+                let update = play_updates::decode_player_rotation(&packet.payload)
+                    .map_err(SessionError::PlayUpdate)?;
+                let rotation = play_updates::resolve_rotation(previous.rotation, update)
+                    .map_err(SessionError::PlayUpdate)?;
+                let reply = self.encode_and_record_movement(Movement {
+                    change: MovementChange::Rotation(rotation),
+                    on_ground: false,
+                    horizontal_collision: false,
+                })?;
+                self.position_revision = self.position_revision.wrapping_add(1);
+                return Ok(reply);
+            }
+            _ => {}
+        }
         if packet.id == CLIENTBOUND_CHUNK_WITH_LIGHT {
             let entry = self
                 .play_entry()
@@ -322,26 +397,51 @@ impl OfflineSession {
                 entry.layout = layout;
                 entry.position = None;
                 self.terrain = None;
+                self.dimension_reset = true;
                 Ok(Vec::new())
             }
             PlayPacket::Position(position) if self.phase == Phase::Play => {
-                // A first synthetic spawn is absolute. Do not acknowledge unsupported
-                // relative transforms; these need real client velocity and rotation.
-                if position.relative_flags != 0 {
+                let previous = self.play_entry().and_then(|entry| entry.position);
+                if previous.is_none() && position.relative_flags != 0 {
                     return Err(SessionError::RelativePositionUnsupported(
                         position.relative_flags,
                     ));
                 }
+                let old = previous.map_or_else(Transform::default, |prior| Transform {
+                    position: prior.position,
+                    velocity: prior.delta_movement,
+                    rotation: prior.rotation,
+                });
+                let absolute = play_updates::resolve_teleport(old, position)
+                    .map_err(SessionError::PlayUpdate)?;
                 let (id, body) =
                     play::encode_teleport_ack(position.teleport_id).map_err(SessionError::Play)?;
-                let reply = self
+                let mut reply = self
                     .framing
                     .encode(id, &body)
                     .map_err(SessionError::Framing)?;
+                let (movement_id, movement) = play::encode_movement(Movement {
+                    change: MovementChange::PositionRotation(absolute.position, absolute.rotation),
+                    on_ground: false,
+                    horizontal_collision: false,
+                })
+                .map_err(SessionError::Play)?;
+                reply.extend(
+                    self.framing
+                        .encode(movement_id, &movement)
+                        .map_err(SessionError::Framing)?,
+                );
                 self.play_entry
                     .as_mut()
                     .ok_or(SessionError::WrongPhase)?
-                    .position = Some(position);
+                    .position = Some(PlayerPosition {
+                    position: absolute.position,
+                    delta_movement: absolute.velocity,
+                    rotation: absolute.rotation,
+                    relative_flags: 0,
+                    ..position
+                });
+                self.position_revision = self.position_revision.wrapping_add(1);
                 Ok(reply)
             }
             _ => Err(SessionError::WrongPhase),
@@ -447,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn play_entry_requires_dimension_then_acknowledges_only_absolute_spawn() {
+    fn play_entry_requires_dimension_then_resolves_relative_updates() {
         let mut state = begin();
         let wire = FrameCodec::new();
         state.step(&login_finished()).unwrap();
@@ -473,7 +573,11 @@ mod tests {
         let ack = state
             .step(&wire.encode(play::CLIENTBOUND_POSITION, &position).unwrap())
             .unwrap();
-        assert_eq!(ack.send, [3, 0, 0xac, 2]);
+        assert_eq!(&ack.send[..4], &[3, 0, 0xac, 2]);
+        assert_eq!(
+            decode_uncompressed_frame(&ack.send[4..]).unwrap().0[0],
+            0x1f
+        );
         assert_eq!(
             state.play_entry().unwrap().position.unwrap().position,
             [2.0, 72.0, -3.0]
@@ -485,15 +589,34 @@ mod tests {
         };
         assert_eq!(state.encode_play_movement(movement).unwrap(), [2, 0x21, 1]);
         *position.last_mut().unwrap() = 1;
+        state
+            .step(&wire.encode(play::CLIENTBOUND_POSITION, &position).unwrap())
+            .unwrap();
         assert_eq!(
-            state.step(&wire.encode(play::CLIENTBOUND_POSITION, &position).unwrap()),
-            Err(SessionError::RelativePositionUnsupported(1))
+            state.play_entry().unwrap().position.unwrap().position,
+            [4.0, 72.0, -3.0]
         );
-        assert_eq!(state.phase, Phase::Stopped);
+        assert_eq!(state.position_revision(), 2);
+        let keep = wire
+            .encode(
+                play_updates::CLIENTBOUND_KEEP_ALIVE,
+                &(-19_i64).to_be_bytes(),
+            )
+            .unwrap();
         assert_eq!(
-            state.encode_play_movement(movement),
-            Err(SessionError::WrongPhase)
+            decode_uncompressed_frame(&state.step(&keep).unwrap().send)
+                .unwrap()
+                .0,
+            [vec![0x1c], (-19_i64).to_be_bytes().to_vec()].concat()
         );
+        let forget = wire
+            .encode(
+                play_updates::CLIENTBOUND_FORGET_CHUNK,
+                &[0, 0, 0, 4, 255, 255, 255, 251],
+            )
+            .unwrap();
+        state.step(&forget).unwrap();
+        assert_eq!(state.take_unloaded_column(), Some([-5, 4]));
     }
 
     #[test]
