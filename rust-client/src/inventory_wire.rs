@@ -218,6 +218,12 @@ const MAX_TEXT_BYTES: usize = 16 * 1024;
 const ENCHANTMENTS_COMPONENT: i32 = 13;
 const REPAIR_COST_COMPONENT: i32 = 19;
 const STORED_ENCHANTMENTS_COMPONENT: i32 = 42;
+const POTION_CONTENTS_COMPONENT: i32 = 51;
+const POTION_REFERENCE_COUNT: i32 = 46;
+const MOB_EFFECT_REFERENCE_COUNT: i32 = 40;
+const MAX_POTION_CUSTOM_EFFECTS: usize = 32;
+const MAX_POTION_EFFECT_DETAIL_LEVELS: usize = 8;
+const MAX_POTION_NAME_BYTES: usize = 1_024;
 const MAX_ENCHANTMENTS: usize = 64;
 const ENCHANTMENT_REFERENCE_LIMIT: usize = 4_096;
 
@@ -239,6 +245,13 @@ pub enum StackReceiptError {
     InvalidEnchantmentReference,
     DuplicateEnchantment,
     InvalidEnchantmentLevel,
+    InvalidPotionBoolean,
+    InvalidPotionReference,
+    InvalidPotionEffectCount,
+    InvalidPotionEffectReference,
+    InvalidPotionAmplifier,
+    PotionEffectDepth,
+    InvalidPotionName,
 }
 
 /// Validate a trusted vanilla OPTIONAL_ITEM_STACK prefix exactly as transmitted.
@@ -297,6 +310,7 @@ pub(crate) fn validate_received_stack_prefix(bytes: &[u8]) -> Result<&[u8], Stac
                     return Err(InvalidRepairCost);
                 }
             }
+            POTION_CONTENTS_COMPONENT => input.potion_contents()?,
             _ => return Err(UnsupportedComponents),
         }
     }
@@ -309,7 +323,7 @@ pub(crate) fn validate_received_stack_prefix(bytes: &[u8]) -> Result<&[u8], Stac
 
 struct ReceiptInput<'a>(&'a [u8]);
 
-impl ReceiptInput<'_> {
+impl<'a> ReceiptInput<'a> {
     fn varint(&mut self) -> Result<i32, StackReceiptError> {
         let (value, used) = decode_varint(self.0).map_err(|error| match error {
             DecodeError::Incomplete => StackReceiptError::Incomplete,
@@ -330,6 +344,76 @@ impl ReceiptInput<'_> {
         }
         *seen |= mask;
         Ok(id)
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], StackReceiptError> {
+        let (bytes, rest) = self
+            .0
+            .split_at_checked(length)
+            .ok_or(StackReceiptError::Incomplete)?;
+        self.0 = rest;
+        Ok(bytes)
+    }
+
+    fn potion_bool(&mut self) -> Result<bool, StackReceiptError> {
+        match self.take(1)?[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(StackReceiptError::InvalidPotionBoolean),
+        }
+    }
+
+    fn potion_contents(&mut self) -> Result<(), StackReceiptError> {
+        use StackReceiptError::*;
+        // Exact Mojang 26.2 PotionContents.STREAM_CODEC and producer
+        // PotionBrewing.mix -> PotionContents.createItemStack, verified in
+        // client SHA-1 2dc72797acbc1b63fc16a11c4ac393605f453754. Both Potion
+        // and MobEffect use holderRegistry so their refs are raw stock IDs.
+        if self.potion_bool()? && !(0..POTION_REFERENCE_COUNT).contains(&self.varint()?) {
+            return Err(InvalidPotionReference);
+        }
+        if self.potion_bool()? {
+            self.take(4)?; // Big-endian i32 optional custom color, not interpreted.
+        }
+        let count = usize::try_from(self.varint()?).map_err(|_| InvalidPotionEffectCount)?;
+        if count > MAX_POTION_CUSTOM_EFFECTS {
+            return Err(InvalidPotionEffectCount);
+        }
+        for _ in 0..count {
+            if !(0..MOB_EFFECT_REFERENCE_COUNT).contains(&self.varint()?) {
+                return Err(InvalidPotionEffectReference);
+            }
+            self.potion_effect_details()?;
+        }
+        if self.potion_bool()? {
+            let length = usize::try_from(self.varint()?).map_err(|_| InvalidPotionName)?;
+            if length > MAX_POTION_NAME_BYTES {
+                return Err(InvalidPotionName);
+            }
+            let text = self.take(length)?;
+            // No display, logging, retention beyond the existing bounded
+            // private stack bytes, or conversion into a sendable ItemStack.
+            std::str::from_utf8(text).map_err(|_| InvalidPotionName)?;
+        }
+        Ok(())
+    }
+
+    fn potion_effect_details(&mut self) -> Result<(), StackReceiptError> {
+        // MobEffectInstance.Details is the same grammar at each hidden-effect
+        // level and does not repeat the registry reference. Walk it iteratively.
+        for _ in 0..MAX_POTION_EFFECT_DETAIL_LEVELS {
+            if !(0..=255).contains(&self.varint()?) {
+                return Err(StackReceiptError::InvalidPotionAmplifier);
+            }
+            self.varint()?; // Signed duration: including -1 (infinite). Never applied.
+            self.potion_bool()?; // Ambient
+            self.potion_bool()?; // Show particles
+            self.potion_bool()?; // Show icon
+            if !self.potion_bool()? {
+                return Ok(());
+            }
+        }
+        Err(StackReceiptError::PotionEffectDepth)
     }
 
     fn enchantments(&mut self) -> Result<(), StackReceiptError> {
@@ -1015,6 +1099,101 @@ mod tests {
             decode_clientbound(CLIENTBOUND_CONTAINER_CONTENT, &content),
             Err(InventoryError::UnsupportedComponents)
         );
+    }
+
+    const HEALING_POTION: &[u8] = &[1, 0xfe, 8, 1, 0, 51, 1, 24, 0, 0, 0];
+
+    #[test]
+    fn receipt_preserves_stock_healing_potion_and_bounded_custom_effect_grammar() {
+        // Synthetic stack wrapper, actual Brewing 26.2 output type and preset.
+        let mut with_tail = HEALING_POTION.to_vec();
+        with_tail.extend([0x5a, 0xff]);
+        assert_eq!(
+            validate_received_stack_prefix(&with_tail),
+            Ok(HEALING_POTION)
+        );
+        for end in 0..HEALING_POTION.len() {
+            assert_eq!(
+                validate_received_stack_prefix(&HEALING_POTION[..end]),
+                Err(StackReceiptError::Incomplete)
+            );
+        }
+        assert_eq!(
+            decode_clientbound(CLIENTBOUND_CURSOR_ITEM, HEALING_POTION),
+            Err(InventoryError::UnsupportedComponents)
+        );
+
+        let custom = [
+            1, 0xfe, 8, 1, 0, 51, // One PotionContents addition.
+            1, 0, // Explicit potion ref zero is water, not an absent optional.
+            1, 0, 0x11, 0x22, 0x33, // Explicit fixed-width custom RGB.
+            1, 39, // One custom effect of known type 39.
+            2, 0xff, 0xff, 0xff, 0xff, 0x0f, 0, 1, 0,
+            1, // Amplifier 2, duration -1; hidden Details present.
+            1, 60, 1, 0, 1, 0, // Nested amplifier 1/duration 60; no additional effect holder.
+            1, 3, b'R', b'a', b'w', // Optional UTF8 name, never displayed.
+        ];
+        assert_eq!(
+            validate_received_stack_prefix(&custom),
+            Ok(custom.as_slice())
+        );
+        let mut inventory = ReadonlyInventory::default();
+        inventory
+            .observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(1))
+            .unwrap();
+        let mut packet = vec![0, 2, 0, 36];
+        packet.extend(custom);
+        inventory
+            .observe(CLIENTBOUND_CONTAINER_SLOT, &packet)
+            .unwrap();
+        assert_eq!(
+            inventory.view().unwrap().hotbar[0],
+            ReadonlySlot {
+                count: 1,
+                has_components: true
+            }
+        );
+        assert_eq!(
+            &*inventory.snapshot.as_ref().unwrap().slots[36]
+                .as_ref()
+                .unwrap()
+                .wire,
+            &custom
+        );
+    }
+
+    #[test]
+    fn malformed_potion_receipts_never_apply_and_cannot_exceed_work_caps() {
+        use StackReceiptError::*;
+        let mut inventory = ReadonlyInventory::default();
+        inventory
+            .observe(CLIENTBOUND_CONTAINER_CONTENT, &readonly_full(1))
+            .unwrap();
+        let prior = inventory.view();
+        let mut deep = vec![0, 0, 1, 0];
+        for _ in 0..MAX_POTION_EFFECT_DETAIL_LEVELS {
+            deep.extend([0, 1, 0, 0, 0, 1]);
+        }
+        for (fields, error) in [
+            (&[2][..], InvalidPotionBoolean),
+            (&[1, 46], InvalidPotionReference),
+            (&[0, 1, 0, 1, 2], Incomplete),
+            (&[0, 0, 33], InvalidPotionEffectCount),
+            (&[0, 0, 1, 40], InvalidPotionEffectReference),
+            (&[0, 0, 1, 3, 0x80, 2], InvalidPotionAmplifier),
+            (&[0, 0, 1, 3, 0, 1, 0, 0, 2], InvalidPotionBoolean),
+            (&[0, 0, 0, 1, 0x81, 8], InvalidPotionName),
+            (&[0, 0, 0, 1, 1, 0xff], InvalidPotionName),
+            (&deep, PotionEffectDepth),
+        ] {
+            let mut packet = vec![0, 2, 0, 36, 1, 0xfe, 8, 1, 0, 51];
+            packet.extend(fields);
+            assert_eq!(
+                inventory.observe(CLIENTBOUND_CONTAINER_SLOT, &packet),
+                Err(ReadonlyInventoryError::Stack(error))
+            );
+            assert_eq!(inventory.view(), prior);
+        }
     }
 
     #[test]

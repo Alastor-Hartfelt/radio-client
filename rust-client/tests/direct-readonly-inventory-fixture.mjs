@@ -51,6 +51,8 @@ relay.on('connection', (socket, route) => {
 // Exact 776 component bytes, including anvil repair cost 3; enchantment refs are synthetic.
 const sword = Buffer.from('01bf07060103070406080001580b010800014c0d020003800102130300', 'hex');
 const enchantedBook = Buffer.from('01fa0901002a020001800102', 'hex');
+// Vanilla Brewing output: potion 1150, PotionContents 51, potion ref Healing 24.
+const healing = Buffer.from('01fe080100330118000000', 'hex');
 const invalid = Buffer.from('01bf07010013ffffffff0f', 'hex'); // Negative repair cost.
 const empty = Buffer.from([0]);
 const full = (state, first, second = empty, carried = empty) => Buffer.concat([
@@ -198,6 +200,16 @@ try {
         /revision 3 · 4 occupied slots · 2 with components · 11 items · cursor 1/);
       assert.doesNotMatch(await panel.textContent(), /1274|994|959|X/);
       assert.deepEqual(received.slice(beforeGear).map(body => body[0]), [0x1c, 0x1c]);
+      const beforePotion = received.length;
+      peer.sendPlay(playerSlot(8, healing));
+      peer.keepAlive();
+      await until(() => peer.keepAliveReplies === 8, 'Healing potion correction did not reach heartbeat');
+      assert.equal(await row(9).textContent(), 'Slot 9: 1 item, with components');
+      assert.equal(await row(1).getAttribute('aria-current'), 'true');
+      assert.match(await panel.locator('output').textContent(),
+        /revision 3 · 5 occupied slots · 3 with components · 12 items · cursor 1/);
+      assert.doesNotMatch(await panel.textContent(), /[Hh]ealing|1150/);
+      assert.deepEqual(received.slice(beforePotion).map(body => body[0]), [0x1c]);
       await page.keyboard.down('w');
       try { await until(() => peer.movement.length, 'read-only mode must preserve movement'); }
       finally { await page.keyboard.up('w'); }
@@ -208,7 +220,7 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, accepts retained enchantment, stored-enchantment, and anvil repair-cost patches, shows armor/offhand corrections, and rejects malformed snapshots.');
+  console.log('Chromium: read-only hotbar lists exact per-slot counts and component flags, refreshes same-total reorders, blocks hotkey writes, accepts retained enchantment, stored-enchantment, repair-cost, and potion patches, shows armor/offhand corrections, and rejects malformed snapshots.');
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
