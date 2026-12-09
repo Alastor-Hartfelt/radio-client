@@ -248,6 +248,17 @@ try {
   await page.locator('#local-preview-status[data-state=closed]').waitFor({ state: 'attached', timeout: 6000 });
   await until(() => sessions[0].closed, 2000);
   assert.equal(sockets, 1);
+  const join = page.locator('#local-preview-join');
+  await page.locator('#local-preview-status[data-can-join=true]').waitFor({ state:'attached', timeout:7000 });
+  await join.click();
+  await page.locator('#local-preview-status[data-state=active]').waitFor({ state:'attached', timeout:8500 });
+  await until(() => sessions[1]?.peer.keepAliveReplies === 1, 2000);
+  await awaitNames([]);
+  assert.equal(await panel.isHidden(), true);
+  assert.equal(await panel.locator('#fixture-visible-players').count(), 1, 'one new list and no detached old owner');
+  assert.equal(sockets, 2);
+  await page.locator('#local-preview-leave').click();
+  await until(() => sessions[1].closed, 2000);
   assert.equal(faults, 0);
   console.log('Packaged Local Preview: exact current remote names only, no local/late/occluded/markup names, retirement on removal and Leave.');
 
