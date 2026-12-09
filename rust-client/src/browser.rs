@@ -6,6 +6,7 @@ use web_sys::{
 };
 
 use crate::{
+    browser_craft::CraftPanel,
     browser_system_chat::SystemChatPanel,
     browser_touch::TouchControls,
     camera::Camera,
@@ -647,6 +648,7 @@ struct FixtureResources {
     controls: Rc<RefCell<Controls>>,
     audio: Option<(Element, Rc<RefCell<PreviewAudio>>)>,
     system_chat: Option<Rc<RefCell<SystemChatPanel>>>,
+    craft_pickup: Option<Rc<CraftPanel>>,
 }
 
 struct RunningFrame {
@@ -682,6 +684,21 @@ impl LiveFixtureHandle {
             let panel = Rc::new(RefCell::new(panel));
             let weak = Rc::downgrade(&panel);
             resources.system_chat = Some(panel);
+            Some(weak)
+        })
+    }
+
+    pub(crate) fn own_craft_pickup(&self, panel: CraftPanel) -> Option<Weak<CraftPanel>> {
+        FRAME.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let frame = slot.as_mut().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            let resources = frame.fixture.as_mut()?;
+            if resources.craft_pickup.is_some() {
+                return None;
+            }
+            let panel = Rc::new(panel);
+            let weak = Rc::downgrade(&panel);
+            resources.craft_pickup = Some(panel);
             Some(weak)
         })
     }
@@ -1356,6 +1373,7 @@ fn start(
     let mounted_canvas = canvas.clone();
     let fixture = live_owner.as_ref().map(|_| FixtureResources {
         system_chat: None,
+        craft_pickup: None,
         canvas: canvas.clone(),
         controls: Rc::clone(&controls),
         audio: audio.clone(),

@@ -121,6 +121,7 @@ struct LiveProbe {
     placement_probe: bool,
     mining_probe: bool,
     craft_probe: bool,
+    craft_pickup_probe: bool,
     entity_visual_probe: bool,
     hurt_observed: bool,
     sidebar_probe: bool,
@@ -142,6 +143,8 @@ struct LiveProbe {
     inventory_armed: bool,
     swap_control: Option<InventorySwapControl>,
     craft_control: Option<(CraftPanel, Rc<Cell<CraftPanelState>>)>,
+    craft_pickup_control: Option<(Weak<CraftPanel>, Rc<Cell<CraftPanelState>>)>,
+    craft_pickup_observed: bool,
     terrain: Rc<RefCell<LiveTerrain>>,
     renderer: Option<LiveFixtureHandle>,
     started: bool,
@@ -162,6 +165,7 @@ impl LiveProbe {
             placement_probe: false,
             mining_probe: false,
             craft_probe: false,
+            craft_pickup_probe: false,
             entity_visual_probe: false,
             hurt_observed: false,
             sidebar_probe: false,
@@ -183,6 +187,8 @@ impl LiveProbe {
             inventory_armed: false,
             swap_control: None,
             craft_control: None,
+            craft_pickup_control: None,
+            craft_pickup_observed: false,
             terrain: Rc::new(RefCell::new(LiveTerrain {
                 cache: TerrainCache::new(4)
                     .map_err(|_| JsValue::from_str("invalid fixture cache budget"))?,
@@ -292,6 +298,7 @@ impl Probe {
             // removes listeners (where present) and detaches the actual nodes.
             live.sidebar_panel.take();
             live.system_chat_panel.take();
+            live.craft_pickup_control.take();
             live.readonly_inventory_panel.take();
             live.swap_control.take();
             if let Some((panel, view)) = live.craft_control.take() {
@@ -652,9 +659,44 @@ impl Probe {
         {
             return false;
         }
+        if self.live.as_ref().is_some_and(|live| live.craft_pickup_probe)
+            && (self.engine.session().bundle_open() || self.active_craft_pickup_panel().is_none())
+        {
+            return false;
+        }
         let Ok(bytes) = self.engine.session_mut().fill_fixture_recipe() else {
             return false;
         };
+        if let Err(error) = self.send_session_frames(&bytes) {
+            self.settle(Err(error));
+            return false;
+        }
+        true
+    }
+
+    fn active_craft_pickup_panel(&self) -> Option<Rc<CraftPanel>> {
+        self.live.as_ref()
+            .filter(|live| live.started && live.craft_pickup_probe)
+            .and_then(|live| live.craft_pickup_control.as_ref())
+            .and_then(|(panel, _)| panel.upgrade())
+    }
+
+    fn send_fixture_craft_pickup(&mut self, choice: CraftChoice) -> bool {
+        if self.done || choice != FIXTURE_CRAFT_CHOICE
+            || !matches!(&self.transport, Transport::Direct)
+            || self.engine.session().bundle_open()
+        {
+            return false;
+        }
+        let Some(_panel) = self.active_craft_pickup_panel() else {
+            return false;
+        };
+        let Ok(bytes) = self.engine.session_mut().pickup_fixture_craft_output() else {
+            return false;
+        };
+        if bytes.is_empty() {
+            return false;
+        }
         if let Err(error) = self.send_session_frames(&bytes) {
             self.settle(Err(error));
             return false;
@@ -1107,7 +1149,7 @@ impl Probe {
                 })?);
             }
         }
-        if live.started && live.craft_probe && live.craft_control.is_none() {
+        if live.started && live.craft_probe && !live.craft_pickup_probe && live.craft_control.is_none() {
             let document = self
                 .window
                 .document()
@@ -1144,6 +1186,65 @@ impl Probe {
                 _ => CraftPanelState::Waiting,
             });
             panel.sync()?;
+        }
+        if live.started && live.craft_pickup_probe && !self.engine.session().bundle_open() {
+            if live.craft_pickup_control.is_none() {
+                let document = self.window.document()
+                    .ok_or_else(|| JsValue::from_str("craft pickup fixture needs a document"))?;
+                let body = document.body()
+                    .ok_or_else(|| JsValue::from_str("craft pickup fixture needs a browser body"))?;
+                let view = Rc::new(Cell::new(CraftPanelState::Waiting));
+                let current = Rc::clone(&view);
+                let fill = probe.clone();
+                let pickup = probe.clone();
+                let panel = CraftPanel::mount_pickup(
+                    &document,
+                    &body,
+                    "Oak planks",
+                    move || current.get(),
+                    move |choice| {
+                        let Some(probe) = fill.upgrade() else { return false };
+                        let Ok(mut state) = probe.try_borrow_mut() else { return false };
+                        state.send_fixture_craft(choice)
+                    },
+                    move |choice| {
+                        let Some(probe) = pickup.upgrade() else { return false };
+                        let Ok(mut state) = probe.try_borrow_mut() else { return false };
+                        state.send_fixture_craft_pickup(choice)
+                    },
+                )?;
+                let owner = live.renderer.as_ref().and_then(|renderer| renderer.own_craft_pickup(panel))
+                    .ok_or_else(|| JsValue::from_str("craft pickup fixture renderer is not active"))?;
+                live.craft_pickup_control = Some((owner, view));
+            }
+            if let Some((panel, view)) = &live.craft_pickup_control {
+                if let Some(panel) = panel.upgrade() {
+                    let session = self.engine.session();
+                    let fixture = session.fixture_craft();
+                    view.set(match fixture.status() {
+                        FixtureCraftStatus::Ready => CraftPanelState::Ready(FIXTURE_CRAFT_CHOICE),
+                        FixtureCraftStatus::FillPending => CraftPanelState::Pending,
+                        FixtureCraftStatus::OutputAvailable if session.check_fixture_craft_pickup().is_ok() => {
+                            fixture.output().map_or(CraftPanelState::Unavailable, |stack| {
+                                CraftPanelState::PickupReady(FIXTURE_CRAFT_CHOICE, stack)
+                            })
+                        }
+                        FixtureCraftStatus::PickupPending => CraftPanelState::PickupPending,
+                        FixtureCraftStatus::PickupConfirmed => {
+                            fixture.pickup_cursor().map_or(CraftPanelState::Unavailable, |stack| {
+                                live.craft_pickup_observed = true;
+                                CraftPanelState::PickupConfirmed(stack)
+                            })
+                        }
+                        FixtureCraftStatus::OutputAvailable | FixtureCraftStatus::NotConfirmed => {
+                            CraftPanelState::Unavailable
+                        }
+                        FixtureCraftStatus::Closed | FixtureCraftStatus::Disconnected => CraftPanelState::Closed,
+                        _ => CraftPanelState::Waiting,
+                    });
+                    panel.sync()?;
+                }
+            }
         }
         if let Some(control) = &live.swap_control {
             let readiness = self
@@ -1524,6 +1625,23 @@ pub fn probe_eagler_local_system_chat(url: &str, username: &str) -> Result<Promi
     )
 }
 
+/// Opt in to the single authoritative oak-plank pickup fixture.
+#[wasm_bindgen]
+pub fn probe_eagler_local_craft_pickup(url: &str, username: &str) -> Result<Promise, JsValue> {
+    if username != "Radio" {
+        return Err(JsValue::from_str("craft pickup fixture requires the Radio profile"));
+    }
+    local_direct_live(
+        url,
+        username,
+        DirectFixtureOptions {
+            craft_probe: true,
+            craft_pickup_probe: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// Exercise presentation-only entity interpolation on an isolated loopback
 /// connection. Targeting and gameplay still use the authoritative snapshots.
 #[wasm_bindgen]
@@ -1662,6 +1780,7 @@ struct DirectFixtureOptions {
     placement_probe: bool,
     mining_probe: bool,
     craft_probe: bool,
+    craft_pickup_probe: bool,
     entity_visual_probe: bool,
     hurt_probe: bool,
     sidebar_probe: bool,
@@ -1686,7 +1805,10 @@ fn local_direct_live(
         .session_mut()
         .set_fixture_projection(options.projection_policy)
         .map_err(|e| JsValue::from_str(&format!("invalid fixture projection: {e:?}")))?;
-    if options.craft_probe {
+    if options.craft_pickup_probe {
+        session.session_mut().arm_fixture_craft_pickup()
+            .map_err(|e| JsValue::from_str(&format!("could not arm craft pickup fixture: {e:?}")))?;
+    } else if options.craft_probe {
         session
             .session_mut()
             .arm_fixture_craft()
@@ -1727,6 +1849,7 @@ fn local_direct_live(
     live.placement_probe = options.placement_probe;
     live.mining_probe = options.mining_probe;
     live.craft_probe = options.craft_probe;
+    live.craft_pickup_probe = options.craft_pickup_probe;
     live.entity_visual_probe = options.entity_visual_probe;
     live.sidebar_probe = options.sidebar_probe;
     live.system_chat_probe = options.system_chat_probe;
@@ -1913,7 +2036,9 @@ fn start_probe(
                 return;
             }
             let has_fixture_evidence = state.live.as_ref().is_some_and(|live| {
-                live.started && if live.system_chat_probe {
+                live.started && if live.craft_pickup_probe {
+                    live.craft_pickup_observed
+                } else if live.system_chat_probe {
                     live.system_chat_observed
                 } else if live.sidebar_probe {
                     live.sidebar_observed
