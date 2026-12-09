@@ -6,8 +6,10 @@ import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 
 const site = path.resolve('site');
+const mode = process.argv[2] ?? 'webgl2';
 const allowed = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/webgpu.js', ['webgpu.js', 'text/javascript; charset=utf-8']],
   ['/pkg/radio_rust_web.js', ['pkg/radio_rust_web.js', 'text/javascript; charset=utf-8']],
   ['/pkg/radio_rust_web_bg.wasm', ['pkg/radio_rust_web_bg.wasm', 'application/wasm']]
 ]);
@@ -25,16 +27,46 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 let browser;
 try {
   browser = await chromium.launch({
-    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
+    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', ...(mode === 'webgpu' ? ['--enable-unsafe-webgpu','--use-webgpu-adapter=swiftshader'] : [])]
   });
   const page = await browser.newPage({ viewport: { width: 1000, height: 750 } });
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
-  await page.goto('http://127.0.0.1:' + server.address().port, { waitUntil: 'load' });
+  if (mode === 'unavailable') {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'gpu', { value: undefined }));
+  }
+  if (mode === 'context-failed') {
+    await page.addInitScript(() => {
+      Object.defineProperty(globalThis, 'GPUBufferUsage', { value: { VERTEX: 1, COPY_DST: 2, UNIFORM: 4 } });
+      const device = {
+        pushErrorScope() {}, popErrorScope: async () => null, createShaderModule: () => ({}),
+        createRenderPipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+        createBuffer: () => ({}), createBindGroup: () => ({}), queue: { writeBuffer() {} }, destroy() {},
+      };
+      Object.defineProperty(navigator, 'gpu', { value: {
+        requestAdapter: async () => ({ requestDevice: async () => device }),
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      } });
+      const getContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (kind, ...args) {
+        if (kind !== 'webgpu') return getContext.call(this, kind, ...args);
+        globalThis.claimedGpuCanvas = this;
+        return { configure() { throw new Error('fixture WebGPU context configuration failed'); } };
+      };
+    });
+  }
+  const query = ['webgl2','webgpu'].includes(mode) ? '?renderer=' + mode : '';
+  await page.goto('http://127.0.0.1:' + server.address().port + '/' + query, { waitUntil: 'load' });
   const status = page.locator('#status');
   await page.waitForFunction(() => ['ready','error'].includes(document.querySelector('#status')?.dataset.state), null, { timeout: 15000 });
   assert.equal(await status.getAttribute('data-state'), 'ready', await status.textContent());
-  assert.equal(await status.getAttribute('data-renderer'), 'webgl2');
+  assert.equal(await status.getAttribute('data-renderer'), mode === 'webgpu' ? 'webgpu' : 'webgl2');
+  if (mode === 'unavailable') assert.match(await status.getAttribute('data-fallback'), /unavailable/i);
+  if (mode === 'context-failed') {
+    assert.match(await status.getAttribute('data-fallback'), /fixture WebGPU context configuration failed/);
+    assert.equal(await page.evaluate(() => Boolean(globalThis.claimedGpuCanvas) &&
+      globalThis.claimedGpuCanvas !== document.querySelector('#game')), true);
+  }
   const canvas = page.locator('#game');
   assert.ok(Number(await canvas.getAttribute('data-vertices')) > 0, 'no generated voxel triangles');
   const before = PNG.sync.read(await canvas.screenshot());
@@ -62,7 +94,7 @@ try {
   assert.equal(after.height, before.height);
   assert.ok(!after.data.equals(before.data), 'W input changed state but did not change the rendered image');
   assert.deepEqual(errors, [], 'uncaught browser errors');
-  console.log('Chromium rendered the Rust voxel fixture and W moved the camera.');
+  console.log('Chromium ' + mode + ': Rust terrain rendered and W moved the camera.');
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

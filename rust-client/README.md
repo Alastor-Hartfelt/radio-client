@@ -8,7 +8,9 @@ The browser preview is a standalone Rust/Wasm voxel fixture, not Minecraft gamep
 
 The local test fixture also sends Java 26.2 protocol-776 status and ping messages through a loopback WebSocket. It reads split status/pong frames, checks the signed 64-bit nonce, and rejects unsolicited packets. This does not establish Eaglercraft transport or any real server compatibility.
 
-WebGPU, real world loading, login, multiplayer play, inventory and the original Radio controls and interface are not verified or complete. A compile is not a play test.
+A WebGPU renderer is implemented with WebGL2 fallback; hardware WebGPU is unverified. Use `npm run test:webgpu` on a WebGPU-capable Chromium host. A synthetic offline Login-to-Configuration sequence and compression framing are host-tested, but not joined to live Eagler servers or full gameplay.
+
+Real world loading, live login, multiplayer play, inventory and the original Radio controls and interface are not verified or complete. A compile is not a play test.
 
 ## Build and test the preview
 
