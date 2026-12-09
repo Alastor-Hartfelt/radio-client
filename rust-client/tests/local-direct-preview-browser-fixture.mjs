@@ -13,6 +13,9 @@ import { createDirectInteractivePeer } from './direct-interactive-peer.mjs';
 
 const host = '127.0.0.1';
 const touchMode = process.argv.includes('--readonly-touch');
+const coarseWithoutTouch = process.argv.includes('--coarse-without-touch');
+const touchWithoutCoarse = process.argv.includes('--touch-without-coarse');
+assert.ok([touchMode, coarseWithoutTouch, touchWithoutCoarse].filter(Boolean).length <= 1);
 const upstream = createServer((_req, response) => response.writeHead(404).end());
 const relay = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
 const sessions = [];
@@ -152,16 +155,26 @@ try {
     page.on('pageerror', () => { faults++; });
     return page;
   }
-  const page = await restrictedPage(touchMode ?
+  const page = await restrictedPage(touchMode || coarseWithoutTouch ?
     { viewport: { width: 390, height: 760 }, screen: { width: 390, height: 760 }, isMobile: true, hasTouch: true } :
     { viewport: { width: 1100, height: 760 } });
   const cdp = touchMode ? await page.context().newCDPSession(page) : null;
+  if (coarseWithoutTouch || touchWithoutCoarse) {
+    await page.addInitScript(points => {
+      Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { configurable: true, get: () => points });
+    }, coarseWithoutTouch ? 0 : 2);
+  }
   let sockets = 0;
   page.on('websocket', ws => {
     if (ws.url() !== wsUrl) faults++;
     sockets++;
   });
   await page.goto(url);
+  if (coarseWithoutTouch || touchWithoutCoarse) {
+    assert.deepEqual(await page.evaluate(() => ({
+      points: navigator.maxTouchPoints, coarse: matchMedia('(any-pointer: coarse)').matches,
+    })), { points: coarseWithoutTouch ? 0 : 2, coarse: coarseWithoutTouch });
+  }
   const join = page.locator('#local-preview-join'), leave = page.locator('#local-preview-leave');
   const status = page.locator('#local-preview-status'), canvas = page.locator('#game');
   const settle = (selector, timeout) => page.locator(selector).waitFor({ state: 'attached', timeout });
@@ -287,6 +300,8 @@ try {
     assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= 391 && box.y + box.height <= 720);
   }
   assert.equal(faults, 0);
+  if (coarseWithoutTouch || touchWithoutCoarse)
+    console.log('Local Preview: one-sided touch capability stays keyboard-only and preserves manual lifecycle.');
   if (touchMode) console.log('Mobile-emulated Local Preview: four direction controls, trusted touch, cancel, wall, fresh session and no gameplay writes.');
   console.log('Synthetic Local Preview: trusted joins, actual WebGL2 and grounded wall, local Leave, distinct upstream error, no automatic dial.');
 } finally {
