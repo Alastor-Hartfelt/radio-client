@@ -1708,7 +1708,10 @@ impl Probe {
                 live.stair_ascent_probe,
                 live.creative_trial.is_some(),
                 self.direct_observation.is_some() || self.direct_preview_leaving.is_some(),
-                false, // enabled only after capability detection is wired
+                self.direct_preview_leaving.is_some()
+                    && self.window.navigator().max_touch_points() > 0
+                    && self.window.match_media("(any-pointer: coarse)").ok().flatten()
+                        .is_some_and(|query| query.matches()),
             )?;
             live.renderer = Some(renderer);
             live.started = true;
