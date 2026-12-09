@@ -4760,6 +4760,100 @@ mod tests {
         session.entities.generation(i32::from(id)).unwrap()
     }
 
+    fn scoped_relative_test(state: &mut OfflineSession, id: u8, dx: i16) {
+        let [hi, lo] = dx.to_be_bytes();
+        let payload = [id, hi, lo, 0, 0, 0, 0, 0, 0, 1];
+        assert!(feed_swap_fixture(state, entity_wire::CLIENTBOUND_RELATIVE_POSITION_ROTATION, &payload).send.is_empty());
+    }
+
+    fn scoped_sync_test(state: &mut OfflineSession, id: u8, x: f64, yaw: f32, grounded: bool, teleport: bool) {
+        let mut payload = vec![id];
+        for value in [x, 0.0, 0.0, 0.375, 0.0, 0.0] {
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        payload.extend_from_slice(&yaw.to_be_bytes());
+        payload.extend_from_slice(&0.0_f32.to_be_bytes());
+        if teleport {
+            payload.extend_from_slice(&0_u32.to_be_bytes());
+        }
+        payload.push(u8::from(grounded));
+        let kind = if teleport { entity_wire::CLIENTBOUND_TELEPORT } else { entity_wire::CLIENTBOUND_SYNC };
+        assert!(feed_swap_fixture(state, kind, &payload).send.is_empty());
+    }
+
+    #[test]
+    fn scoped_entity_pose_repeats_relative_and_preserves_same_target_sync() {
+        use ScopedEntityPoseHint::{Relative, Snap};
+        use crate::play_bundle::BUNDLE_DELIMITER_ID as BUNDLE;
+        let mut state = swap_fixture_session();
+        let generation = spawn_combat_peer(&mut state, 42);
+        assert_eq!(state.take_scoped_entity_pose_hints(), BTreeMap::from([(42, (generation, Snap))]));
+        feed_swap_fixture(&mut state, BUNDLE, &[]);
+        scoped_relative_test(&mut state, 42, 3072);
+        scoped_relative_test(&mut state, 42, 3072); // same bytes, another +0.75, not a retransmit
+        scoped_sync_test(&mut state, 42, 1.5, 0.0, false, false);
+        assert!(state.take_scoped_entity_pose_hints().is_empty());
+        assert_eq!(state.entities.get(42).unwrap().position, [0.0, 0.0, 0.0]);
+        feed_swap_fixture(&mut state, BUNDLE, &[]);
+        assert_eq!(state.take_scoped_entity_pose_hints(), BTreeMap::from([(42, (generation, Relative))]));
+        assert_eq!(state.entities.get(42).unwrap().position, [1.5, 0.0, 0.0]);
+        assert!(!state.entities.get(42).unwrap().on_ground);
+        assert_eq!(state.velocity.get(&42), Some(&[0.375, 0.0, 0.0]));
+        scoped_sync_test(&mut state, 42, 1.5, 0.0, true, false);
+        scoped_relative_test(&mut state, 42, 0);
+        scoped_relative_test(&mut state, 99, 3072);
+        assert!(state.take_scoped_entity_pose_hints().is_empty());
+    }
+
+    #[test]
+    fn scoped_entity_pose_never_blends_across_correction_or_large_coalesced_distance() {
+        use ScopedEntityPoseHint::{Relative, Snap};
+        let mut state = swap_fixture_session();
+        let generation = spawn_combat_peer(&mut state, 42);
+        state.take_scoped_entity_pose_hints();
+        scoped_relative_test(&mut state, 42, 5632);
+        scoped_sync_test(&mut state, 42, 1.375, 0.0, false, false);
+        assert_eq!(state.take_scoped_entity_pose_hints().get(&42), Some(&(generation, Relative)));
+        scoped_relative_test(&mut state, 42, 3072);
+        scoped_sync_test(&mut state, 42, 1.25, 0.0, true, false); // corrective Sync
+        scoped_relative_test(&mut state, 42, 3072);
+        assert_eq!(state.take_scoped_entity_pose_hints().get(&42), Some(&(generation, Snap)));
+
+        scoped_sync_test(&mut state, 42, 2.0, 0.0, true, true); // even an exact same-target teleport is a barrier
+        scoped_relative_test(&mut state, 42, 3072);
+        assert_eq!(state.take_scoped_entity_pose_hints().get(&42), Some(&(generation, Snap)));
+        assert_eq!(state.take_entity_snaps().into_iter().collect::<Vec<_>>(), vec![42]);
+        scoped_relative_test(&mut state, 42, 5632);
+        scoped_relative_test(&mut state, 42, 5632);
+        assert_eq!(state.take_scoped_entity_pose_hints().get(&42), Some(&(generation, Snap)));
+        assert_eq!(state.entities.get(42).unwrap().position, [5.5, 0.0, 0.0]);
+        scoped_sync_test(&mut state, 42, 5.5, 90.0, true, false);
+        assert_eq!(state.take_scoped_entity_pose_hints().get(&42), Some(&(generation, Snap)));
+        scoped_relative_test(&mut state, 42, 8193);
+        assert_eq!(state.take_scoped_entity_pose_hints().get(&42), Some(&(generation, Snap)));
+    }
+
+    #[test]
+    fn scoped_entity_pose_never_outlives_despawn_same_id_reuse_or_world_reset() {
+        use ScopedEntityPoseHint::Snap;
+        let mut state = respawn_test_session();
+        let old_generation = spawn_combat_peer(&mut state, 42);
+        state.take_scoped_entity_pose_hints();
+        scoped_relative_test(&mut state, 42, 1024);
+        feed_swap_fixture(&mut state, entity_wire::CLIENTBOUND_REMOVE, &[1, 42]);
+        assert!(state.take_scoped_entity_pose_hints().is_empty());
+        let new_generation = spawn_combat_peer(&mut state, 42);
+        assert_ne!(old_generation, new_generation);
+        scoped_relative_test(&mut state, 42, 1024);
+        assert_eq!(state.take_scoped_entity_pose_hints().get(&42), Some(&(new_generation, Snap)));
+        scoped_relative_test(&mut state, 42, 1024);
+        let mut respawn = respawn_test_spawn(1, "minecraft:the_nether");
+        respawn.push(3);
+        feed_swap_fixture(&mut state, play::CLIENTBOUND_RESPAWN, &respawn);
+        assert!(state.take_scoped_entity_pose_hints().is_empty());
+        assert!(state.entities.is_empty());
+    }
+
     #[test]
     fn combat_packets_never_send_or_change_health_or_entity_pose() {
         use crate::entity_combat_wire::{DamageEvent, HurtAnimation};
