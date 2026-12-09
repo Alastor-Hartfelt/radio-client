@@ -67,6 +67,15 @@ agree on the visible bounds. This does not implement placement, stacking,
 melting or special collision contexts. Ice, glass and standalone compact snow
 remain outside this preview scope.
 
+## Entity feedback scope
+
+The local Direct EaglerX test opt-in can show a brief warm tint on one
+recognized remote entity after a valid server hurt-animation notice. Pending
+notices are tied to the observed entity's lifetime; duplicates cannot extend
+the tint. Damage events and unknown or local victims do not trigger it.
+This checks server-driven visual feedback, not combat, health prediction, or
+parity with a live server. The shipped preview does not enable this probe.
+
 ## Evidence to collect
 
 Record the exact Rust commit, test account type (never credentials), transport and verified protocol number. Use a disposable world. Restrict logs to packet type, size, and actionable errors, not chat, cookies or credentials.
