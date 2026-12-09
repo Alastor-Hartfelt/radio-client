@@ -121,3 +121,104 @@ export function createCraftPreviewPeer({ send }) {
     },
   });
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { test } = await import('node:test');
+  const hex = value => Buffer.from(value.replaceAll(' ', ''), 'hex');
+  const opening = [
+    '0102000100050001030805526164696f04746573740000', '0405526164696f000000000000', '08',
+    '0005656e5f75730800017f01000000', '0700', '0580000025', '03', '00ac02',
+    '1f40200000000000003ff00000000000004028000000000000433400000000000000',
+  ].map(hex);
+  const place = hex('27 02 07 00');
+
+  function start() {
+    const sent = [];
+    const peer = createCraftPreviewPeer({ send: body => sent.push(body) });
+    for (const body of opening) peer.receive(body, true);
+    peer.receive(hex('0b 40800000'), true);
+    const heartbeat = sent.at(-1);
+    assert.equal(heartbeat[0], 0x2c);
+    peer.receive(Buffer.concat([hex('1c'), heartbeat.subarray(1)]), true);
+    return { peer, sent };
+  }
+
+  function readSnapshot(body, revision) {
+    assert.deepEqual(body.subarray(0, 4), Buffer.from([0x12, 2, revision, 46]));
+    let offset = 4;
+    const nonempty = [];
+    for (let index = 0; index < 46; ++index) {
+      const count = body.readUInt8(offset++);
+      if (count === 0) continue;
+      let id = body.readUInt8(offset++);
+      if (id >= 128) id += 128 * body.readUInt8(offset++) - 128;
+      assert.equal(body.readUInt16BE(offset), 0);
+      offset += 2;
+      nonempty.push({ index, id, count });
+    }
+    assert.deepEqual(body.subarray(offset), Buffer.from([0]));
+    return nonempty;
+  }
+
+  test('one synthetic raw recipe fill remains unresolved until an explicit newer 46-slot snapshot', () => {
+    const { peer, sent } = start();
+    assert.throws(() => peer.receive(place, true), /active fixture crafting screen/);
+    peer.offerCraftingTable();
+    assert.deepEqual(sent.at(-2), hex('3b 02 0c 08 00 00'));
+    assert.deepEqual(readSnapshot(sent.at(-1), 1), [{ index: 10, id: 161, count: 2 }]);
+    const before = sent.length;
+    peer.receive(place, true);
+    assert.equal(peer.requests, 1);
+    assert.deepEqual(peer.lastRequest, place);
+    assert.equal(peer.pendingPreview, true);
+    assert.equal(sent.length, before);
+    assert.deepEqual(peer.authority, {
+      active: 'crafting', revision: 1, filled: false, rejected: false, resultCount: 0, gridLogCount: 0, stockLogCount: 2,
+    });
+    assert.throws(() => peer.receive(place, true), /at most one recipe fill/);
+    peer.applyFullCraftPreview();
+    assert.equal(peer.pendingPreview, false);
+    assert.deepEqual(readSnapshot(sent.at(-1), 2), [
+      { index: 0, id: 63, count: 4 },
+      { index: 5, id: 161, count: 1 },
+      { index: 10, id: 161, count: 1 },
+    ]);
+    assert.equal(peer.authority.resultCount, 4);
+    assert.throws(() => peer.receive(hex('12 02 02 0000 00 00 00 00'), true),
+      /unexpected direct Play message/, 'result extraction is not supported');
+    peer.closeCraftingTable();
+    assert.deepEqual(sent.at(-1), hex('11 02'));
+    assert.throws(() => peer.receive(place, true), /active fixture crafting screen/);
+    peer.observeClose(1000);
+  });
+
+  test('make-all and coalesced requests fail; explicit rejection preserves logs and an empty result', () => {
+    const { peer, sent } = start();
+    peer.offerCraftingTable();
+    for (const malformed of [hex('27 02 07 01'), hex('27 03 07 00'), hex('27 02 08 00'), Buffer.concat([place, place])]) {
+      assert.throws(() => peer.receive(malformed, true), /exact raw fixture recipe fill/);
+    }
+    assert.equal(peer.requests, 0);
+    peer.receive(place, true);
+    peer.rejectPreview();
+    assert.deepEqual(readSnapshot(sent.at(-1), 2), [{ index: 10, id: 161, count: 2 }]);
+    assert.equal(peer.authority.rejected, true);
+    assert.equal(peer.authority.filled, false);
+    assert.equal(peer.pendingPreview, false);
+    assert.throws(() => peer.receive(place, true), /at most one recipe fill/);
+  });
+
+  test('foreign screen or close discards pending preview and cannot authorize a later fill', () => {
+    for (const event of ['openForeignScreen', 'closeCraftingTable']) {
+      const { peer, sent } = start();
+      peer.offerCraftingTable();
+      peer.receive(place, true);
+      peer[event]();
+      assert.deepEqual(sent.at(-1), event === 'openForeignScreen' ? hex('3b 03 00 08 00 00') : hex('11 02'));
+      assert.equal(peer.pendingPreview, false);
+      assert.throws(() => peer.applyFullCraftPreview(), /no pending recipe fill/);
+      assert.throws(() => peer.receive(place, true), /active fixture crafting screen/);
+      assert.equal(peer.authority.resultCount, 0);
+    }
+  });
+}
