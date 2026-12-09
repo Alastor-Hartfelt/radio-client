@@ -234,9 +234,20 @@ try {
     (await pose())[1] === 5.62 && (await pixels(canvas)).stone > 1000,
   'replacement stone column did not render at new feet anchor');
   assert.equal((await pixels(canvas)).grass, 0, 'old grass must not reappear over replacement stone');
-  const anchorFrame = await number('frame');
+  // A correct idle world intentionally skips new draws. Wait for actual
+  // animation callbacks (not draw counters or sleeps) to exercise input ticks.
+  const inputTicks = () => page.evaluate(() => new Promise(resolve => {
+    let remaining = 4;
+    let frame;
+    const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 2500);
+    const tick = () => {
+      if (--remaining === 0) { clearTimeout(timeout); resolve(true); }
+      else frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+  }));
   await heartbeat(4);
-  await until(async () => await number('frame') >= anchorFrame + 4, 'no live rendered frames after new anchor');
+  assert.equal(await inputTicks(), true, 'browser animation/input ticks did not run');
   const assertNoReplay = () => {
     const newPoses = session.peer.movement.slice(oldPoseCount);
     if (touch) {
@@ -246,6 +257,7 @@ try {
       assert.equal(newPoses.length, 0, 'held W must not replay across respawn');
     }
   };
+  assert.deepEqual(errors, []);
   assertNoReplay();
 
   if (touch) await touchInput.assertResetWithHeldFinger();
@@ -258,9 +270,9 @@ try {
     await page.keyboard.down('w'); // CDP emits a trusted repeat for an already-down key.
     assert.deepEqual(await page.evaluate(() => globalThis.transitionRepeat), ['KeyW', true, true]);
   }
-  const repeatFrame = await number('frame');
   await heartbeat(5);
-  await until(async () => await number('frame') >= repeatFrame + 4, 'no live rendered frames after held-input repeat');
+  assert.equal(await inputTicks(), true, 'browser animation/input ticks did not run');
+  assert.deepEqual(errors, []);
   assertNoReplay();
 
   await controls.release();
