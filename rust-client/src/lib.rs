@@ -76,3 +76,5 @@ pub mod play_metadata;
 pub mod config_safety;
 
 pub mod light_cache;
+
+pub mod inventory_wire;
