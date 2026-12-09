@@ -1,12 +1,12 @@
 //! A bounded one-column fixture path. Lighting is validated, not applied yet.
 use crate::{
-    block_registry::{preview_block, PreviewBlock, BLOCK_STATE_ID_LIMIT},
+    block_registry::BLOCK_STATE_ID_LIMIT,
     chunk_lighting::{decode_chunk_lighting, ChunkLighting, LightError},
     chunk_palette::RegistryLimits,
     chunk_sections::{ChunkSections, ChunkSectionsError},
     chunk_wire::{decode_chunk_with_light, decode_light_update, ChunkError},
     dimension::DimensionLayout,
-    terrain_view::{project_column, PreviewMaterial, ProjectedColumn, TerrainViewError},
+    terrain_view::{network_preview_voxel, project_column, ProjectedColumn, TerrainViewError},
     world::World,
 };
 
@@ -103,16 +103,9 @@ impl NetworkChunk {
         )
         .map_err(NetworkChunkError::Sections)?;
         let mut world = World::default();
-        let projected = project_column(&mut world, column, layout, &sections, |id| {
-            Some(match preview_block(id)? {
-                PreviewBlock::Air => PreviewMaterial::Empty,
-                PreviewBlock::Stone => PreviewMaterial::Stone,
-                PreviewBlock::Grass { .. } => PreviewMaterial::Grass,
-                PreviewBlock::Dirt => PreviewMaterial::Soil,
-                PreviewBlock::Other => return None,
-            })
-        })
-        .map_err(NetworkChunkError::Projection)?;
+        let projected =
+            project_column(&mut world, column, layout, &sections, network_preview_voxel)
+                .map_err(NetworkChunkError::Projection)?;
         Ok((
             Self {
                 column,
@@ -127,7 +120,7 @@ impl NetworkChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network_nbt::decode_prefix;
+    use crate::{network_nbt::decode_prefix, terrain_view::PreviewMaterial};
 
     #[test]
     fn packet_to_voxel_checks_biome_count_and_the_complete_light_tail() {

@@ -2,6 +2,8 @@
 //! Preview volume may retain verified raw geometry states alongside local opaque colors.
 
 use crate::{
+    block_registry::{preview_block, PreviewBlock},
+    block_shapes::{lookup_block_shape, ShapeLookup},
     chunk_sections::ChunkSections,
     dimension::DimensionLayout,
     world::{BlockState, World, AIR},
@@ -47,6 +49,26 @@ impl PreviewVoxel {
     pub fn world_state(self) -> BlockState {
         u32::from(self.0)
     }
+}
+
+/// Local legacy colors for full fixture cubes, exact raw 26.2 IDs for the
+/// explicitly verified slab shapes. Other real blocks stay unsupported.
+pub fn network_preview_voxel(state: u32) -> Option<PreviewVoxel> {
+    let material = match preview_block(state)? {
+        PreviewBlock::Air => PreviewMaterial::Empty,
+        PreviewBlock::Stone => PreviewMaterial::Stone,
+        PreviewBlock::Grass { .. } => PreviewMaterial::Grass,
+        PreviewBlock::Dirt => PreviewMaterial::Soil,
+        PreviewBlock::Other => {
+            return match lookup_block_shape(state) {
+                ShapeLookup::Solid(shape) if shape.slab.is_some() => {
+                    PreviewVoxel::from_raw_state(state)
+                }
+                _ => None,
+            };
+        }
+    };
+    Some(material.into())
 }
 
 /// Resolve only the test-fixture namespace. Do not use for a live registry.
@@ -171,6 +193,18 @@ mod tests {
         chunk_palette::RegistryLimits, geometry::triangles, mesh::mesh_section,
         network_nbt::decode_prefix,
     };
+
+    #[test]
+    fn network_palette_preserves_verified_shape_and_wet_bit_without_aliasing_colors() {
+        for id in (13_330..=13_335).chain(13_396..=13_401) {
+            assert_eq!(network_preview_voxel(id).unwrap().world_state(), id);
+        }
+        assert_eq!(network_preview_voxel(1).unwrap().world_state(), 5);
+        assert_eq!(network_preview_voxel(9).unwrap().world_state(), 1);
+        assert_eq!(network_preview_voxel(15_293).unwrap().world_state(), AIR);
+        assert_eq!(network_preview_voxel(13_336), None);
+        assert_eq!(network_preview_voxel(32_366), None);
+    }
 
     const REGISTRIES: RegistryLimits = RegistryLimits {
         block_states: 64,
