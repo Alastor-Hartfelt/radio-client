@@ -646,3 +646,29 @@ does not count toward completion.
 The native proxy close was not normal. This result covers exactly one
 controlled Survival break. It does not verify durability, drops, loot,
 general combat, player-authenticated servers, or a stable release.
+
+## Native Direct entity lifecycle and scoped visual smoothing
+
+In an independent read-only 26.2 lane, one native stationary pig was
+tracked by the fixed observer and then removed. A second trial used native
+relative position movement: the same pig traveled 1.375 blocks across
+the view with no camera change. The private backend confirmed the same
+tracked, moved, and removed entity ID and an unchanged world/player/
+inventory baseline. No client gameplay packets or movement were sent.
+
+The read-only browser display now blends eligible small relative entity
+updates over 100 ms. The packaged real moving-pig trial captured six
+drawn intermediate frames while the authoritative position was already
+at the destination, checked three redundant stationary sync packets, and
+saw the sprite move 111 pixels sideways. Removal restored the exact
+initial image; terrain did not rebuild and a signed heartbeat still
+round-tripped afterward. Corrective, large, or unqualified updates,
+teleports, and fresh entity lifetimes do not blend. Targeting and
+network authority continue to use the immediate server position.
+
+Packaged synthetic Chromium separately verifies that a same-target sync
+does not reset the blend and that a corrective sync, removal and reused
+ID do not leave ghosts. The real socket still closed abnormally. This is
+a position-only presentation improvement on the scoped read-only Direct
+routes, not AI, animation, general server compatibility or a stable
+release.
