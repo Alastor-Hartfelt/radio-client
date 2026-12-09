@@ -46,7 +46,7 @@ pub(crate) fn demo_vertices() -> Vec<f32> {
     data
 }
 
-pub(crate) const MAX_PREVIEW_SECTIONS: usize = 8;
+use crate::terrain_view::MAX_PREVIEW_SECTIONS_PER_COLUMN;
 type LightDependency = ([i32; 3], Option<u8>);
 
 fn face_light(
@@ -80,7 +80,7 @@ fn network_vertices_with_light(
     mut dependencies: Option<&mut Vec<LightDependency>>,
 ) -> Option<Vec<f32>> {
     const MAX_PREVIEW_FACES: usize = 65_536;
-    if section_count == 0 || section_count > MAX_PREVIEW_SECTIONS {
+    if section_count == 0 || section_count > MAX_PREVIEW_SECTIONS_PER_COLUMN {
         return None;
     }
     if min_y.rem_euclid(16) != 0 {
@@ -177,7 +177,7 @@ impl ColumnMeshCache {
             let first = projected.first_section_y;
             let count = projected.section_count;
             let min_y = first.checked_mul(16)?;
-            if count == 0 || count > MAX_PREVIEW_SECTIONS {
+            if count == 0 || count > MAX_PREVIEW_SECTIONS_PER_COLUMN {
                 return None;
             }
             let current = self.meshes.get(&column).filter(|mesh| {
@@ -576,8 +576,24 @@ mod tests {
         assert!(contains([0.69, 0.48, 0.23], 0.5, 1.0));
         assert!(contains([0.50, 0.62, 0.72], 0.5, -1.0));
         assert!(!contains([0.69, 0.48, 0.23], 1.0, 1.0));
-        assert!(network_vertices(&world, None, [0, 0], 0, 9).is_none());
+        assert!(network_vertices(&world, None, [0, 0], 0, 33).is_none());
         assert!(network_vertices(&world, None, [0, 0], 1, 1).is_none());
+    }
+
+    #[test]
+    fn legal_tall_column_keeps_signed_low_and_top_section_vertices() {
+        let mut world = World::default();
+        for y in [-65, -64, -1, 0, 319, 320] {
+            world.set_block(2, y, 2, 5);
+        }
+        let vertices = network_vertices(&world, None, [0, 0], -64, 24).unwrap();
+        assert_eq!(vertices.len(), (5 + 5 + 5 + 5) * 6 * 9);
+        let vertices: Vec<_> = vertices.chunks_exact(9).collect();
+        assert!(vertices.iter().any(|v| v[1] == -64.0));
+        assert!(vertices.iter().any(|v| v[1] == 320.0));
+        assert!(vertices.iter().all(|v| (-64.0..=320.0).contains(&v[1])));
+        assert!(network_vertices(&World::default(), None, [0, 0], -64, 32).unwrap().is_empty());
+        assert!(network_vertices(&world, None, [0, 0], -64, 33).is_none());
     }
 
     #[test]
