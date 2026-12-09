@@ -12,10 +12,13 @@ import { expectedDirectInteractiveTrace } from './direct-interactive-peer.mjs';
 
 const host = '127.0.0.1';
 const path = '/entity-observation';
-const malformedPath = '/entity-observation-malformed';
+const badEquipmentPath = '/entity-observation-bad-equipment';
+const badMetadataPath = '/entity-observation-bad-metadata';
+const routes = [path, badEquipmentPath, badMetadataPath];
 // Entity 42, main-hand iron sword plus helmet. Both stack patches are empty.
 const equipment = Buffer.from('662a8001bf0700000501e2070000', 'hex');
 const badSlot = Buffer.from('662a0800', 'hex'); // Invalid packed slot ordinal 8.
+const badSerializer = Buffer.from('632a097fff', 'hex'); // Unknown serializer 127 for a living field.
 const metadata = Buffer.from('632a000020090341200000ff', 'hex'); // Base flags + living health.
 const mime = new Map([
   ['/pkg/radio_rust_web.js', 'text/javascript'],
@@ -38,7 +41,7 @@ const relay = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 const sessions = new Map();
 const errors = [];
 site.on('upgrade', (request, socket, head) => {
-  if (![path, malformedPath].includes(request.url) || sessions.has(request.url) ||
+  if (!routes.includes(request.url) || sessions.has(request.url) ||
       request.headers.origin !== `http://${host}:${site.address().port}`) return socket.destroy();
   relay.handleUpgrade(request, socket, head, client => relay.emit('connection', client, request.url));
 });
@@ -96,7 +99,7 @@ try {
   browser = await chromium.launch({
     args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
   });
-  for (const route of [path, malformedPath]) {
+  for (const route of routes) {
     const page = await browser.newPage({ viewport: { width: 675, height: 480 } });
     const received = [];
     let connections = 0;
@@ -138,8 +141,8 @@ try {
     assert.ok(pixels.grass > 100 && pixels.stone > 100 && pixels.pig > 100,
       'actual terrain and pig pixels required: ' + JSON.stringify(pixels));
     const beforeCalls = inbound.length;
+    const builds = await canvas.getAttribute('data-terrain-column-builds');
     if (route === path) {
-      const builds = await canvas.getAttribute('data-terrain-column-builds');
       peer.sendPlay(equipment);
       peer.sendPlay(metadata);
       peer.keepAlive(); // Response proves preceding receipt-only packets were decoded in Play order.
@@ -161,17 +164,23 @@ try {
       assert.deepEqual(await getResult(), { ok: 'Synthetic direct EaglerX interactive session completed' });
       assert.equal(await within(closed, 'WebSocket did not close'), 1000);
     } else {
-      peer.sendPlay(badSlot);
+      const equipmentCase = route === badEquipmentPath;
+      const packet = equipmentCase ? badSlot : badSerializer;
+      peer.sendPlay(packet);
       const result = await getResult();
-      assert.match(result.error ?? '', /Equipment/);
+      assert.match(result.error ?? '', equipmentCase ? /Equipment.*InvalidSlot/ : /EntityMetadata.*Serializer/);
       await within(closed, 'malformed state did not close socket');
-      assert.equal(inbound.length, beforeCalls, 'malformed equipment generated a reply');
-      assert.ok(received.some(body => Buffer.isBuffer(body) && body.equals(badSlot)));
+      assert.equal(inbound.length, beforeCalls, 'malformed packet generated a reply');
+      assert.ok(received.some(body => Buffer.isBuffer(body) && body.equals(packet)));
+      assert.equal(await canvas.getAttribute('data-entities'), '1');
+      assert.equal(await canvas.getAttribute('data-terrain-column-builds'), builds);
+      const after = PNG.sync.read(await canvas.screenshot());
+      assert.deepEqual(after.data, before.data, 'malformed equipment/metadata must not corrupt the rendered scene');
     }
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('Chromium/WebGL2: visible terrain and pig after exact Entity Equipment and Data receipt, unchanged pixels and no replies; invalid slot rejected.');
+  console.log('Chromium/WebGL2: visible terrain and pig after exact Entity Equipment and Data receipt, unchanged pixels and no replies; invalid slot and unknown serializer rejected.');
 } finally {
   await browser?.close();
   for (const socket of relay.clients) socket.terminate();
