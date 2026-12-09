@@ -116,6 +116,14 @@ try {
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
   const origin = `http://127.0.0.1:${server.address().port}`;
+  const unexpectedRequests = [];
+  const guardRequests = page => page.route('**/*', route => {
+    const actualOrigin = new URL(route.request().url()).origin;
+    if (actualOrigin === origin || actualOrigin === origin.replace(/^http:/, 'ws:')) return route.continue();
+    unexpectedRequests.push('non-loopback request');
+    return route.abort();
+  });
+  await guardRequests(page);
   await page.goto(origin);
   await page.evaluate(async () => {
     const bindings = await import('/pkg/radio_rust_web.js');
@@ -206,6 +214,7 @@ try {
   for (let attempt = 0; attempt < 2; ++attempt) {
     const livePage = await browser.newPage();
     livePage.on('pageerror', error => pageErrors.push(error.message));
+    await guardRequests(livePage);
     const offOrigin = [];
     livePage.on('request', request => { if (!request.url().startsWith(origin + '/')) offOrigin.push(request.url()); });
     await livePage.addInitScript(() => {
@@ -343,6 +352,7 @@ try {
   }
   console.log('Chromium/WASM exchanged live loopback movement and keepalives, sent a block action, crossed the server-opened wall, acknowledged chunk batches, applied light, verified hotbar and pack refusal, played an original cue after consent, updated HUD stats, committed an entity bundle, and reconnected.');
   assert.deepEqual(pageErrors, [], 'uncaught browser errors');
+  assert.deepEqual(unexpectedRequests, [], 'server metadata must not trigger a request');
   console.log('Chromium/WASM passed synthetic protocol-776 login and configuration (compression, split/coalesced frames, and explicit failures).');
 } finally {
   await browser?.close();

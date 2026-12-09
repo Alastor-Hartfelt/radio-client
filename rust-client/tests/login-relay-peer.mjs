@@ -103,6 +103,11 @@ const registry = Buffer.concat([
   nbtField(1, 'has_skylight', [1]), Buffer.from([0]),
 ]);
 const enabled = Buffer.concat([Buffer.from([0x0c, 1]), string('minecraft:vanilla')]);
+// Optional remote metadata, never a navigation target. Verify both actual
+// Configuration and Play IDs without creating any new acknowledgement steps.
+const ignoredLink = Buffer.concat([Buffer.from([1, 1, 6]), string('https://radio.invalid')]);
+const configLinks = Buffer.concat([Buffer.from([0x10]), ignoredLink]);
+const playLinks = Buffer.concat([Buffer.from([0x89, 0x01]), ignoredLink]);
 
 const modes = {
   '/compression-zero': { threshold: 0, terminal: false },
@@ -369,7 +374,7 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
           send(Buffer.concat([packet(invalid, threshold), packet(Buffer.from([3]), threshold)]));
         } else {
           const registries = terrain ? fixtureRegistries() : [registry];
-          send(Buffer.concat([...registries, enabled, Buffer.from([3])].map(body => packet(body, threshold))));
+          send(Buffer.concat([...registries, enabled, configLinks, Buffer.from([3])].map(body => packet(body, threshold))));
         }
         break;
       case 7:
@@ -388,7 +393,8 @@ export function createLoginPeer(mode, port, send, host = '127.0.0.1', spawn = fa
           const spawnPos = terrain ? terrainSpawn : [2, 72, -3];
           spawnPos.forEach((v, i) => position.writeDoubleBE(v, 3 + 8 * i));
           position.writeFloatBE(terrain ? terrainYaw : 90, 51);
-          const batch = Buffer.concat([packet(login, threshold), packet(position, threshold)]);
+          const messages = terrain ? [login, playLinks, position] : [login, position];
+          const batch = Buffer.concat(messages.map(body => packet(body, threshold)));
           send(batch.subarray(0, 11));
           send(batch.subarray(11));
         }
