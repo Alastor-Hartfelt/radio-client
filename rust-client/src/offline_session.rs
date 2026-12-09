@@ -4,15 +4,19 @@ use crate::{
     block_updates::{self, BlockMutation, BlockUpdateError},
     chunk_flow::{self, ChunkFlowError, ChunkPacer},
     chunk_wire::{CLIENTBOUND_CHUNK_WITH_LIGHT, CLIENTBOUND_LIGHT_UPDATE},
+    client_inventory::{ClientInventory, ClientInventoryError},
     config_extras::{self, ClientboundConfigExtra, ConfigExtraError},
+    config_safety::{self, ConfigSafetyError, ConfigSafetyPacket, PackDecision},
     configuration::{self, ConfigurationError, ConfigurationPacket},
     dimension::{DimensionError, DimensionLayout},
     framing::{FrameCodec, FrameError, Packet},
     interaction_ack::{AckError, InteractionAck, BLOCK_CHANGED_ACK_ID},
     interactions::{self, BlockHit, DigAction, Hand, InteractionError},
+    inventory_wire::{self, InventoryError, InventoryPacket, ItemStack},
     login::{self, ClientboundLogin, LoginError, WireUuid},
     network_chunk::{NetworkChunk, NetworkChunkError, NetworkLight},
     play::{self, Movement, MovementChange, PlayError, PlayPacket, PlayerPosition},
+    play_liveness::{self, LivenessError, PlayLiveness},
     play_metadata::{self, PlayMetadataError},
     play_updates::{self, Transform, UpdateError},
     protocol::{decode_uncompressed_frame, decode_varint, encode_login_handshake, StatusError},
@@ -37,6 +41,13 @@ pub enum SessionError {
     Login(LoginError),
     Configuration(ConfigurationError),
     ConfigExtra(ConfigExtraError),
+    InventoryWire(InventoryError),
+    InventoryState(ClientInventoryError),
+    ConfigSafety(ConfigSafetyError),
+    ConfigurationDisconnected,
+    RequiredResourcePackUnsupported,
+    ConfigurationTransferBlocked,
+    ConfigurationTermsPending,
     Framing(FrameError),
     Catalog(CatalogError),
     Dimension(DimensionError),
@@ -52,6 +63,7 @@ pub enum SessionError {
     Play(PlayError),
     PlayUpdate(UpdateError),
     PlayMetadata(PlayMetadataError),
+    PlayLiveness(LivenessError),
     WrongPhase,
     RepeatedCompression,
     EncryptionRequired,
@@ -75,6 +87,12 @@ pub struct PlayEntry {
     pub position: Option<PlayerPosition>,
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotbarSnapshot {
+    pub selected: usize,
+    pub slots: [Option<ItemStack>; 9],
+}
+
 #[derive(Default)]
 pub struct OfflineSession {
     pub phase: Phase,
@@ -91,6 +109,7 @@ pub struct OfflineSession {
     block_changes: Vec<BlockMutation>,
     interactions: InteractionAck,
     chunk_pacer: Option<ChunkPacer>,
+    inventory: ClientInventory,
 }
 
 impl OfflineSession {
@@ -167,6 +186,71 @@ impl OfflineSession {
 
     pub fn take_block_changes(&mut self) -> Vec<BlockMutation> {
         std::mem::take(&mut self.block_changes)
+    }
+
+    pub fn hotbar(&self) -> HotbarSnapshot {
+        HotbarSnapshot {
+            selected: self.inventory.selected_slot(),
+            slots: *self.inventory.slots(),
+        }
+    }
+
+    pub fn select_hotbar(&mut self, slot: u8) -> Result<Vec<u8>, SessionError> {
+        if self.phase != Phase::Play {
+            return Err(SessionError::WrongPhase);
+        }
+        let (id, payload) =
+            inventory_wire::encode_select_hotbar(slot).map_err(SessionError::InventoryWire)?;
+        if !self
+            .inventory
+            .select(slot as usize)
+            .map_err(SessionError::InventoryState)?
+        {
+            return Ok(Vec::new());
+        }
+        self.framing
+            .encode(id, &payload)
+            .map_err(SessionError::Framing)
+    }
+
+    fn apply_inventory_packet(&mut self, id: i32, bytes: &[u8]) -> Result<(), SessionError> {
+        let packet =
+            inventory_wire::decode_clientbound(id, bytes).map_err(SessionError::InventoryWire)?;
+        match packet {
+            InventoryPacket::Content {
+                container_id: 0,
+                state_id,
+                slots,
+                ..
+            } => {
+                let board = slots.get(36..45).ok_or(SessionError::WrongPhase)?;
+                self.inventory
+                    .replace_container(state_id, board)
+                    .map_err(SessionError::InventoryState)?;
+            }
+            InventoryPacket::Slot {
+                container_id: 0,
+                state_id,
+                slot,
+                stack,
+            } if (36..=44).contains(&slot) => {
+                self.inventory
+                    .set_slot(state_id, (slot - 36) as usize, stack)
+                    .map_err(SessionError::InventoryState)?;
+            }
+            InventoryPacket::HeldSlot(slot) => {
+                self.inventory
+                    .select(slot as usize)
+                    .map_err(SessionError::InventoryState)?;
+            }
+            InventoryPacket::PlayerInventory { slot, stack } if (0..=8).contains(&slot) => {
+                self.inventory
+                    .set_player_slot(slot as usize, stack)
+                    .map_err(SessionError::InventoryState)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The loopback fixture has a creative-mode test target. Do not simulate
@@ -305,6 +389,34 @@ impl OfflineSession {
 
     fn step_configuration(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
         match packet.id {
+            config_safety::DISCONNECT_ID
+            | config_safety::RESOURCE_PACK_POP_ID
+            | config_safety::RESOURCE_PACK_PUSH_ID
+            | config_safety::TRANSFER_ID
+            | config_safety::CODE_OF_CONDUCT_ID => {
+                return match config_safety::decode_clientbound(packet.id, &packet.payload)
+                    .map_err(SessionError::ConfigSafety)?
+                {
+                    ConfigSafetyPacket::ResourcePackPush(pack) => match pack.decision() {
+                        PackDecision::DeclineOptional => {
+                            self.encode_body(&config_safety::encode_pack_decline(pack.id))
+                        }
+                        PackDecision::RefuseRequired => {
+                            Err(SessionError::RequiredResourcePackUnsupported)
+                        }
+                    },
+                    ConfigSafetyPacket::ResourcePackPop { .. } => Ok(Vec::new()),
+                    ConfigSafetyPacket::Disconnect { .. } => {
+                        Err(SessionError::ConfigurationDisconnected)
+                    }
+                    ConfigSafetyPacket::BlockedTransfer { .. } => {
+                        Err(SessionError::ConfigurationTransferBlocked)
+                    }
+                    ConfigSafetyPacket::BlockedCodeOfConduct { .. } => {
+                        Err(SessionError::ConfigurationTermsPending)
+                    }
+                };
+            }
             config_extras::COOKIE_REQUEST_ID
             | config_extras::CUSTOM_PAYLOAD_ID
             | config_extras::STORE_COOKIE_ID
@@ -378,6 +490,36 @@ impl OfflineSession {
 
     fn step_play(&mut self, packet: &Packet) -> Result<Vec<u8>, SessionError> {
         match packet.id {
+            play_liveness::CLIENTBOUND_BUNDLE_DELIMITER
+            | play_liveness::CLIENTBOUND_PING
+            | play_liveness::CLIENTBOUND_SERVER_DATA
+            | play_liveness::CLIENTBOUND_SET_TIME
+            | play_liveness::CLIENTBOUND_TICKING_STATE
+            | play_liveness::CLIENTBOUND_TICKING_STEP
+                if self.phase == Phase::Play =>
+            {
+                return match play_liveness::decode_clientbound_packet(packet.id, &packet.payload)
+                    .map_err(SessionError::PlayLiveness)?
+                {
+                    PlayLiveness::Ping(token) => {
+                        let (id, body) = play_liveness::encode_pong(token);
+                        self.framing
+                            .encode(id, &body)
+                            .map_err(SessionError::Framing)
+                    }
+                    _ => Ok(Vec::new()),
+                };
+            }
+            inventory_wire::CLIENTBOUND_CONTAINER_CONTENT
+            | inventory_wire::CLIENTBOUND_CONTAINER_SLOT
+            | inventory_wire::CLIENTBOUND_CURSOR_ITEM
+            | inventory_wire::CLIENTBOUND_HELD_SLOT
+            | inventory_wire::CLIENTBOUND_PLAYER_INVENTORY
+                if self.phase == Phase::Play =>
+            {
+                self.apply_inventory_packet(packet.id, &packet.payload)?;
+                return Ok(Vec::new());
+            }
             play_metadata::DIFFICULTY_ID
             | play_metadata::CUSTOM_PAYLOAD_ID
             | play_metadata::GAME_EVENT_ID
@@ -753,6 +895,41 @@ mod tests {
         assert_eq!(layout.min_y(), -64);
         assert_eq!(layout.section_count(), 24);
         assert_eq!(state.dimension_layout(-1), None);
+    }
+
+    #[test]
+    fn configuration_declines_optional_packs_and_rejects_required_packs() {
+        let mut state = begin();
+        state.step(&login_finished()).unwrap();
+        let url = b"https://radio-fixture.invalid/test.zip";
+        let mut push = vec![0x19; 16];
+        push.push(url.len() as u8);
+        push.extend(url);
+        push.extend([0, 0, 0]); // empty hash, optional, no prompt
+        let wire = FrameCodec::new();
+        let decline = state
+            .step(
+                &wire
+                    .encode(config_safety::RESOURCE_PACK_PUSH_ID, &push)
+                    .unwrap(),
+            )
+            .unwrap()
+            .send;
+        let message = decode_uncompressed_frame(&decline).unwrap().0;
+        assert_eq!(message[0], config_safety::RESOURCE_PACK_RESPONSE_ID);
+        assert_eq!(&message[1..17], &[0x19; 16]);
+        assert_eq!(message[17], 1);
+        let required = push.len() - 2;
+        push[required] = 1;
+        assert_eq!(
+            state.step(
+                &wire
+                    .encode(config_safety::RESOURCE_PACK_PUSH_ID, &push)
+                    .unwrap()
+            ),
+            Err(SessionError::RequiredResourcePackUnsupported)
+        );
+        assert_eq!(state.phase, Phase::Stopped);
     }
 
     #[test]
