@@ -47,8 +47,29 @@ use crate::{
     terrain_view::ProjectionPolicy,
     world_sounds::{self, SoundEmitter, SoundError, SoundHolder},
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// One committed presentation decision for a remote tracked lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScopedEntityPoseHint {
+    Relative,
+    Snap,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScopedEntityPosePending {
+    generation: u64,
+    hint: ScopedEntityPoseHint,
+    origin: [f64; 3],
+}
+
+const SCOPED_ENTITY_BLEND_DISTANCE: f64 = 2.0;
+
+fn scoped_entity_blend_distance(from: [f64; 3], to: [f64; 3]) -> bool {
+    let distance_sq = from.into_iter().zip(to).map(|(a, b)| (a - b) * (a - b)).sum::<f64>();
+    distance_sq <= SCOPED_ENTITY_BLEND_DISTANCE * SCOPED_ENTITY_BLEND_DISTANCE
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -447,6 +468,7 @@ pub struct OfflineSession {
     velocity: std::collections::BTreeMap<i32, [f64; 3]>,
     entity_revision: u64,
     entity_snaps: std::collections::BTreeSet<i32>,
+    scoped_entity_pose_pending: BTreeMap<i32, ScopedEntityPosePending>,
 }
 
 impl OfflineSession {
@@ -845,6 +867,44 @@ impl OfflineSession {
     /// continues to read authoritative entity coordinates regardless.
     pub fn take_entity_snaps(&mut self) -> std::collections::BTreeSet<i32> {
         std::mem::take(&mut self.entity_snaps)
+    }
+
+    /// Consume presentation hints only after the committed dispatch. The bridge
+    /// must still use the complete authoritative set, including removals.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn take_scoped_entity_pose_hints(
+        &mut self,
+    ) -> BTreeMap<i32, (u64, ScopedEntityPoseHint)> {
+        std::mem::take(&mut self.scoped_entity_pose_pending)
+            .into_iter().map(|(id, entry)| (id, (entry.generation, entry.hint))).collect()
+    }
+
+    /// Only existing validated cache entries get a hint; removing an entry
+    /// removes its pending hint, so storage is bounded by the cache itself.
+    fn note_scoped_entity_pose(
+        &mut self,
+        id: i32,
+        from: [f64; 3],
+        to: [f64; 3],
+        eligible_relative: bool,
+    ) {
+        let Some(generation) = self.entities.generation(id) else { return };
+        let entry = self.scoped_entity_pose_pending.entry(id).or_insert(ScopedEntityPosePending {
+            generation, hint: ScopedEntityPoseHint::Relative, origin: from,
+        });
+        if entry.generation != generation {
+            *entry = ScopedEntityPosePending {
+                generation, hint: ScopedEntityPoseHint::Snap, origin: from,
+            };
+        }
+        // Never coalesce across a discontinuity, or accumulate many individually
+        // small relative moves into one large presentation blend.
+        if !eligible_relative
+            || !scoped_entity_blend_distance(from, to)
+            || !scoped_entity_blend_distance(entry.origin, to)
+        {
+            entry.hint = ScopedEntityPoseHint::Snap;
+        }
     }
 
     pub fn entity_revision(&self) -> u64 {
@@ -1740,6 +1800,7 @@ impl OfflineSession {
 
     pub fn finish_play_input(&mut self) -> Result<(), SessionError> {
         self.pre_pose_scene_updates.clear();
+        self.scoped_entity_pose_pending.clear();
         self.respawn_correction = None;
         self.player_load = PlayerLoad::default();
         self.fixture_mining = FixtureMining::default();
@@ -2419,6 +2480,7 @@ impl OfflineSession {
                 self.entities.clear();
                 self.discard_combat_observations();
                 self.entity_snaps.clear();
+                self.scoped_entity_pose_pending.clear();
                 self.velocity.clear();
                 self.entity_revision = self.entity_revision.wrapping_add(1);
                 Ok(Vec::new())
