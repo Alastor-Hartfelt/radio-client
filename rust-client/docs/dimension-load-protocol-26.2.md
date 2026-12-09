@@ -23,11 +23,21 @@ Mojang's Java 26.2 client artifact (SHA-1 `2dc72797acbc1b63fc16a11c4ac393605f453
 
 Radio supports the normal compiled-terrain path. The live preview requests an acknowledgement after reason `13` for the current load generation and accepted server position. It signals only after the renderer has successfully assembled and accepted the terrain mesh for the exact feet section, including known empty sections. A teleport ACK, chunk receipt, or batch ACK is not sufficient. State from an earlier load or a neighboring section cannot trigger a send. The same-socket Direct loopback sees one empty `0x2c` for each tested dimension. The Wisp loopback independently decodes the exact Java frame after the matching stock-height column.
 
-If Wisp is out of send credit, a readiness write may be queued. Respawn
-removes only the old unsent readiness write; ordinary writes retain their
-order and available credit is unchanged. The zero-credit loopback confirms
-the new teleport reply drains first, then fresh compiled terrain produces one
-new readiness packet. It cannot take back bytes already sent.
+If Wisp has no send credit, a readiness or a local tick movement can be
+queued. A world reset drops only complete, wholly unsent old readiness and
+local movement records. Mandatory traffic stays in FIFO order; this includes
+teleport confirmation and its position echo, even though the echo uses the
+same packet ID as ordinary movement. A partially sent ordinary TCP stream
+retains its remaining bytes. The reset cannot take back anything already
+sent and does not modify available credit.
+
+The zero-credit Chromium case drives real trusted W in the first world,
+sees it move the camera without a Wisp DATA grant, then sends Respawn. In the
+previous build the first new credit flushed old motion before the new
+teleport reply. Now it sends the exact new teleport confirmation and pose
+first, then one readiness signal for freshly compiled terrain. Trusted
+keyboard repeat is still retired; releasing and pressing W again restores
+fresh wire movement.
 
 The preview does not implement the 30-second deadline, spectator/death/out-of-height shortcuts, or stock close-delay presentation. Neither loopback proves that a real server recognizes the signal or accepts player actions.
 
