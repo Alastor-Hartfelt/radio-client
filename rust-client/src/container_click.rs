@@ -1,5 +1,5 @@
-//! Synthetic Minecraft 26.2 (protocol 776) player-menu number-key swap.
-//! No components, other click actions, special slots, UI, or server I/O.
+//! Bounded Minecraft 26.2 (protocol 776) fixture Container Click encoders.
+//! No component patches, general click actions, UI, or server I/O.
 //!
 //! Layout checked against the `mj41/mc26-data` v0.262.2 wire extraction at
 //! `e8fe67509133c2999aaf40fa810f3b6a4a8c2a58` and against the official 26.2
@@ -15,16 +15,58 @@ use crate::{
 
 pub const SERVERBOUND_CONTAINER_CLICK: i32 = 0x12;
 const PLAYER_CONTAINER_ID: i32 = 0;
+const PICKUP: i32 = 0;
 const SWAP: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerClickError {
+    InvalidContainer,
     InvalidRevision,
     InvalidSlot,
     InvalidHotbarButton,
     SameSlot,
     InvalidItemId,
     InvalidStackCount,
+}
+
+/// Primary pickup of slot 0 in a crafting table, from an empty cursor, for
+/// a verified recipe with exactly one occupied grid slot containing one
+/// ingredient and no crafting remainder. The caller checks these conditions.
+///
+/// The checksum-verified Mojang 26.2 client (2dc72797acbc1b63fc16a11c4ac393605f453754)
+/// takes all of the result, calls ResultSlot.onTake for the input, then diffs
+/// slot stacks and hashes post-click carried. The two emptied slots get
+/// absent HashedStacks, and component-free result on cursor gets an empty patch.
+/// These predictions are packet fields, not changes to the inventory.
+pub(crate) fn encode_single_input_result_pickup(
+    container_id: i32,
+    state_id: i32,
+    input_slot: u8,
+    output: ItemStack,
+) -> Result<(i32, Vec<u8>), ContainerClickError> {
+    if container_id <= 0 {
+        return Err(ContainerClickError::InvalidContainer);
+    }
+    if !(0..=MAX_CONTAINER_REVISION).contains(&state_id) {
+        return Err(ContainerClickError::InvalidRevision);
+    }
+    if !(1..=9).contains(&input_slot) {
+        return Err(ContainerClickError::InvalidSlot);
+    }
+    validate_hashed_stack(output)?;
+
+    let mut fields = Vec::with_capacity(30);
+    encode_varint(container_id, &mut fields);
+    encode_varint(state_id, &mut fields);
+    fields.extend_from_slice(&[0, 0, 0]); // result slot i16 BE; primary button i8
+    encode_varint(PICKUP, &mut fields);
+    encode_varint(2, &mut fields);
+    for slot in [0, i16::from(input_slot)] {
+        fields.extend_from_slice(&slot.to_be_bytes());
+        append_hashed_stack(None, &mut fields);
+    }
+    append_hashed_stack(Some(output), &mut fields);
+    Ok((SERVERBOUND_CONTAINER_CLICK, fields))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,12 +161,7 @@ pub fn encode_hotbar_swap(
         return Err(ContainerClickError::SameSlot);
     }
     for stack in [source_stack, hotbar_stack, carried].into_iter().flatten() {
-        if !(1..=i32::MAX as u32).contains(&stack.item_id) {
-            return Err(ContainerClickError::InvalidItemId);
-        }
-        if !(1..=MAX_STACK_COUNT).contains(&stack.count) {
-            return Err(ContainerClickError::InvalidStackCount);
-        }
+        validate_hashed_stack(stack)?;
     }
 
     let mut fields = Vec::with_capacity(40);
@@ -149,6 +186,16 @@ pub fn encode_hotbar_swap(
     Ok((SERVERBOUND_CONTAINER_CLICK, fields))
 }
 
+fn validate_hashed_stack(stack: ItemStack) -> Result<(), ContainerClickError> {
+    if !(1..=i32::MAX as u32).contains(&stack.item_id) {
+        return Err(ContainerClickError::InvalidItemId);
+    }
+    if !(1..=MAX_STACK_COUNT).contains(&stack.count) {
+        return Err(ContainerClickError::InvalidStackCount);
+    }
+    Ok(())
+}
+
 fn append_hashed_stack(stack: Option<ItemStack>, fields: &mut Vec<u8>) {
     match stack {
         None => fields.push(0),
@@ -165,6 +212,50 @@ fn append_hashed_stack(stack: Option<ItemStack>, fields: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_primary_result_pickup_fields_and_domains() {
+        let output = ItemStack {
+            item_id: 63,
+            count: 4,
+        };
+        assert_eq!(
+            encode_single_input_result_pickup(2, 2, 5, output),
+            Ok((
+                0x12,
+                vec![2, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 5, 0, 1, 63, 4, 0, 0]
+            ))
+        );
+        assert_eq!(
+            encode_single_input_result_pickup(128, 300, 9, output),
+            Ok((
+                0x12,
+                vec![0x80, 1, 0xac, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 9, 0, 1, 63, 4, 0, 0]
+            ))
+        );
+        for id in [-1, 0] {
+            assert_eq!(
+                encode_single_input_result_pickup(id, 2, 5, output),
+                Err(ContainerClickError::InvalidContainer)
+            );
+        }
+        for revision in [-1, MAX_CONTAINER_REVISION + 1] {
+            assert_eq!(
+                encode_single_input_result_pickup(2, revision, 5, output),
+                Err(ContainerClickError::InvalidRevision)
+            );
+        }
+        for slot in [0, 10, u8::MAX] {
+            assert_eq!(
+                encode_single_input_result_pickup(2, 2, slot, output),
+                Err(ContainerClickError::InvalidSlot)
+            );
+        }
+        assert_eq!(
+            encode_single_input_result_pickup(2, 2, 5, ItemStack { count: 0, ..output }),
+            Err(ContainerClickError::InvalidStackCount)
+        );
+    }
 
     const STONE: Option<ItemStack> = Some(ItemStack {
         item_id: 300,
