@@ -18,6 +18,7 @@ use crate::{
     browser_scoreboard::ScoreboardPanel,
     browser_system_chat::SystemChatPanel,
     camera::Camera,
+    direct_observer_policy::DirectObservationProof,
     direct_play::DirectPlay,
     direct_transport,
     entity_combat_wire::CombatPacket,
@@ -28,7 +29,7 @@ use crate::{
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
     light_cache::LightCache,
-    loopback_fixture::{combined_target_from_href, craft_target_from_href, door_target_from_href, durability_mining_target_matches, half_step_target_matches, port as fixture_port, stair_ascent_target_matches, wisp_creative_target_matches, HOST},
+    loopback_fixture::{combined_target_from_href, craft_target_from_href, direct_observer_target_from_href, door_target_from_href, durability_mining_target_matches, half_step_target_matches, port as fixture_port, stair_ascent_target_matches, wisp_creative_target_matches, HOST},
     offline_session::{CombatVictim, OfflineSession, Phase, PlayerLoadRequest, SceneUpdate, SessionError},
     play::{Movement, MovementChange, Rotation},
     player_status::GameMode,
@@ -61,6 +62,9 @@ const OBSERVATION_EXCHANGE_LIMIT: usize = 64 * 1024 * 1024;
 const OBSERVATION_JOIN_GRACE_MS: i32 = 15_000;
 const OBSERVATION_COMPLETE: &str = "Synthetic read-only Wisp observation completed";
 const COMBINED_WEBGPU_ABORTED: &str = "combined WebGPU fixture aborted";
+const DIRECT_OBSERVATION_COMPLETE: &str = "Direct loopback observation completed";
+const DIRECT_OBSERVATION_MS: i32 = 300_000;
+const DIRECT_CLOSE_GRACE_MS: i32 = 5_000;
 const DIRECT_DOOR: &str = "Synthetic direct EaglerX door passage completed";
 const DIRECT_COMBINED: &str = "Synthetic direct EaglerX combined local play completed";
 const DIRECT_SUSTAINED: &str = "Synthetic direct EaglerX interactive session completed";
@@ -317,6 +321,7 @@ impl LiveProbe {
                 door_rendered_open: None,
                 creative_break_open_ready: false,
                 creative_break_open_drawn: false,
+                readonly_observer_drawn_at: None,
                 mining_hand: None,
                 mining_attempt_interrupted: false,
                 mining_continuation: false,
@@ -379,6 +384,7 @@ struct Probe {
     abort: Option<ProbeAbort>,
     received: usize,
     observation_minimum_ms: Option<i32>,
+    direct_observation: Option<DirectObservationProof>,
     opened: bool,
     done: bool,
     waiting_for_flush: bool,
@@ -406,6 +412,7 @@ impl Probe {
             {
                 let mut display = live.terrain.borrow_mut();
                 display.connected = false;
+                display.readonly_observer_drawn_at = None;
                 display.creative_break_open_ready = false;
                 display.creative_break_open_drawn = false;
                 if let Some(hurt) = display.hurt_flash.as_mut() {
@@ -455,7 +462,9 @@ impl Probe {
             Ok(()) => {
                 let _ = self.resolve.call1(
                     &JsValue::UNDEFINED,
-                    &JsValue::from_str(if self.observation_minimum_ms.is_some() {
+                    &JsValue::from_str(if self.direct_observation.is_some() {
+                        DIRECT_OBSERVATION_COMPLETE
+                    } else if self.observation_minimum_ms.is_some() {
                         OBSERVATION_COMPLETE
                     } else if self.live.as_ref().and_then(|live| live.wisp_creative.as_ref()).is_some_and(|trial| trial.finished) {
                         WISP_CREATIVE_PASSAGE
@@ -482,8 +491,55 @@ impl Probe {
         }
     }
 
-    fn stop_observation(&mut self) {
+    fn direct_draw_mark(&self) -> Option<(u64, f64)> {
+        let live = self.live.as_ref()?;
+        if !live.renderer.as_ref().is_some_and(LiveFixtureHandle::is_active) {
+            return None;
+        }
+        let world = live.terrain.borrow();
+        (world.connected && world.motion_anchor_ready && !world.bundle_open)
+            .then_some(world.readonly_observer_drawn_at)
+            .flatten()
+            .filter(|(epoch, _)| *epoch == world.motion_epoch)
+    }
+
+    fn stop_observation(&mut self, owner: &Weak<RefCell<Self>>) {
         if self.done {
+            return;
+        }
+        if self.direct_observation.is_some() {
+            let mark = self.direct_draw_mark();
+            let now = self.window.performance().map(|clock| clock.now());
+            let evidence = self.direct_observation.as_mut().unwrap();
+            if evidence.is_closing() {
+                return;
+            }
+            evidence.sync_draw(mark);
+            let ready = self.socket.ready_state() == WebSocket::OPEN
+                && mark.zip(now).is_some_and(|((epoch, _), now)| evidence.request_close(epoch, now));
+            if !ready {
+                self.settle(Err(JsValue::from_str("Direct observation stopped before current rendered Play, motion, heartbeat or duration proof")));
+                return;
+            }
+            if let Err(e) = self.socket.close_with_code(1000) {
+                self.settle(Err(e));
+                return;
+            }
+            if let Some(timer) = self.timer.take() {
+                self.window.clear_timeout_with_handle(timer);
+            }
+            let owner = owner.clone();
+            let timeout = Closure::once_into_js(move || {
+                if let Some(probe) = owner.upgrade() {
+                    probe.borrow_mut().settle(Err(JsValue::from_str("Direct observation close was not acknowledged")));
+                }
+            });
+            match self.window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                timeout.unchecked_ref(), DIRECT_CLOSE_GRACE_MS,
+            ) {
+                Ok(timer) => self.timer = Some(timer),
+                Err(e) => self.settle(Err(e)),
+            }
             return;
         }
         let Some(minimum) = self.observation_minimum_ms else { return };
@@ -550,7 +606,18 @@ impl Probe {
         collided: bool,
         on_ground: bool,
         force: bool,
+        trusted_directional_attempt: bool,
     ) -> Result<(), JsValue> {
+        if self.direct_observation.as_ref().is_some_and(DirectObservationProof::is_closing) {
+            return Ok(());
+        }
+        let draw_mark = if self.direct_observation.is_some() {
+            self.direct_draw_mark()
+        } else {
+            None
+        };
+        let previous = self.engine.session().play_entry().and_then(|entry| entry.position)
+            .map(|pose| pose.position);
         let Some(live) = self.live.as_mut() else {
             return Ok(());
         };
@@ -606,6 +673,17 @@ impl Probe {
         };
         let sent_or_queued_motion = !bytes.is_empty();
         self.send_local_motion_frame(bytes)?;
+        if let Some(observation) = &mut self.direct_observation {
+            observation.sync_draw(draw_mark);
+            if sent_or_queued_motion && on_ground {
+                if let Some((epoch, _)) = draw_mark {
+                    let displaced = previous.is_some_and(|[x, _, z]| {
+                        (f64::from(camera.position[0]) - x).abs() + (f64::from(camera.position[2]) - z).abs() > 0.002
+                    });
+                    observation.motion_sent(epoch, trusted_directional_attempt, displaced || collided);
+                }
+            }
+        }
         let mut creative_finished = false;
         if sent_or_queued_motion {
             if let Some(live) = &mut self.live {
@@ -1528,10 +1606,10 @@ impl Probe {
                 live.placement_probe,
                 Rc::clone(&live.terrain),
                 camera,
-                Box::new(move |time, camera, collided, grounded, force| {
+                Box::new(move |time, camera, collided, grounded, force, trusted_directional_attempt| {
                     if let Some(state) = weak.upgrade() {
                         let mut state = state.borrow_mut();
-                        if let Err(e) = state.send_motion(time, camera, collided, grounded, force) {
+                        if let Err(e) = state.send_motion(time, camera, collided, grounded, force, trusted_directional_attempt) {
                             state.settle(Err(e));
                         }
                     }
@@ -1568,6 +1646,7 @@ impl Probe {
                 live.half_step_probe,
                 live.stair_ascent_probe,
                 live.wisp_creative.is_some(),
+                self.direct_observation.is_some(),
             )?;
             live.renderer = Some(renderer);
             live.started = true;
@@ -1589,7 +1668,7 @@ impl Probe {
                 live.system_chat_panel = Some(owner);
                 Self::sync_system_chat(self.engine.session(), live)?;
             }
-            if self.observation_minimum_ms.is_some() {
+            if self.observation_minimum_ms.is_some() && self.direct_observation.is_none() {
                 live.observation_started = self.window.performance().map(|clock| clock.now());
             }
             live.correction_revision = revision;
@@ -1759,6 +1838,9 @@ impl Probe {
         event: MessageEvent,
         probe: &Weak<RefCell<Self>>,
     ) -> Result<bool, JsValue> {
+        if self.direct_observation.as_ref().is_some_and(DirectObservationProof::is_closing) {
+            return Err(JsValue::from_str("Direct observation received data during close"));
+        }
         if !self.opened {
             return Err(JsValue::from_str("login fixture sent data before opening"));
         }
@@ -1797,7 +1879,17 @@ impl Probe {
                 })? {
                     send_bounded(&self.socket, &outgoing)?;
                 }
+                let heartbeat_sent = direct.take_play_keep_alive_reply();
                 self.update_live(probe)?;
+                if heartbeat_sent && self.direct_observation.is_some() {
+                    let mark = self.direct_draw_mark();
+                    if let Some(observation) = &mut self.direct_observation {
+                        observation.sync_draw(mark);
+                        if let Some((epoch, _)) = mark {
+                            observation.heartbeat_sent(epoch);
+                        }
+                    }
+                }
                 return Ok(false);
             }
             Transport::Wisp {
@@ -1994,6 +2086,26 @@ pub fn probe_wisp_local_observe(
     }
     let output = Object::new();
     let done = local_login_impl(url, username, true, true, true, true, Some((output.clone(), duration_ms)), false)?;
+    Reflect::set(&output, &JsValue::from_str("done"), &done)?;
+    Ok(output)
+}
+
+/// A movement-only Direct observer for the exact disposable loopback page.
+#[wasm_bindgen]
+pub fn probe_eagler_local_observe(proxy_port: JsValue) -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Direct observation requires its exact numeric loopback page and separate proxy port");
+    let port = proxy_port.as_f64().filter(|n| (1.0..=65535.0).contains(n) && n.fract() == 0.0)
+        .ok_or_else(invalid)? as u16;
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href")).ok()
+        .and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let url = direct_observer_target_from_href(&href, port).ok_or_else(invalid)?;
+    let output = Object::new();
+    let done = local_direct_live_impl(&url, "RadioFixture", DirectFixtureOptions {
+        jump_probe: true, // Normal grounded collision; the observer ignores Space.
+        ..Default::default()
+    }, Some((output.clone(), DIRECT_OBSERVATION_MS)))?;
     Reflect::set(&output, &JsValue::from_str("done"), &done)?;
     Ok(output)
 }
@@ -2477,6 +2589,15 @@ fn local_direct_live(
     username: &str,
     options: DirectFixtureOptions,
 ) -> Result<Promise, JsValue> {
+    local_direct_live_impl(url, username, options, None)
+}
+
+fn local_direct_live_impl(
+    url: &str,
+    username: &str,
+    options: DirectFixtureOptions,
+    observation: Option<(Object, i32)>,
+) -> Result<Promise, JsValue> {
     fixture_port(url)
         .ok_or_else(|| JsValue::from_str("direct fixture requires ws://127.0.0.1:<port>"))?;
     let mut session = DirectPlay::new_live(username)
@@ -2575,7 +2696,7 @@ fn local_direct_live(
         Some(live),
         true,
         true,
-        None,
+        observation,
         options.abort_signal,
     )
 }
@@ -2671,6 +2792,8 @@ fn start_probe(
             if interactive { 15_000 } else { DEADLINE_MS },
             |ms| ms + OBSERVATION_JOIN_GRACE_MS,
         );
+        let direct_observation = (matches!(transport, Transport::Direct) && observation_minimum_ms.is_some())
+            .then(DirectObservationProof::default);
         let probe = Rc::new(RefCell::new(Probe {
             transport,
             test_spawn,
@@ -2683,6 +2806,7 @@ fn start_probe(
             abort: None,
             received: 0,
             observation_minimum_ms,
+            direct_observation,
             opened: false,
             done: false,
             waiting_for_flush: false,
@@ -2724,7 +2848,7 @@ fn start_probe(
             let stop = Closure::<dyn FnMut()>::new(move || {
                 if let Some(probe) = weak.upgrade() {
                     if let Ok(mut state) = probe.try_borrow_mut() {
-                        state.stop_observation();
+                        state.stop_observation(&weak);
                     }
                 }
             }).into_js_value();
@@ -2769,6 +2893,19 @@ fn start_probe(
         let closed = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
             let mut state = state.borrow_mut();
             if state.done {
+                return;
+            }
+            if let Some(observation) = &state.direct_observation {
+                let result = if observation.clean_requested_close(event.was_clean(), event.code()) {
+                    match &mut state.engine {
+                        Engine::Direct(direct) => direct.finish_play_input().map_err(|error|
+                            JsValue::from_str(&format!("incomplete Direct observation input: {error:?}"))),
+                        _ => Err(JsValue::from_str("missing Direct observation engine")),
+                    }
+                } else {
+                    Err(JsValue::from_str("Direct observation did not finish a requested clean close"))
+                };
+                state.settle(result);
                 return;
             }
             let has_fixture_evidence = state.live.as_ref().is_some_and(|live| {

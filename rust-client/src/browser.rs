@@ -424,7 +424,7 @@ fn clear_fixture_controls(control: &RefCell<Controls>) -> Option<u8> {
     control.fixture_intent.clear()
 }
 
-fn creative_break_canvas_active(document: &web_sys::Document, canvas: &HtmlCanvasElement) -> bool {
+fn fixture_canvas_active(document: &web_sys::Document, canvas: &HtmlCanvasElement) -> bool {
     !document.hidden()
         && document.has_focus().unwrap_or(false)
         && document.get_element_by_id("game").is_some_and(|current|
@@ -443,16 +443,38 @@ fn attach_controls(
     aimed_use_only: bool,
     door_touch_enabled: bool,
     creative_break_fixture: bool,
+    readonly_direct_observer: bool,
     input_intent: Option<SharedInputIntentHook>,
     listeners: &mut Vec<EventListener>,
 ) -> Result<(), JsValue> {
-    let trusted_pointer_only = mining_enabled || aimed_use_only || creative_break_fixture;
+    let trusted_pointer_only = mining_enabled || aimed_use_only || creative_break_fixture || readonly_direct_observer;
     let break_document = window.document();
     for (name, pressed) in [("keydown", true), ("keyup", false)] {
         let control = controls.clone();
         let target = canvas.clone();
         let input_intent = input_intent.clone();
+        let observer_document = break_document.clone();
         listen(listeners, canvas, name, move |event: KeyboardEvent| {
+            if readonly_direct_observer {
+                if !event.is_trusted() {
+                    return;
+                }
+                let code = event.code();
+                if !matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
+                    return;
+                }
+                if !observer_document.as_ref().is_some_and(|document|
+                    fixture_canvas_active(document, &target))
+                {
+                    clear_fixture_controls(&control);
+                    return;
+                }
+                if !pressed || !event.repeat() {
+                    control.borrow_mut().input.key(&code, pressed);
+                }
+                event.prevent_default();
+                return;
+            }
             if (aimed_use_only || creative_break_fixture) && !event.is_trusted() {
                 return;
             }
@@ -529,6 +551,9 @@ fn attach_controls(
 
     let control = controls.clone();
     let target = canvas.clone();
+    if readonly_direct_observer {
+        return Ok(());
+    }
     let doc = break_document.clone();
     listen(
         listeners,
@@ -572,7 +597,7 @@ fn attach_controls(
             }
             let _ = target.focus();
             if creative_break_fixture && !doc.as_ref().is_some_and(|doc|
-                creative_break_canvas_active(doc, &target))
+                fixture_canvas_active(doc, &target))
             {
                 return;
             }
@@ -704,7 +729,7 @@ fn attach_controls(
                             && event.button() == 0 && event.buttons() == 0
                             && target.has_pointer_capture(event.pointer_id())
                             && doc.as_ref().is_some_and(|doc|
-                                creative_break_canvas_active(doc, &target))))
+                                fixture_canvas_active(doc, &target))))
                         && x.abs_diff(event.client_x()) < 5
                         && y.abs_diff(event.client_y()) < 5
                     {
@@ -966,6 +991,7 @@ pub(crate) struct LiveTerrain {
     pub door_rendered_open: Option<BlockPosition>,
     pub creative_break_open_ready: bool,
     pub creative_break_open_drawn: bool,
+    pub(crate) readonly_observer_drawn_at: Option<(u64, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -980,7 +1006,7 @@ pub(crate) enum ActionTarget {
     Entity(EntityHit),
 }
 type ActionHook = Box<dyn FnMut(ActionTarget, FixtureAction)>;
-type MotionHook = Box<dyn FnMut(f64, Camera, bool, bool, bool)>;
+type MotionHook = Box<dyn FnMut(f64, Camera, bool, bool, bool, bool)>;
 pub(crate) type PlayerLoadHook = Box<dyn FnMut(PlayerLoadRequest)>;
 pub(crate) type MiningHook = Box<dyn FnMut(Hit, DigAction) -> bool>;
 
@@ -1002,6 +1028,7 @@ enum TerrainPreview {
         half_step_enabled: bool,
         stair_ascent_enabled: bool,
         creative_break_fixture: bool,
+        readonly_direct_observer: bool,
         initial_compiled_scene: (u64, SceneRevisions),
     },
 }
@@ -1344,6 +1371,7 @@ pub(crate) fn start_live_fixture(
     half_step_enabled: bool,
     stair_ascent_enabled: bool,
     creative_break_fixture: bool,
+    readonly_direct_observer: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
     // An already-running preview must not upload a second fixture's mesh
     // into the caller's renderer before the normal one-frame-loop guard.
@@ -1395,6 +1423,7 @@ pub(crate) fn start_live_fixture(
                 half_step_enabled,
                 stair_ascent_enabled,
                 creative_break_fixture,
+                readonly_direct_observer,
                 initial_compiled_scene,
             },
             vertices: Vec::new(),
@@ -1506,9 +1535,16 @@ fn start(
     let door_touch_enabled = door_use_enabled && touch_enabled;
     let creative_break_fixture = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { creative_break_fixture: true, .. }));
+    let readonly_direct_observer = preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { readonly_direct_observer: true, .. }));
+    if readonly_direct_observer && (touch_enabled || intent_enabled || mining_enabled
+        || aimed_use_only || creative_break_fixture)
+    {
+        return Err(err("Read-only Direct observer requires keyboard-only controls."));
+    }
     attach_controls(
         &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
-        door_touch_enabled, creative_break_fixture, input_intent.clone(), &mut listeners,
+        door_touch_enabled, creative_break_fixture, readonly_direct_observer, input_intent.clone(), &mut listeners,
     )?;
 
     let touch_controls = if door_touch_enabled {
@@ -1688,6 +1724,9 @@ fn start(
                 (world.motion_epoch, world.connected && world.motion_anchor_ready, world.correction.take())
             };
             motion_ready = ready;
+            if readonly_direct_observer && !ready {
+                state.borrow_mut().readonly_observer_drawn_at = None;
+            }
             let reset = epoch != last_motion_epoch;
             if reset {
                 // Never send a terminal action for a different Play world.
@@ -1696,6 +1735,9 @@ fn start(
                 stance = PlayerStance::Standing;
                 grounded = None;
                 blocked = false;
+                if readonly_direct_observer {
+                    state.borrow_mut().readonly_observer_drawn_at = None;
+                }
                 motion_was_held = false;
                 elapsed_ms = 0.0;
                 if let Some(vertical) = vertical.as_mut() {
@@ -1745,6 +1787,9 @@ fn start(
                     }
                 }
                 camera = corrected;
+                if readonly_direct_observer {
+                    clear_fixture_controls(&controls);
+                }
                 refreshed = true;
             }
         }
@@ -1765,6 +1810,10 @@ fn start(
                     let _ = canvas.release_pointer_capture(pointer);
                 }
             }
+        }
+        let observer_focused = readonly_direct_observer && fixture_canvas_active(&document, &canvas);
+        if readonly_direct_observer && !observer_focused {
+            clear_fixture_controls(&controls);
         }
         let dt = (elapsed_ms * 0.001).clamp(0.0, 0.05) as f32;
         let (dx, dy, side, forward, requested_action, selection, jump_held, sneak_held) = {
@@ -1916,6 +1965,7 @@ fn start(
         let released_touch_motion = touch_input.is_some() && motion_was_held && !motion_held;
         motion_was_held = motion_held;
         let moved = motion_ready && ((dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0);
+        let trusted_directional_attempt = observer_focused && motion_ready && dt > 0.0 && motion_held;
         let mut stepped_up = false;
         if moved {
             camera.look(dx as f32, dy as f32);
@@ -2053,11 +2103,12 @@ fn start(
                             // A same-frame grounded height change may be the
                             // last movement; don't discard it in the throttle.
                             released_touch_motion || lower_support || (stepped_up && frame.on_ground),
+                            trusted_directional_attempt,
                         );
                     }
                 } else if moved {
                     drop(world);
-                    motion(timestamp, camera, blocked, true, false);
+                    motion(timestamp, camera, blocked, true, false, trusted_directional_attempt);
                 }
             }
         }
@@ -2131,7 +2182,7 @@ fn start(
         {
             if *creative_break_fixture {
                 if matches!(requested_action, Some(FixtureAction::Break))
-                    && creative_break_canvas_active(&document, &canvas)
+                    && fixture_canvas_active(&document, &canvas)
                 {
                     let target = {
                         let scene = state.borrow();
@@ -2319,15 +2370,31 @@ fn start(
         let width = (f64::from(canvas.client_width()) * ratio).min(2048.0) as u32;
         let height = (f64::from(canvas.client_height()) * ratio).min(1536.0) as u32;
         let resized = width != canvas.width() || height != canvas.height();
+        let observer_draw = if readonly_direct_observer && renderer.count() > 0 {
+            match &terrain {
+                Some(TerrainPreview::Live { state, .. }) => {
+                    let scene = state.borrow();
+                    (scene.connected && scene.motion_anchor_ready && !scene.bundle_open
+                        && scene.readonly_observer_drawn_at.map(|(epoch, _)| epoch) != Some(scene.motion_epoch)
+                        && timestamp.is_finite() && timestamp >= 0.0
+                        && applied_motion_epoch == scene.motion_epoch
+                        && applied_scene == Some(scene.scene_stamp))
+                        .then_some((scene.motion_epoch, scene.scene_stamp))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         if width > 0 && height > 0
-            && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some() || creative_open_frame.is_some())
+            && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some() || creative_open_frame.is_some() || observer_draw.is_some())
         {
             if resized {
                 canvas.set_width(width);
                 canvas.set_height(height);
             }
             let drawn = renderer.draw(
-                &view, width, height, frame_index == 0 || needed_door_draw.is_some() || creative_open_frame.is_some(),
+                &view, width, height, frame_index == 0 || needed_door_draw.is_some() || creative_open_frame.is_some() || observer_draw.is_some(),
             );
             if !frame_is_current(&frame_owner) {
                 return;
@@ -2339,6 +2406,9 @@ fn start(
                     }
                     if creative_break_fixture {
                         state.borrow_mut().creative_break_open_drawn = false;
+                    }
+                    if readonly_direct_observer {
+                        state.borrow_mut().readonly_observer_drawn_at = None;
                     }
                 }
                 set_failed(
@@ -2373,6 +2443,16 @@ fn start(
                     && applied_motion_epoch == epoch && applied_scene == Some(stamp)
                 {
                     live.creative_break_open_drawn = true;
+                }
+            }
+            if let (Some((epoch, stamp)), Some(TerrainPreview::Live { state, .. })) =
+                (observer_draw, &terrain)
+            {
+                let mut live = state.borrow_mut();
+                if live.connected && live.motion_anchor_ready && !live.bundle_open
+                    && live.motion_epoch == epoch && live.scene_stamp == stamp
+                {
+                    live.readonly_observer_drawn_at = Some((epoch, timestamp));
                 }
             }
             if frame_index == 0 {
