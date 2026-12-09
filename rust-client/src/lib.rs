@@ -13,6 +13,8 @@ mod browser;
 mod browser_inventory;
 #[cfg(target_arch = "wasm32")]
 mod browser_touch;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod browser_craft;
 
 #[cfg(target_arch = "wasm32")]
 mod status_web;
@@ -122,3 +124,6 @@ pub mod container_click;
 pub mod block_shapes;
 
 pub mod direct_play;
+
+pub mod crafting_wire;
+pub mod fixture_craft;

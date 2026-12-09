@@ -9,11 +9,15 @@ use crate::{
     config_safety::{self, ConfigSafetyError, ConfigSafetyPacket, PackDecision},
     configuration::{self, ConfigurationError, ConfigurationPacket},
     container_click::{HotbarButton, PlayerMenuSlot},
+    crafting_wire::{self, CraftingWireError},
     dimension::{DimensionError, DimensionLayout},
     entity_cache::{EntityCache, EntityCacheError, EntitySnapshot},
     entity_interaction::{self, EntityInteractionError},
     entity_registry::is_valid_entity_type_id,
     entity_wire::{self, EntityPacket, EntityWireError},
+    fixture_craft::{
+        FixtureCraft, FixtureCraftAuthorization, FixtureCraftError, FixtureCraftStatus,
+    },
     framing::{FrameCodec, FrameError, Packet},
     interaction_ack::{AckError, InteractionAck, BLOCK_CHANGED_ACK_ID},
     interactions::{self, BlockHit, DigAction, Hand, InteractionError},
@@ -59,6 +63,8 @@ pub enum SessionError {
     InventoryState(ClientInventoryError),
     InventorySwap(InventorySwapError),
     FixtureMenuUnsafe,
+    CraftingWire(CraftingWireError),
+    FixtureCraft(FixtureCraftError),
     ConfigSafety(ConfigSafetyError),
     ConfigurationDisconnected,
     RequiredResourcePackUnsupported,
@@ -180,6 +186,7 @@ pub struct OfflineSession {
     play_bundle: PlayBundle,
     inventory: ClientInventory,
     inventory_swap: InventorySwap,
+    fixture_craft: FixtureCraft,
     fixture_menu_unsafe: bool,
     player_status: StatusSnapshot,
     sounds: Vec<SoundCue>,
@@ -359,6 +366,42 @@ impl OfflineSession {
         }
     }
 
+    /// Only the explicitly authorized synthetic crafting preview enables
+    /// its one recipe. Standard Java and direct sessions remain disarmed.
+    pub fn arm_fixture_craft(&mut self) -> Result<(), SessionError> {
+        if self.phase != Phase::Fresh {
+            return Err(SessionError::WrongPhase);
+        }
+        self.fixture_craft
+            .arm(FixtureCraftAuthorization::LoopbackOakPlanks)
+            .map_err(SessionError::FixtureCraft)
+    }
+
+    pub fn fixture_craft(&self) -> &FixtureCraft {
+        &self.fixture_craft
+    }
+
+    pub fn disconnect_fixture_craft(&mut self) {
+        self.fixture_craft.disconnect();
+    }
+
+    pub fn fill_fixture_recipe(&mut self) -> Result<Vec<u8>, SessionError> {
+        if self.phase != Phase::Play {
+            return Err(SessionError::WrongPhase);
+        }
+        let (id, payload) = self
+            .fixture_craft
+            .prepare_fill()
+            .map_err(SessionError::FixtureCraft)?;
+        match self.framing.encode(id, &payload) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                self.fixture_craft.invalidate();
+                Err(SessionError::Framing(error))
+            }
+        }
+    }
+
     /// Arm a controlled loopback fixture whose active window is known to be
     /// the player menu. Never called implicitly by login or a menu-0 packet.
     /// Call after initial spawn and before the fixture's full menu snapshot.
@@ -455,6 +498,7 @@ impl OfflineSession {
     fn apply_inventory_packet(&mut self, id: i32, bytes: &[u8]) -> Result<(), SessionError> {
         let packet = inventory_wire::decode_clientbound(id, bytes).map_err(|error| {
             self.disable_fixture_inventory_swaps();
+            self.fixture_craft.invalidate();
             SessionError::InventoryWire(error)
         })?;
         if matches!(
@@ -464,6 +508,7 @@ impl OfflineSession {
         ) {
             self.disable_fixture_inventory_swaps();
         }
+        let _ = self.fixture_craft.observe_inventory(&packet);
         self.inventory_swap
             .apply_packet(&packet)
             .map_err(SessionError::InventorySwap)?;
@@ -913,6 +958,35 @@ impl OfflineSession {
                 // These screens are not implemented. Even an unrecognized
                 // payload makes the fixture's menu-0 assumption unsafe.
                 self.disable_fixture_inventory_swaps();
+                if self.fixture_craft.status() != FixtureCraftStatus::Disarmed {
+                    match packet.id {
+                        CLIENTBOUND_OPEN_SCREEN => {
+                            let open = crafting_wire::decode_open_screen(&packet.payload)
+                                .map_err(SessionError::CraftingWire)?;
+                            let _ = self.fixture_craft.observe_open(&open);
+                        }
+                        CLIENTBOUND_CONTAINER_CLOSE => {
+                            let closed = decode_varint(&packet.payload)
+                                .ok()
+                                .filter(|(id, width)| *id >= 0 && *width == packet.payload.len());
+                            if let Some((id, _)) = closed {
+                                self.fixture_craft.observe_close(id);
+                            } else {
+                                self.fixture_craft.invalidate();
+                            }
+                        }
+                        _ => self.fixture_craft.invalidate(),
+                    }
+                }
+                return Ok(Vec::new());
+            }
+            crafting_wire::CLIENTBOUND_PLACE_GHOST_RECIPE
+                if self.phase == Phase::Play
+                    && self.fixture_craft.status() != FixtureCraftStatus::Disarmed =>
+            {
+                let ghost = crafting_wire::decode_ghost_recipe(&packet.payload)
+                    .map_err(SessionError::CraftingWire)?;
+                self.fixture_craft.observe_ghost(ghost.container_id);
                 return Ok(Vec::new());
             }
             world_sounds::CLIENTBOUND_SOUND | world_sounds::CLIENTBOUND_SOUND_ENTITY
@@ -1120,6 +1194,7 @@ impl OfflineSession {
                 entry.dimension = respawn.spawn.dimension.to_owned();
                 entry.layout = layout;
                 entry.position = None;
+                self.fixture_craft.invalidate();
                 self.queue_scene(SceneUpdate::Reset)?;
                 self.entities.clear();
                 self.velocity.clear();
