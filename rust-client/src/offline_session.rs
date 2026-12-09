@@ -312,6 +312,17 @@ pub(crate) struct FixtureChatSnapshot<'a> {
     pub overlay: Option<&'a str>,
 }
 
+/// One separately armed local Direct table use. Interaction ACKs are transport
+/// bookkeeping; only a matching authority packet can bind the craft menu.
+#[derive(Default, Clone, Copy, Eq, PartialEq)]
+enum FixtureTableAcquisition {
+    #[default]
+    Disabled,
+    Available,
+    Pending,
+    Terminal,
+}
+
 #[derive(Default)]
 pub struct OfflineSession {
     pub phase: Phase,
@@ -333,6 +344,7 @@ pub struct OfflineSession {
     readonly_inventory: Option<ReadonlyInventory>,
     inventory_swap: InventorySwap,
     fixture_craft: FixtureCraft,
+    fixture_table: FixtureTableAcquisition,
     fixture_sidebar: Option<FixtureSidebar>,
     fixture_system_chat: Option<FixtureSystemChat>,
     fixture_pickup: bool,
@@ -813,6 +825,68 @@ impl OfflineSession {
         self.arm_craft(FixtureCraftAuthorization::LoopbackOakPlanksWithPickup)
     }
 
+    /// Enable the one-shot aimed-table path, not the legacy unsolicited menu path.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_table_acquisition(&mut self) -> Result<(), SessionError> {
+        self.arm_fixture_craft_pickup()?;
+        self.fixture_table = FixtureTableAcquisition::Available;
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn fixture_table_can_request(&self) -> bool {
+        self.phase == Phase::Play
+            && self.fixture_table == FixtureTableAcquisition::Available
+            && self.fixture_craft.status() == FixtureCraftStatus::WaitingForMenu
+            && !self.bundle_open()
+            && self.player_load.anchor.is_some()
+            && self.readonly_inventory.is_none()
+            && !self.fixture_menu_unsafe
+            && self.fixture_mining.menu_snapshot_seen
+            && self.inventory.held().is_none()
+            && self.interactions.idle()
+    }
+
+    /// Browser must supply a trusted aimed hit on the exact resident dry
+    /// crafting table, with range/occlusion already checked against its scene.
+    /// Issue one USE_ITEM_ON and no swing or speculative menu mutation.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn encode_fixture_table_use(
+        &mut self,
+        hit: BlockHit,
+        raw_state: u32,
+    ) -> Result<Vec<u8>, SessionError> {
+        // mc26-data v0.262.2 blocks.json: crafting_table has one state, 5310.
+        const CRAFTING_TABLE_STATE: u32 = 5310;
+        if !self.fixture_table_can_request()
+            || raw_state != CRAFTING_TABLE_STATE
+            || hit.inside_block
+            || hit.world_border
+        {
+            return Ok(Vec::new());
+        }
+        let (id, mut payload) = interactions::encode_use_on_block(Hand::Main, hit, 0)
+            .map_err(SessionError::Interaction)?;
+        let Some(sequence) = self.interactions.issue().map_err(SessionError::ActionAck)? else {
+            return Ok(Vec::new());
+        };
+        payload.pop(); // placeholder sequence zero occupies exactly one byte
+        crate::protocol::encode_varint(sequence as i32, &mut payload);
+        let bytes = self.framing.encode(id, &payload).map_err(SessionError::Framing)?;
+        self.fixture_table = FixtureTableAcquisition::Pending;
+        Ok(bytes)
+    }
+
+    fn invalidate_fixture_table_wait(&mut self) {
+        if matches!(
+            self.fixture_table,
+            FixtureTableAcquisition::Available | FixtureTableAcquisition::Pending
+        ) {
+            self.fixture_table = FixtureTableAcquisition::Terminal;
+            self.fixture_craft.invalidate();
+        }
+    }
+
     fn arm_craft(&mut self, authorization: FixtureCraftAuthorization) -> Result<(), SessionError> {
         self.require_editable_inventory()?;
         if self.phase != Phase::Fresh {
@@ -828,6 +902,7 @@ impl OfflineSession {
     }
 
     pub fn disconnect_fixture_craft(&mut self) {
+        self.invalidate_fixture_table_wait();
         self.fixture_craft.disconnect();
     }
 
@@ -997,6 +1072,7 @@ impl OfflineSession {
                 if *container_id > 0
         ) {
             self.disable_fixture_inventory_swaps();
+            self.invalidate_fixture_table_wait();
         }
         let _ = self.fixture_craft.observe_inventory(&packet);
         self.inventory_swap
@@ -1233,6 +1309,10 @@ impl OfflineSession {
         self.disconnect_fixture_pickup();
         self.disconnect_fixture_head_yaw();
         self.fixture_mining = FixtureMining::default();
+        if self.fixture_table != FixtureTableAcquisition::Disabled {
+            self.fixture_table = FixtureTableAcquisition::Disabled;
+            self.fixture_craft = FixtureCraft::default();
+        }
         self.fixture_craft.disable_pickup();
         self.phase = Phase::Login;
         Ok(bytes)
@@ -1667,9 +1747,27 @@ impl OfflineSession {
                         CLIENTBOUND_OPEN_SCREEN => {
                             let open = crafting_wire::decode_open_screen(&packet.payload)
                                 .map_err(SessionError::CraftingWire)?;
-                            let _ = self.fixture_craft.observe_open(&open);
+                            match self.fixture_table {
+                                FixtureTableAcquisition::Disabled => {
+                                    let _ = self.fixture_craft.observe_open(&open);
+                                }
+                                FixtureTableAcquisition::Pending => {
+                                    self.fixture_table = FixtureTableAcquisition::Terminal;
+                                    // The reducer also checks the exact fixture container
+                                    // and crafting menu type. ACK alone never reaches here.
+                                    let _ = self.fixture_craft.observe_open(&open);
+                                }
+                                FixtureTableAcquisition::Available => {
+                                    self.invalidate_fixture_table_wait();
+                                }
+                                FixtureTableAcquisition::Terminal => {
+                                    // Keep the existing reducer's duplicate-open invalidation.
+                                    let _ = self.fixture_craft.observe_open(&open);
+                                }
+                            }
                         }
                         CLIENTBOUND_CONTAINER_CLOSE => {
+                            self.invalidate_fixture_table_wait();
                             let closed = decode_varint(&packet.payload)
                                 .ok()
                                 .filter(|(id, width)| *id >= 0 && *width == packet.payload.len());
@@ -1679,7 +1777,10 @@ impl OfflineSession {
                                 self.fixture_craft.invalidate();
                             }
                         }
-                        _ => self.fixture_craft.invalidate(),
+                        _ => {
+                            self.invalidate_fixture_table_wait();
+                            self.fixture_craft.invalidate();
+                        }
                     }
                 }
                 return Ok(Vec::new());
@@ -1954,6 +2055,7 @@ impl OfflineSession {
                 }
                 self.disable_fixture_inventory_swaps();
                 self.disconnect_fixture_readonly_inventory();
+                self.invalidate_fixture_table_wait();
                 self.fixture_craft.invalidate();
                 self.entities.clear();
                 self.discard_combat_observations();
