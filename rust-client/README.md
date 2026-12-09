@@ -29,6 +29,12 @@ checks literal outgoing request and swing, a server-provided block and stack
 update, and a second acknowledgement-only case that leaves the scene unchanged.
 This is not general placement, a public-server confirmation, or block-state parity.
 
+The synthetic crafting table preview requests one fill for the fixture's oak
+planks recipe. Only a newer authoritative full menu snapshot unlocks its
+read-only output. Chromium rejects scripted or duplicate clicks, distinguishes
+an empty rejection, and hides the result on close. There is no pickup,
+general recipe-book support, or live-server crafting claim.
+
 The direct Play probe can also upload and replace its mesh through a WebGPU
 backend, including clearing the canvas when a chunk unloads. Pinned CI checks the
 Rust/Wasm callback handoff, JavaScript device lifecycle with a mock, and startup
