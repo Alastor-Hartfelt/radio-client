@@ -597,3 +597,26 @@ close events in both sessions, but the upstream leg ended twice without a
 normal close frame before the adapter's own timeout. A synthetic control
 distinguished a proper upstream 1000 response from an ending without a
 close frame. The local Leave result must not certify upstream shutdown.
+
+## One native Direct Survival hotbar selection
+
+On the separate exact numeric-loopback operator, the independent Survival
+server seeded one stone pickaxe in slot 1 and one wooden pickaxe in slot
+2. Stock spawn reported the initial selected slot. The Rust client required
+the full authoritative two-tool inventory and accepted one fresh trusted
+Digit2 press. The normal server handler selected the slot. A next-tick
+observer verified the native selected index and main-hand tool, compared
+all 46 menu slots and the empty cursor with the baseline, then published
+the independently checked selected index to the client. The fixture did
+not perform the selection or write the inventory for the player.
+
+Packaged Chromium observed exactly one selection request, one matching
+readback, unchanged displayed item counts, and three subsequent grounded
+position updates on the same socket. The synthetic peer separately held
+back confirmation and sent the old selection, demonstrating that neither
+a key press nor the old state makes slot 2 display as selected. Repeated,
+untrusted, out-of-focus and other keys could not emit selection requests.
+The server's readback packet is an explicit fixture publication, not
+evidence that arbitrary servers echo a held-slot change. The wrapper
+again did not observe a normal upstream close. This witness does not
+verify general Survival play, equipment edits, durability, or pickup.

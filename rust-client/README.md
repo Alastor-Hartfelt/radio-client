@@ -285,3 +285,7 @@ Native Creative placement and breaking have separate, tightly scoped
 [real Direct witnesses](docs/real-server-validation.md). They do not enable
 world edits in the read-only browser preview or substitute for general
 multiplayer playability.
+
+The separate [Survival hotbar witness](docs/real-server-validation.md#one-native-direct-survival-hotbar-selection)
+verifies one native slot change through the test proxy without changing
+items. It does not enable a general editable inventory.
