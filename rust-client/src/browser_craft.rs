@@ -490,6 +490,28 @@ mod tests {
     }
 
     #[test]
+    fn pickup_local_denial_releases_only_its_own_unsent_choice() {
+        let ready = CraftPanelState::PickupReady(
+            FIRST,
+            ItemStack {
+                item_id: OAK_PLANKS_ID,
+                count: 4,
+            },
+        );
+        let mut gate = RequestGate::default();
+        assert_eq!(gate.begin_pickup(ready), Some(FIRST));
+        gate.cancel_pickup(NEXT);
+        assert_eq!(gate.view(ready), CraftPanelState::PickupPending);
+        assert_eq!(gate.begin_pickup(ready), None);
+        // The safe bridge can deny before any bytes are sent (such as
+        // while a bundle is open). A later trusted click may try again.
+        gate.cancel_pickup(FIRST);
+        assert_eq!(gate.view(ready), ready);
+        assert_eq!(gate.begin_pickup(ready), Some(FIRST));
+        assert_eq!(gate.begin_pickup(ready), None);
+    }
+
+    #[test]
     fn invalid_choice_and_unaccepted_request_are_not_latched() {
         let mut gate = RequestGate::default();
         assert_eq!(
