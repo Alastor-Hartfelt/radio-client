@@ -70,6 +70,7 @@ const DIRECT_CLOSE_GRACE_MS: i32 = 5_000;
 const DIRECT_DOOR: &str = "Synthetic direct EaglerX door passage completed";
 const DIRECT_COMBINED: &str = "Synthetic direct EaglerX combined local play completed";
 const DIRECT_SUSTAINED: &str = "Synthetic direct EaglerX interactive session completed";
+const DIRECT_SURVIVAL_HOTBAR: &str = "Direct loopback one-shot survival hotbar completed";
 const DIRECT_CREATIVE_PLACEMENT: &str = "Direct loopback one-shot creative placement completed";
 const DIRECT_CREATIVE_PASSAGE: &str = "Direct loopback one-shot creative passage completed";
 const WISP_CREATIVE_PASSAGE: &str = "Synthetic Wisp one-shot creative passage completed";
@@ -198,7 +199,17 @@ impl CreativeTrial {
     }
 }
 
+#[derive(Default)]
+struct SurvivalHotbarTrial {
+    displaced_frames: u8,
+    sent: Option<(u64, i32)>,
+    readback: bool,
+    invalid: bool,
+    finished: bool,
+}
+
 struct LiveProbe {
+    survival_hotbar_trial: Option<SurvivalHotbarTrial>,
     creative_trial: Option<CreativeTrial>,
     gpu: Option<LiveGpuHooks>,
     inventory_probe: bool,
@@ -257,6 +268,7 @@ impl LiveProbe {
     fn new() -> Result<Self, JsValue> {
         Ok(Self {
             creative_trial: None,
+            survival_hotbar_trial: None,
             gpu: None,
             inventory_probe: false,
             jump_probe: false,
@@ -325,6 +337,7 @@ impl LiveProbe {
                 player_load_request: None,
                 door_open_proof: None,
                 door_rendered_open: None,
+                hotbar_travel_ready: false,
                 creative_break_open_ready: false,
                 creative_break_open_drawn: false,
                 readonly_observer_drawn_at: None,
@@ -477,6 +490,8 @@ impl Probe {
                         OBSERVATION_COMPLETE
                     } else if let Some(trial) = self.live.as_ref().and_then(|live| live.creative_trial.as_ref()).filter(|trial| trial.finished) {
                         if trial.placement { DIRECT_CREATIVE_PLACEMENT } else if trial.direct_only { DIRECT_CREATIVE_PASSAGE } else { WISP_CREATIVE_PASSAGE }
+                    } else if self.live.as_ref().and_then(|live| live.survival_hotbar_trial.as_ref()).is_some_and(|trial| trial.finished) {
+                        DIRECT_SURVIVAL_HOTBAR
                     } else if self.live.as_ref().is_some_and(|live| live.door_probe) {
                         DIRECT_DOOR
                     } else if self.live.as_ref().is_some_and(|live| live.combined_play) {
@@ -664,6 +679,8 @@ impl Probe {
         if self.done
             || !live.started
             || live.creative_trial.as_ref().is_some_and(|trial| trial.finished)
+            || live.survival_hotbar_trial.as_ref().is_some_and(|trial|
+                !trial.readback || trial.invalid || trial.finished || !trusted_directional_attempt)
             || !live.terrain.borrow().motion_anchor_ready
             || (!force
                 && live.last_motion_ground == Some(on_ground)
@@ -769,7 +786,21 @@ impl Probe {
                 }
             }
         }
-        if creative_finished {
+        let hotbar_finished = if on_ground && trusted_directional_attempt && sent_or_queued_motion {
+            if let Some(trial) = self.live.as_mut().and_then(|live| live.survival_hotbar_trial.as_mut()) {
+                let displaced = previous.is_some_and(|[x, _, z]|
+                    (f64::from(camera.position[0]) - x).abs() + (f64::from(camera.position[2]) - z).abs() > 0.005);
+                if displaced {
+                    trial.displaced_frames = trial.displaced_frames.saturating_add(1);
+                }
+                let [x, eye, z] = camera.position;
+                trial.finished = !trial.invalid && trial.readback && trial.displaced_frames >= 2
+                    && (x - 8.5).abs() <= 0.10 && (eye - EYE_HEIGHT - 1.0).abs() <= 0.15
+                    && (9.29..11.59).contains(&z);
+                trial.finished
+            } else { false }
+        } else { false };
+        if creative_finished || hotbar_finished {
             self.engine.session_mut().finish_play_input()
                 .map_err(|error| JsValue::from_str(&format!("incomplete creative fixture input: {error:?}")))?;
             if self.finish_when_writes_drain() {
@@ -800,7 +831,7 @@ impl Probe {
     }
 
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
-        if self.direct_preview_leaving.is_some() {
+        if self.direct_preview_leaving.is_some() || self.live.as_ref().is_some_and(|live| live.survival_hotbar_trial.is_some()) {
             return Ok(());
         }
         if let Some(trial) = self.live.as_ref().and_then(|live| live.creative_trial.as_ref()) {
@@ -1102,7 +1133,36 @@ impl Probe {
         terrain.mining_attempt_interrupted = session.fixture_mining_interrupted();
     }
 
+    fn send_scoped_survival_hotbar(&mut self, slot: u8) -> Result<(), JsValue> {
+        let session = self.engine.session();
+        if self.done || slot != 1 || !matches!(&self.transport, Transport::Direct)
+            || self.socket.ready_state() != WebSocket::OPEN || session.bundle_open()
+            || session.status_snapshot().mode != Some(GameMode::Survival)
+        { return Ok(()); }
+        let Some((revision, 0)) = session.scoped_survival_hotbar_proof() else { return Ok(()); };
+        let position_revision = session.position_revision();
+        let Some(live) = self.live.as_mut() else { return Ok(()); };
+        let ready = {
+            let scene = live.terrain.borrow();
+            live.started && scene.connected && scene.motion_anchor_ready && !scene.bundle_open
+                && scene.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == scene.motion_epoch)
+        };
+        let Some(trial) = live.survival_hotbar_trial.as_mut() else { return Ok(()); };
+        if !ready || trial.sent.is_some() || trial.invalid { return Ok(()); }
+        let (id, payload) = crate::inventory_wire::encode_select_hotbar(slot)
+            .map_err(|_| JsValue::from_str("invalid scoped held-slot encoding"))?;
+        if id != 0x35 || payload.as_slice() != [0, 1] {
+            return Err(JsValue::from_str("noncanonical scoped held-slot encoding"));
+        }
+        trial.sent = Some((position_revision, revision));
+        // There is deliberately no optimistic write to the inventory model.
+        send_bounded(&self.socket, &[0x35, 0, 1])
+    }
+
     fn send_selection(&mut self, slot: u8) -> Result<(), JsValue> {
+        if self.live.as_ref().is_some_and(|live| live.survival_hotbar_trial.is_some()) {
+            return self.send_scoped_survival_hotbar(slot);
+        }
         if self.direct_preview_leaving.is_some() {
             return Ok(());
         }
@@ -1606,6 +1666,23 @@ impl Probe {
             let session = self.engine.session();
             let mut terrain = live.terrain.borrow_mut();
             terrain.player_load_request = session.player_load_request();
+            if let Some(trial) = live.survival_hotbar_trial.as_mut() {
+                if reset_scene || session.status_snapshot().mode.is_some_and(|mode| mode != GameMode::Survival) {
+                    trial.invalid = true;
+                }
+                if !session.bundle_open() && !trial.invalid {
+                    match (trial.sent, session.scoped_survival_hotbar_proof()) {
+                        (Some((position, inventory)), Some((current, selected)))
+                            if position == session.position_revision() && inventory == current => {
+                            if trial.readback && selected != 1 { trial.invalid = true; }
+                            trial.readback |= selected == 1;
+                        }
+                        (Some(_), _) | (None, Some((_, 1))) => { trial.invalid = true; }
+                        _ => {}
+                    }
+                }
+                terrain.hotbar_travel_ready = !trial.invalid && trial.readback;
+            }
             if let Some(trial) = live.creative_trial.as_mut() {
                 let revision = session.position_revision();
                 if trial.sent_revision.is_some_and(|sent| sent != revision)
@@ -1769,12 +1846,12 @@ impl Probe {
                 live.stair_ascent_probe,
                 live.creative_trial.is_some(),
                 live.creative_trial.as_ref().is_some_and(|trial| trial.placement),
-                self.direct_observation.is_some() || self.direct_preview_leaving.is_some(),
+                self.direct_observation.is_some() || self.direct_preview_leaving.is_some() || live.survival_hotbar_trial.is_some(),
                 self.direct_preview_leaving.is_some()
                     && self.window.navigator().max_touch_points() > 0
                     && self.window.match_media("(any-pointer: coarse)").ok().flatten()
                         .is_some_and(|query| query.matches()),
-                false, // hotbar operator not yet enabled
+                live.survival_hotbar_trial.is_some(),
             )?;
             live.renderer = Some(renderer);
             live.started = true;
@@ -2741,6 +2818,7 @@ pub fn probe_eagler_local_placeholder_terrain(
 struct DirectFixtureOptions {
     creative_trial: bool,
     creative_place: bool,
+    survival_hotbar: bool,
     gpu: Option<LiveGpuHooks>,
     abort_signal: Option<AbortSignal>,
     inventory_probe: bool,
@@ -2837,6 +2915,14 @@ fn local_direct_live_impl(
         .begin()
         .map_err(|e| JsValue::from_str(&format!("could not start direct fixture: {e:?}")))?;
     let mut live = LiveProbe::new()?;
+    if options.survival_hotbar {
+        if options.creative_trial || options.creative_place || !options.readonly_inventory_probe
+            || options.door_probe || options.craft_table_probe || observation.is_some() || preview.is_some()
+        {
+            return Err(JsValue::from_str("Direct Survival hotbar scope cannot overlap another fixture"));
+        }
+        live.survival_hotbar_trial = Some(SurvivalHotbarTrial::default());
+    }
     if options.creative_trial || options.creative_place {
         if (options.creative_trial && options.creative_place) || observation.is_some() || preview.is_some() {
             return Err(JsValue::from_str("Direct Creative witness cannot share a read-only operator"));
@@ -3173,6 +3259,8 @@ fn start_probe(
                     live.system_chat_observed
                 } else if live.sidebar_probe {
                     live.sidebar_observed
+                } else if let Some(trial) = &live.survival_hotbar_trial {
+                    trial.finished && !trial.invalid
                 } else if live.readonly_inventory_probe {
                     live.readonly_inventory_panel.is_some()
                 } else if live.pickup_probe {
