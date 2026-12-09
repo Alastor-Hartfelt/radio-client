@@ -34,3 +34,5 @@ pub mod dimension;
 pub mod config_extras;
 
 pub mod play;
+
+pub mod wisp_v1;
