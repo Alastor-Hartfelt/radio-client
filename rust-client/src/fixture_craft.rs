@@ -762,6 +762,77 @@ mod tests {
     }
 
     #[test]
+    fn aimed_bindings_use_stock_positive_ids_and_keep_legacy_fixed() {
+        let new = || {
+            let mut fixture = FixtureCraft::default();
+            fixture.arm(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithPickup).unwrap();
+            fixture
+        };
+        let open = |id| [id, 0x0c, 8, 0, 1, b'X'];
+        let rebind = |mut packet, container_id: i32| {
+            if let InventoryPacket::Content { container_id: current, .. } = &mut packet {
+                *current = container_id;
+            } else { unreachable!(); }
+            packet
+        };
+        for id in [1u8, 2, 100] {
+            let body = open(id);
+            let decoded = decode_open_screen(&body).unwrap();
+            let mut fixture = new();
+            assert_eq!(fixture.bound_container_id(), None);
+            assert_eq!(fixture.observe_inventory(&rebind(contents(1, false), i32::from(id))), Ok(false));
+            assert_eq!(fixture.prepare_fill(), Err(FixtureCraftError::NotReady));
+            assert_eq!(fixture.observe_aimed_open(&decoded), Ok(true));
+            assert_eq!(fixture.bound_container_id(), Some(i32::from(id)));
+            fixture.observe_inventory(&rebind(contents(1, false), i32::from(id))).unwrap();
+            assert_eq!(fixture.prepare_fill(), Ok((0x27, vec![id, 7, 0])));
+            fixture.observe_inventory(&rebind(contents(2, true), i32::from(id))).unwrap();
+            assert_eq!(fixture.snapshot().unwrap().container_id, i32::from(id));
+            assert_eq!(fixture.prepare_pickup(), Ok((
+                0x12, vec![id, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 5, 0, 1, 63, 4, 0, 0]
+            )));
+            fixture.observe_inventory(&rebind(pickup_contents(3), i32::from(id))).unwrap();
+            assert_eq!(fixture.pickup_cursor(), PLANKS);
+            fixture.observe_close(i32::from(id));
+            assert_eq!(fixture.bound_container_id(), None);
+            assert_eq!(fixture.status(), FixtureCraftStatus::Closed);
+            assert_eq!(fixture.observe_aimed_open(&decoded), Ok(false));
+        }
+
+        let invalid = open(101);
+        assert_eq!(new().observe_aimed_open(&decode_open_screen(&invalid).unwrap()),
+            Err(FixtureCraftError::UnexpectedScreen));
+        let body = open(100);
+        let decoded = decode_open_screen(&body).unwrap();
+        let mut unsolicited = new();
+        assert_eq!(unsolicited.observe_open(&decoded), Err(FixtureCraftError::UnexpectedScreen));
+        assert_eq!(unsolicited.bound_container_id(), None);
+
+        for foreign in 0..4 {
+            let mut fixture = new();
+            fixture.observe_aimed_open(&decoded).unwrap();
+            fixture.observe_inventory(&rebind(contents(1, false), 100)).unwrap();
+            fixture.prepare_fill().unwrap();
+            match foreign {
+                0 => assert_eq!(fixture.observe_inventory(&contents(2, true)), Err(FixtureCraftError::ForeignContainer(2))),
+                1 => fixture.observe_ghost(2),
+                2 => fixture.observe_close(2),
+                3 => assert_eq!(fixture.observe_open(&decoded), Err(FixtureCraftError::UnexpectedScreen)),
+                _ => unreachable!(),
+            }
+            assert_eq!(fixture.bound_container_id(), None);
+            assert_eq!(fixture.status(), FixtureCraftStatus::NotConfirmed);
+            assert_eq!(fixture.output(), None);
+            assert_eq!(fixture.pickup_cursor(), None);
+            assert_eq!(fixture.observe_aimed_open(&decoded), Ok(false));
+        }
+        let mut legacy = FixtureCraft::default();
+        legacy.arm(FixtureCraftAuthorization::LoopbackOakPlanksWithPickup).unwrap();
+        assert_eq!(legacy.observe_open(&decoded), Err(FixtureCraftError::UnexpectedScreen));
+        assert_eq!(legacy.bound_container_id(), None);
+    }
+
+    #[test]
     fn exact_fixture_wire_then_only_authoritative_full_output() {
         let mut fixture = FixtureCraft::default();
         let open = decode_open_screen(OPEN).unwrap();
