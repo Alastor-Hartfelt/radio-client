@@ -745,6 +745,21 @@ impl ReadonlyInventory {
                 menu.slots.len() == PLAYER_MENU_SLOTS && menu.slots.iter().all(Option::is_none))
     }
 
+    /// Current exact stock one-stone hand for the separately armed sandbox.
+    /// The wire bytes are canonical 26.2: count 1, stone ID 1, no patch.
+    pub(crate) fn sandbox_creative_stone(&self) -> bool {
+        let Some((0, Some(stone), true)) = self.authoritative_selected_slot() else {
+            return false;
+        };
+        stone.wire.as_ref() == [1, 1, 0, 0]
+            && self.snapshot.as_ref().is_some_and(|menu| {
+                menu.slots.len() == PLAYER_MENU_SLOTS
+                    && menu.slots.iter().enumerate().all(|(index, stack)| {
+                        stack.is_some() == (index == PLAYER_MENU_HOTBAR_START)
+                    })
+            })
+    }
+
     fn authoritative_selected_slot(&self) -> Option<(u8, Option<&StoredStack>, bool)> {
         if !self.hand_snapshot_current || !self.hand_selection_current {
             return None;
