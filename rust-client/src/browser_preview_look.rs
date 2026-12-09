@@ -1,12 +1,47 @@
-//! Read-only touch look for the fixed Local Preview canvas. No network handles
+//! Read-only drag look for the fixed Local Preview canvas. No network handles
 //! or movement/action hooks live in these event listeners.
 
 use std::{cell::RefCell, rc::Rc};
 
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
-use web_sys::{Event, EventTarget, HtmlCanvasElement, PointerEvent};
+use web_sys::{Document, Event, EventTarget, HtmlCanvasElement, MouseEvent, PointerEvent};
 
 const MAX_DELTA: f64 = 96.0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PreviewLookKind {
+    Touch,
+    Mouse,
+}
+
+impl PreviewLookKind {
+    fn accepts(self, event: &PointerEvent) -> bool {
+        event.is_trusted()
+            && match self {
+                Self::Touch => event.pointer_type() == "touch",
+                Self::Mouse => event.pointer_type() == "mouse" && event.is_primary(),
+            }
+    }
+
+    fn uses_capture(self) -> bool {
+        self == Self::Touch
+    }
+
+    pub(crate) fn diagnostics(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Touch => ("data-touch-look-enabled", "data-touch-look-active"),
+            Self::Mouse => ("data-mouse-look-enabled", "data-mouse-look-active"),
+        }
+    }
+}
+
+fn focused_mouse(document: &Document, canvas: &HtmlCanvasElement) -> bool {
+    !document.hidden()
+        && document.has_focus().unwrap_or(false)
+        && document
+            .active_element()
+            .is_some_and(|active| active.is_same_node(Some(canvas.as_ref())))
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Contact {
@@ -17,6 +52,7 @@ struct Contact {
 #[derive(Debug, Default)]
 struct LookInput {
     enabled: bool,
+    retired: bool,
     contact: Option<Contact>,
     delta: [f64; 2],
 }
@@ -112,11 +148,15 @@ impl Drop for Listener {
 pub(crate) struct PreviewLook {
     state: Rc<RefCell<LookInput>>,
     canvas: HtmlCanvasElement,
+    kind: PreviewLookKind,
     listeners: Vec<Listener>,
 }
 
 impl PreviewLook {
-    pub(crate) fn mount(canvas: &HtmlCanvasElement) -> Result<Self, JsValue> {
+    pub(crate) fn mount(
+        canvas: &HtmlCanvasElement,
+        kind: PreviewLookKind,
+    ) -> Result<Self, JsValue> {
         let document = canvas
             .owner_document()
             .ok_or_else(|| JsValue::from_str("preview look requires a document"))?;
@@ -126,16 +166,28 @@ impl PreviewLook {
         let mut this = Self {
             state: Rc::new(RefCell::new(LookInput::default())),
             canvas: canvas.clone(),
+            kind,
             listeners: Vec::new(),
         };
 
         let state = this.state.clone();
         let target = canvas.clone();
+        let focus = document.clone();
         this.listeners.push(Listener::install(
             canvas.as_ref(),
             "pointerdown",
             move |event: PointerEvent| {
-                if !event.is_trusted() || event.pointer_type() != "touch" {
+                if !kind.accepts(&event) {
+                    return;
+                }
+                if kind == PreviewLookKind::Mouse
+                    && (!focused_mouse(&focus, &target)
+                        || event.alt_key()
+                        || event.ctrl_key()
+                        || event.meta_key()
+                        || event.shift_key())
+                {
+                    clear_capture(&state, &target, false);
                     return;
                 }
                 let id = event.pointer_id();
@@ -154,32 +206,39 @@ impl PreviewLook {
                 if occupied {
                     return;
                 }
-                if target.set_pointer_capture(id).is_err() {
+                if kind.uses_capture() && target.set_pointer_capture(id).is_err() {
                     clear_capture(&state, &target, false);
                     return;
                 }
                 state
                     .borrow_mut()
                     .begin(id, [event.client_x(), event.client_y()]);
-                event.prevent_default();
+                // Keep compatibility mouse up/down events for button chords;
+                // only touch needs to suppress native panning and capture.
+                if kind.uses_capture() {
+                    event.prevent_default();
+                }
                 event.stop_propagation();
             },
         )?);
 
         let state = this.state.clone();
         let target = canvas.clone();
+        let focus = document.clone();
         this.listeners.push(Listener::install(
             canvas.as_ref(),
             "pointermove",
             move |event: PointerEvent| {
                 let id = event.pointer_id();
-                if !event.is_trusted()
-                    || event.pointer_type() != "touch"
-                    || !state.borrow().contains(id)
-                {
+                if !kind.accepts(&event) || !state.borrow().contains(id) {
                     return;
                 }
-                if event.buttons() != 1 || !target.has_pointer_capture(id) {
+                let still_owned = if kind.uses_capture() {
+                    target.has_pointer_capture(id)
+                } else {
+                    focused_mouse(&focus, &target)
+                };
+                if event.buttons() != 1 || !still_owned {
                     clear_capture(&state, &target, false);
                     return;
                 }
@@ -198,15 +257,17 @@ impl PreviewLook {
             "pointerup",
             move |event: PointerEvent| {
                 let id = event.pointer_id();
-                if !event.is_trusted()
-                    || event.pointer_type() != "touch"
-                    || !state.borrow().contains(id)
-                {
+                if !kind.accepts(&event) || !state.borrow().contains(id) {
                     return;
                 }
-                if event.button() == 0 && event.buttons() == 0 && target.has_pointer_capture(id) {
+                if event.button() == 0
+                    && event.buttons() == 0
+                    && (!kind.uses_capture() || target.has_pointer_capture(id))
+                {
                     state.borrow_mut().release(id);
-                    let _ = target.release_pointer_capture(id);
+                    if kind.uses_capture() {
+                        let _ = target.release_pointer_capture(id);
+                    }
                 } else {
                     clear_capture(&state, &target, false);
                 }
@@ -222,14 +283,43 @@ impl PreviewLook {
                 canvas.as_ref(),
                 name,
                 move |event: PointerEvent| {
-                    if event.is_trusted()
-                        && event.pointer_type() == "touch"
-                        && state.borrow().contains(event.pointer_id())
-                    {
+                    if kind.accepts(&event) && state.borrow().contains(event.pointer_id()) {
                         clear_capture(&state, &target, false);
                     }
                 },
             )?);
+        }
+
+        if kind == PreviewLookKind::Mouse {
+            let state = this.state.clone();
+            let target = canvas.clone();
+            this.listeners.push(Listener::install(
+                canvas.as_ref(),
+                "pointerleave",
+                move |event: PointerEvent| {
+                    if kind.accepts(&event) && state.borrow().contains(event.pointer_id()) {
+                        clear_capture(&state, &target, false);
+                    }
+                },
+            )?);
+            // In a button chord, primary mouseup can precede the final
+            // pointerup. Retire now, without waiting for another move.
+            for name in ["mousedown", "mouseup"] {
+                let state = this.state.clone();
+                let target = canvas.clone();
+                this.listeners.push(Listener::install(
+                    canvas.as_ref(),
+                    name,
+                    move |event: MouseEvent| {
+                        if event.is_trusted()
+                            && event.buttons() != 1
+                            && state.borrow().contact.is_some()
+                        {
+                            clear_capture(&state, &target, false);
+                        }
+                    },
+                )?);
+            }
         }
 
         for (target, name) in [
@@ -261,12 +351,26 @@ impl PreviewLook {
         Ok(this)
     }
 
-    pub(crate) fn set_enabled(&self, enabled: bool) {
-        if enabled {
+    pub(crate) fn set_enabled(&self, enabled: bool) -> bool {
+        if enabled && !self.state.borrow().retired {
             self.state.borrow_mut().enabled = true;
+            true
         } else {
             clear_capture(&self.state, &self.canvas, true);
+            false
         }
+    }
+
+    pub(crate) fn retire(&self) {
+        self.state.borrow_mut().retired = true;
+        clear_capture(&self.state, &self.canvas, true);
+        let (enabled, active) = self.kind.diagnostics();
+        let _ = self.canvas.set_attribute(enabled, "false");
+        let _ = self.canvas.set_attribute(active, "false");
+    }
+
+    pub(crate) fn kind(&self) -> PreviewLookKind {
+        self.kind
     }
 
     pub(crate) fn is_active(&self) -> bool {

@@ -11,6 +11,7 @@ use crate::{
         OAK_DOOR_LOWER_OPEN, OAK_DOOR_UPPER_OPEN,
     },
     browser_craft::CraftPanel,
+    browser_preview_look::{PreviewLook, PreviewLookKind},
     browser_readonly_inventory::ReadonlyInventoryPanel,
     browser_system_chat::SystemChatPanel,
     browser_touch::{TouchControls, TouchInput},
@@ -804,6 +805,7 @@ impl Drop for DiagnosticNodes {
 struct FixtureResources {
     canvas: HtmlCanvasElement,
     controls: Rc<RefCell<Controls>>,
+    mouse_look: Option<Rc<PreviewLook>>,
     audio: Option<(Element, Rc<RefCell<PreviewAudio>>)>,
     system_chat: Option<Rc<RefCell<SystemChatPanel>>>,
     craft_pickup: Option<Rc<CraftPanel>>,
@@ -926,6 +928,17 @@ impl LiveFixtureHandle {
         }
     }
 
+    pub(crate) fn retire_preview_mouse_look(&self) {
+        let look = FRAME.with(|slot| {
+            let slot = slot.borrow();
+            let frame = slot.as_ref().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            frame.fixture.as_ref()?.mouse_look.clone()
+        });
+        if let Some(look) = look {
+            look.retire();
+        }
+    }
+
     pub(crate) fn stop(&self) {
         retire_fixture(&self.0);
     }
@@ -981,6 +994,9 @@ fn retire_fixture(owner: &Rc<()>) {
     let _ = fixture.canvas.remove_attribute("data-preview-stance");
     if fixture.canvas.has_attribute("data-touch-active") {
         let _ = fixture.canvas.set_attribute("data-touch-active", "false");
+    }
+    if let Some(look) = fixture.mouse_look {
+        look.retire();
     }
     if let Some((button, sink)) = fixture.audio {
         let _ = sink.borrow_mut().disable();
@@ -1077,7 +1093,7 @@ enum TerrainPreview {
         creative_break_fixture: bool,
         creative_place_fixture: bool,
         readonly_direct_observer: bool,
-        readonly_preview_touch: bool,
+        preview_look_kind: Option<PreviewLookKind>,
         scoped_survival_hotbar: bool,
         scoped_survival_stone: bool,
         initial_compiled_scene: (u64, SceneRevisions),
@@ -1424,7 +1440,7 @@ pub(crate) fn start_live_fixture(
     creative_break_fixture: bool,
     creative_place_fixture: bool,
     readonly_direct_observer: bool,
-    readonly_preview_touch: bool,
+    preview_look_kind: Option<PreviewLookKind>,
     scoped_survival_hotbar: bool,
     scoped_survival_stone: bool,
 ) -> Result<LiveFixtureHandle, JsValue> {
@@ -1480,7 +1496,7 @@ pub(crate) fn start_live_fixture(
                 creative_break_fixture,
                 creative_place_fixture,
                 readonly_direct_observer,
-                readonly_preview_touch,
+                preview_look_kind,
                 scoped_survival_hotbar,
                 scoped_survival_stone,
                 initial_compiled_scene,
@@ -1598,15 +1614,18 @@ fn start(
         matches!(&p.source, TerrainPreview::Live { creative_place_fixture: true, .. }));
     let readonly_direct_observer = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { readonly_direct_observer: true, .. }));
-    let readonly_preview_touch = preview.as_ref().is_some_and(|p|
-        matches!(&p.source, TerrainPreview::Live { readonly_preview_touch: true, .. }));
+    let preview_look_kind = preview.as_ref().and_then(|p| match &p.source {
+        TerrainPreview::Live { preview_look_kind, .. } => *preview_look_kind,
+        _ => None,
+    });
+    let readonly_preview_touch = preview_look_kind == Some(PreviewLookKind::Touch);
     let scoped_survival_hotbar = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { scoped_survival_hotbar: true, .. }));
     let scoped_survival_stone = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { scoped_survival_stone: true, .. }));
     if (scoped_survival_stone && (!mining_enabled || readonly_direct_observer || creative_break_fixture))
-        || ((readonly_preview_touch || scoped_survival_hotbar) && !readonly_direct_observer)
-        || (readonly_preview_touch && scoped_survival_hotbar) || (creative_place_fixture && !creative_break_fixture)
+        || ((preview_look_kind.is_some() || scoped_survival_hotbar) && !readonly_direct_observer)
+        || (preview_look_kind.is_some() && scoped_survival_hotbar) || (creative_place_fixture && !creative_break_fixture)
         || (readonly_direct_observer && (touch_enabled || intent_enabled || mining_enabled
             || aimed_use_only || creative_break_fixture))
     {
@@ -1634,8 +1653,8 @@ fn start(
         None
     };
     let touch_input = touch_controls.as_ref().map(TouchControls::handle);
-    let preview_look = readonly_preview_touch
-        .then(|| crate::browser_preview_look::PreviewLook::mount(&canvas))
+    let preview_look = preview_look_kind
+        .map(|kind| PreviewLook::mount(&canvas, kind).map(Rc::new))
         .transpose()?;
     let mut live_mesh_cache = preview.as_mut().and_then(|p| p.mesh_cache.take());
     let mut terrain_mesh_builds = u64::from(live_mesh_cache.is_some());
@@ -1785,6 +1804,7 @@ fn start(
         combined_inventory: None,
         canvas: canvas.clone(),
         controls: Rc::clone(&controls),
+        mouse_look: preview_look.as_ref().filter(|look| look.kind() == PreviewLookKind::Mouse).cloned(),
         audio: audio.clone(),
     });
     let owner = live_owner.unwrap_or_else(|| Rc::new(()));
@@ -1920,13 +1940,14 @@ fn start(
             }
         }
         let observer_focused = readonly_direct_observer && fixture_canvas_active(&document, &canvas);
-        let touch_ready = if readonly_preview_touch {
+        let look_ready = if let Some(look) = &preview_look {
             let bounds = canvas.get_bounding_client_rect();
             let width = browser.inner_width().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
             let height = browser.inner_height().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
-            let touch_panel_visible = document.get_element_by_id("local-preview-touch")
-                .is_some_and(|panel| panel.client_width() > 0 && panel.client_height() > 0);
-            let visible = touch_panel_visible && canvas.client_width() >= 120 && canvas.client_height() >= 67
+            let controls_visible = look.kind() != PreviewLookKind::Touch
+                || document.get_element_by_id("local-preview-touch")
+                    .is_some_and(|panel| panel.client_width() > 0 && panel.client_height() > 0);
+            let visible = controls_visible && canvas.client_width() >= 120 && canvas.client_height() >= 67
                 && bounds.right() > 0.0 && bounds.bottom() > 0.0
                 && bounds.left() < width && bounds.top() < height;
             observer_focused && motion_ready && visible && matches!(&terrain,
@@ -1936,16 +1957,17 @@ fn start(
                         live.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == live.motion_epoch)
                 })
         } else {
-            true
+            false
         };
+        // Desktop look readiness never changes the existing trusted WASD gate.
+        let touch_ready = !readonly_preview_touch || look_ready;
         // A Local Preview drag is visual only. The existing trusted
         // directional-motion gate remains the sole optional wire path.
         let [look_dx, look_dy] = if let Some(look) = &preview_look {
-            look.set_enabled(touch_ready);
-            publish_changed(&canvas, "data-touch-look-enabled", &mut last_preview_look_enabled,
-                touch_ready, bool_attr);
-            publish_changed(&canvas, "data-touch-look-active", &mut last_preview_look_active,
-                look.is_active(), bool_attr);
+            let enabled_now = look.set_enabled(look_ready);
+            let (enabled, active) = look.kind().diagnostics();
+            publish_changed(&canvas, enabled, &mut last_preview_look_enabled, enabled_now, bool_attr);
+            publish_changed(&canvas, active, &mut last_preview_look_active, look.is_active(), bool_attr);
             look.take_delta()
         } else {
             [0.0, 0.0]
@@ -2807,6 +2829,8 @@ fn start(
             "data-touch-active",
             "data-touch-look-enabled",
             "data-touch-look-active",
+            "data-mouse-look-enabled",
+            "data-mouse-look-active",
             "data-selected",
             "data-residency-blocked",
             "data-grounded",
