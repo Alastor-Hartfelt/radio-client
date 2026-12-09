@@ -22,3 +22,6 @@ pub mod configuration;
 pub mod offline_session;
 
 pub mod framing;
+
+#[cfg(target_arch = "wasm32")]
+mod login_web;
