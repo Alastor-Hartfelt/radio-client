@@ -3664,6 +3664,32 @@ pub fn probe_eagler_local_craft_table() -> Result<Promise, JsValue> {
     )
 }
 
+thread_local! { static USED_SECURE_CRAFT: Cell<bool> = const { Cell::new(false) }; }
+
+/// Only the current trusted Join of the separately packaged owned test
+/// may arm the existing bounded one-recipe and pickup state machine.
+#[wasm_bindgen]
+pub fn probe_eagler_local_secure_craft(event: Option<Event>) -> Result<Promise, JsValue> {
+    let invalid = || JsValue::from_str("Secure crafting requires its exact HTTPS loopback page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    if Reflect::get(window.as_ref(), &JsValue::from_str("isSecureContext")).ok()
+        .and_then(|value| value.as_bool()) != Some(true) { return Err(invalid()); }
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href")).ok()
+        .and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let permit = crate::secure_profile::AdmittedSecureCraft::admit(&href).ok_or_else(invalid)?;
+    let document = window.document().ok_or_else(invalid)?;
+    if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document, event, "local-join")) {
+        return Err(JsValue::from_str("Secure crafting Join requires a trusted current click"));
+    }
+    if USED_SECURE_CRAFT.with(|used| used.replace(true)) {
+        return Err(JsValue::from_str("Secure crafting allows one Join per document"));
+    }
+    local_direct_live(&permit.endpoint(), permit.username(), DirectFixtureOptions {
+        secure_craft: Some(permit), ..Default::default()
+    })
+}
+
 /// Exercise one authoritative oak-door passage on the exact loopback page.
 #[wasm_bindgen]
 pub fn probe_eagler_local_door() -> Result<Promise, JsValue> {
@@ -4156,6 +4182,7 @@ struct DirectFixtureOptions {
     secure_profile: Option<crate::secure_profile::AdmittedSecureProfile>,
     sealed_profile_ticket: Option<SandboxTicket>,
     secure_passive_readbacks: bool,
+    secure_craft: Option<crate::secure_profile::AdmittedSecureCraft>,
     secure_survival: Option<(crate::secure_profile::AdmittedSecureSurvival, Object)>,
     secure_creative: Option<(crate::secure_profile::AdmittedSecureCreative, Object, SandboxTicket)>,
     secure_creative_page: bool,
@@ -4209,7 +4236,17 @@ fn local_direct_live_impl(
     observation: Option<(Object, i32)>,
     preview: Option<Object>,
 ) -> Result<Promise, JsValue> {
-    let (options, secure_profile) = if let Some((permit, owner, ticket)) = options.secure_creative {
+    let (options, secure_profile) = if let Some(permit) = options.secure_craft {
+        if url != permit.endpoint() || username != permit.username() || preview.is_some()
+            || observation.is_some() || options.secure_profile.is_some()
+            || options.secure_survival.is_some() || options.secure_creative.is_some()
+            || options.abort_signal.is_some() || options.gpu.is_some() {
+            return Err(JsValue::from_str("Secure crafting admission failed"));
+        }
+        // Do not inherit a caller's gameplay options or generic inventory.
+        (DirectFixtureOptions { craft_probe: true, craft_pickup_probe: true, craft_table_probe: true,
+            ..Default::default() }, false)
+    } else if let Some((permit, owner, ticket)) = options.secure_creative {
         if url != permit.endpoint() || username != permit.username() || preview.is_some()
             || observation.is_some() || options.secure_profile.is_some() || options.secure_survival.is_some() {
             return Err(JsValue::from_str("Secure local Creative admission failed"));
