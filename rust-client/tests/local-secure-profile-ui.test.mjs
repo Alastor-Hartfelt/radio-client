@@ -9,7 +9,8 @@ const exact = 'https://127.0.0.1:22000/local-secure-profile.html';
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture({href = exact, secure = true, holdWarm = false} = {}) {
-  const ids = ['local-join', 'local-leave', 'local-session-status', 'game', 'status', 'local-secure-region'];
+  const ids = ['local-join', 'local-leave', 'local-session-status', 'game', 'status', 'local-secure-region',
+    'local-secure-profile-touch', 'local-secure-profile-touch-hint'];
   const observers = new Set(), sessions = [];
   let imports = 0, releaseWarm, focus;
   const body = {};
@@ -17,8 +18,14 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
   const warm = holdWarm ? new Promise(resolve => { releaseWarm = resolve; }) : Promise.resolve();
   const nodes = Object.fromEntries(ids.map(id => {
     let handler;
+    const attrs = new Map();
+    if (id === 'game') attrs.set('aria-describedby', 'local-secure-profile-keys');
     const button = {
-      dataset: {}, disabled: true, textContent: '',
+      dataset: {}, disabled: true, textContent: '', hidden: id.startsWith('local-secure-'),
+      children: [],
+      get firstElementChild() { return this.children[0] ?? null; },
+      getAttribute(name) { return attrs.get(name) ?? null; },
+      setAttribute(name, value) { attrs.set(name, value); },
       focus: () => { focus = button; },
       addEventListener(type, callback) { assert.equal(type, 'click'); handler = callback; },
       click(isTrusted) {
@@ -29,7 +36,8 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
     };
     return [id, button];
   }));
-  const [join, leave, status, canvas, renderer, region] = ids.map(id => nodes[id]);
+  const [join, leave, status, canvas, renderer, region, touch, touchHint] = ids.map(id => nodes[id]);
+  const notify = () => { for (const observer of observers) observer.callback(); };
   vm.runInNewContext(source, {
     location: {href}, isSecureContext: secure,
     document: {body, get activeElement() { return focus; }, getElementById: id => nodes[id]},
@@ -53,16 +61,28 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
       }};
     },
   });
-  return {join, leave, status, canvas, region, sessions, releaseWarm, get imports() { return imports; },
-    frame({owned = true, rendererKind = 'webgl2', vertices = '36', chunk} = {}) {
+  return {join, leave, status, canvas, region, touch, touchHint, sessions, releaseWarm, get imports() { return imports; },
+    frame({owned = true, rendererKind = 'webgl2', frameActive = true, vertices = '36', chunk} = {}) {
       Object.assign(renderer.dataset, {state: 'ready', renderer: rendererKind});
-      Object.assign(canvas.dataset, {fixtureRenderActive: 'true', vertices});
+      Object.assign(canvas.dataset, {fixtureRenderActive: String(frameActive), vertices});
       if (owned) canvas.dataset.secureProfileReady = 'true';
       else delete canvas.dataset.secureProfileReady;
       if (chunk !== undefined) canvas.dataset.secureProfileChunk = chunk;
       else delete canvas.dataset.secureProfileChunk;
-      for (const observer of observers) observer.callback();
+      notify();
     },
+    mount({mode = 'secure-readonly-profile', state = 'enabled', id = 'fixture-touch-controls',
+      actions = ['forward','back','left','right'], duplicates = false, malformedId = false} = {}) {
+      const buttons = actions.map(action => ({dataset:{action}, id:'fixture-touch-' + action}));
+      if (malformedId) buttons[0].id = 'not-owned';
+      const panel = {id, dataset:{mode,state}, querySelectorAll(selector) {
+        assert.equal(selector, 'button');
+        return buttons;
+      }};
+      touch.children = duplicates ? [panel, {...panel}] : [panel];
+      notify();
+    },
+    unmount() { touch.children = []; notify(); },
   };
 }
 
@@ -157,4 +177,91 @@ test('only labels a bounded renderer-owned chunk and clears it on lost readiness
   await tick();
   assert.equal(app.region.hidden, true);
   assert.equal(app.region.textContent, '');
+});
+
+
+test('secure touch instructions require current ownership and exactly four mounted readonly directions', async () => {
+  const app = fixture();
+  const keyboard = 'local-secure-profile-keys';
+  const expectTouch = shown => {
+    assert.equal(app.touch.hidden, !shown);
+    assert.equal(app.touchHint.hidden, !shown);
+    assert.equal(app.canvas.getAttribute('aria-describedby'),
+      shown ? keyboard + ' local-secure-profile-touch-hint' : keyboard);
+  };
+  app.mount();
+  expectTouch(false);
+  await tick();
+  app.join.click(false);
+  expectTouch(false);
+  app.join.click(true);
+  assert.equal(app.status.dataset.state, 'connecting');
+  for (const nonowned of [{owned:false}, {rendererKind:'webgpu'}, {frameActive:false}, {vertices:'0'}]) {
+    app.frame(nonowned);
+    expectTouch(false);
+  }
+  app.frame(); // Current ready frame can arrive with its panel already mounted.
+  expectTouch(true);
+  for (const malformed of [
+    {mode:'readonly-preview'}, {id:'not-current-mount'}, {duplicates:true},
+    {actions:['forward','back','left']}, {actions:['forward','back','left','left']},
+    {actions:['forward','back','left','right','jump']}, {state:'disconnected'},
+    {malformedId:true},
+  ]) {
+    app.mount(malformed);
+    expectTouch(false);
+  }
+  app.mount(); // A late native mount updates an already active lifetime.
+  expectTouch(true);
+  app.unmount();
+  expectTouch(false);
+  app.mount();
+  expectTouch(true);
+  app.frame({owned:false});
+  expectTouch(false);
+  app.frame();
+  expectTouch(true);
+  app.leave.click(false);
+  expectTouch(true);
+  app.leave.click(true);
+  expectTouch(false);
+  app.mount();
+  app.frame();
+  expectTouch(false);
+  app.sessions[0].resolve('Direct local secure profile left');
+  await tick();
+  expectTouch(false);
+});
+
+test('touch availability retires on unexpected session failure', async () => {
+  const app = fixture();
+  await tick();
+  app.join.click(true);
+  app.frame();
+  app.mount();
+  assert.equal(app.touch.hidden, false);
+  app.sessions[0].reject(Error('fixture ended'));
+  await tick();
+  assert.equal(app.status.dataset.state, 'error');
+  assert.equal(app.touch.hidden, true);
+  assert.equal(app.touchHint.hidden, true);
+  app.frame();
+  app.mount();
+  assert.equal(app.touch.hidden, true);
+});
+
+test('package markup and external style keep the secure touch surface distinct from desktop', () => {
+  const html = readFileSync(new URL('../local-secure-profile.html', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../local-creative-roundtrip.css', import.meta.url), 'utf8');
+  assert.match(html, /<canvas[^>]+data-secure-profile-canvas[^>]+aria-describedby="local-secure-profile-keys"/);
+  assert.match(html, /<div id="local-secure-profile-touch" hidden><\/div>/);
+  assert.match(html, /id="local-secure-profile-touch-hint" class="detail" hidden/);
+  assert.match(html, /WASD or the arrow keys/);
+  assert.match(html, /<link rel="stylesheet" href="\.\/local-creative-roundtrip\.css">/);
+  assert.doesNotMatch(html, /<style(?:\s|>)|\sstyle=/);
+  const secure = css.slice(css.indexOf('/* The secure read-only'));
+  assert.match(secure, /min-inline-size:44px; min-block-size:44px/);
+  assert.match(secure, /\[data-held="true"\][\s\S]*?:focus-visible/);
+  assert.match(secure, /#game\[data-secure-profile-canvas\]\[data-fixture-render-active="true"\]\[data-secure-profile-ready="true"\]\[data-touch-look-enabled="true"\]\s*\{\s*touch-action:none/);
+  assert.doesNotMatch(secure, /data-action="jump"/);
 });
