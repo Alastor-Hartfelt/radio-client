@@ -8,6 +8,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 const HOST = '127.0.0.1';
 const PAGE = '/local-sandbox.html';
 const ROUTE = '/local-direct-sandbox';
+const REJOIN = '/local-sandbox-rejoin';
 const FRAME_LIMIT = (2 ** 21) - 1;
 const BYTE_LIMIT = 32 * 1024 * 1024;
 const QUEUE_LIMIT = 2 * 1024 * 1024;
@@ -15,7 +16,8 @@ const MAX_MESSAGES = 8192;
 const OPEN_TIMEOUT_MS = 3000;
 const SESSION_TIMEOUT_MS = 350_000; // Absolute relay backstop; Wasm owns 15s setup and 340s total.
 const CLOSE_GRACE_MS = 500;
-const MAX_SESSIONS = 1;
+const MAX_SESSIONS = 2;
+const REJOIN_COOLDOWN_MS = 1000;
 const ASSETS = new Map([
   [PAGE, ['text/html; charset=utf-8', 128 * 1024]],
   ['/local-creative-roundtrip.css', ['text/css; charset=utf-8', 128 * 1024]],
@@ -60,50 +62,60 @@ function bindSession(browser, onRetired) {
   });
   let total = 0, messages = 0;
   let ending = false, retired = false;
+  let browserClosed = false, proxyClosed = false, forced = false, faulted = false;
+  let browserLeaveAt;
   let preOpen = [], preOpenBytes = 0;
   let closeTimer;
-  const deadline = setTimeout(() => finish(browser, 1011), SESSION_TIMEOUT_MS);
+  const deadline = setTimeout(() => finish(1011, 1001), SESSION_TIMEOUT_MS);
   function retire() {
-    if (retired) return;
+    if (retired || !browserClosed || !proxyClosed) return;
     retired = true;
     clearTimeout(closeTimer);
-    onRetired();
+    const allowed = Number.isFinite(browserLeaveAt) && !forced && !faulted;
+    onRetired(allowed ? browserLeaveAt + REJOIN_COOLDOWN_MS : null);
   }
   function closeEndpoint(endpoint, code) {
     if (endpoint.readyState === WebSocket.OPEN) endpoint.close(code);
     else if (endpoint.readyState === WebSocket.CONNECTING) endpoint.terminate();
   }
-  function finish(reportTo, code) {
+  function finish(browserCode, proxyCode) {
     if (ending) return;
     ending = true;
     clearTimeout(deadline);
     preOpen = [];
     preOpenBytes = 0;
-    closeEndpoint(reportTo === browser ? browser : proxy, code);
-    closeEndpoint(reportTo === browser ? proxy : browser, 1001);
     closeTimer = setTimeout(() => {
-      if (browser.readyState !== WebSocket.CLOSED) browser.terminate();
-      if (proxy.readyState !== WebSocket.CLOSED) proxy.terminate();
+      // Force is a failure, never a permission to create a second socket.
+      if (!browserClosed || !proxyClosed) forced = true;
+      if (!browserClosed && browser.readyState !== WebSocket.CLOSED) browser.terminate();
+      if (!proxyClosed && proxy.readyState !== WebSocket.CLOSED) proxy.terminate();
       retire();
     }, CLOSE_GRACE_MS);
+    closeEndpoint(browser, browserCode);
+    closeEndpoint(proxy, proxyCode);
   }
   function forward(target, bytes) {
     if (target.readyState !== WebSocket.OPEN || target.bufferedAmount + bytes.length > QUEUE_LIMIT) {
-      finish(browser, 1011);
+      finish(1011, 1001);
       return;
     }
-    target.send(bytes, { binary: true }, error => { if (error) finish(browser, 1011); });
+    target.send(bytes, { binary: true }, error => {
+      if (error) {
+        faulted = true;
+        finish(1011, 1001);
+      }
+    });
   }
   function message(target, bytes, binary) {
     if (ending) return;
     if (!binary || !Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > FRAME_LIMIT
         || ++messages > MAX_MESSAGES || (total += bytes.length) > BYTE_LIMIT) {
-      finish(browser, 1011);
+      finish(1011, 1001);
       return;
     }
     if (target === proxy && proxy.readyState === WebSocket.CONNECTING) {
       if (preOpen.length >= 8 || preOpenBytes + bytes.length > 64 * 1024) {
-        finish(browser, 1011);
+        finish(1011, 1001);
         return;
       }
       preOpen.push(bytes);
@@ -124,16 +136,36 @@ function bindSession(browser, onRetired) {
       forward(proxy, bytes);
     }
   });
-  for (const [end, other] of [[browser, proxy], [proxy, browser]]) {
-    end.on('error', () => finish(browser, 1011));
-    end.on('close', code => {
-      // Only an actual upstream 1000 close frame permits apparent success.
-      // Never forward an upstream reason or a successful code after errors.
-      if (!ending) finish(other, end === proxy && code !== 1000 ? 1011 : code === 1000 ? 1000 : 1001);
-      if (end.readyState === WebSocket.CLOSED && other.readyState === WebSocket.CLOSED) retire();
+  for (const end of [browser, proxy]) {
+    end.on('error', () => {
+      faulted = true;
+      finish(1011, 1001);
     });
   }
-  return () => finish(browser, 1001);
+  browser.addEventListener('close', event => {
+    browserClosed = true;
+    if (!ending && !faulted && event.code === 1000 && event.wasClean && proxy.readyState === WebSocket.OPEN) {
+      // This proves only the browser-to-adapter handshake. The upstream code
+      // is not reported as normal merely because its socket later retires.
+      browserLeaveAt = performance.now();
+      finish(1001, 1000);
+    } else if (!ending) {
+      finish(1011, 1001);
+    }
+    retire();
+  });
+  proxy.on('close', code => {
+    proxyClosed = true;
+    // The pinned proxy may retire after browser Leave without a close frame
+    // (1006 is then local ws observation). Peer-first and other failure
+    // codes never qualify, nor does a closure forced by our deadline.
+    if (!Number.isFinite(browserLeaveAt) || (code !== 1000 && code !== 1006)) {
+      faulted = true;
+    }
+    if (!ending) finish(1011, 1001);
+    retire();
+  });
+  return () => finish(1001, 1001);
 }
 
 async function serve(args) {
@@ -141,6 +173,9 @@ async function serve(args) {
   const assets = await loadAssets();
   const relay = new WebSocketServer({ noServer: true, maxPayload: FRAME_LIMIT, perMessageDeflate: false });
   let host, origin, active, count = 0, shuttingDown = false;
+  let firstRejoinAt = null;
+  const canRejoin = () => count === 1 && !active && !shuttingDown
+    && firstRejoinAt !== null && performance.now() >= firstRejoinAt;
   const admissible = req => !!host && req.socket.remoteAddress === HOST && req.headers.host === host
     && req.headers.authorization === undefined && req.headers['proxy-authorization'] === undefined
     && req.headers.cookie === undefined;
@@ -151,19 +186,29 @@ async function serve(args) {
       res.writeHead(403, { ...constantHeaders, Connection: 'close' }).end();
       return;
     }
+    if (req.url === REJOIN) {
+      if (req.headers['sec-fetch-site'] !== 'same-origin' || req.headers['sec-fetch-mode'] !== 'same-origin'
+          || req.headers.referer !== origin + PAGE) {
+        res.writeHead(403, { ...constantHeaders, Connection: 'close' }).end();
+        return;
+      }
+      const pending = !shuttingDown && count === 1 && (active || firstRejoinAt !== null);
+      res.writeHead(canRejoin() ? 204 : pending ? 425 : 409, constantHeaders).end();
+      return;
+    }
     const asset = assets.get(req.url);
     if (!asset) {
       res.writeHead(404, constantHeaders).end();
       return;
     }
-    const csp = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src ${origin}/pkg/radio_rust_web_bg.wasm ws://${host}${ROUTE}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+    const csp = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src ${origin}/pkg/radio_rust_web_bg.wasm ${origin}${REJOIN} ws://${host}${ROUTE}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
     res.writeHead(200, { ...constantHeaders, 'Content-Type': asset[0], 'Content-Security-Policy': csp }).end(asset[1]);
   });
   app.maxConnections = 16;
   app.on('connect', (_req, socket) => socket.destroy());
   app.on('clientError', (_error, socket) => socket.destroy());
   app.on('upgrade', (req, socket, head) => {
-    if (shuttingDown || active || count >= MAX_SESSIONS || !admissible(req)
+    if (shuttingDown || active || count >= MAX_SESSIONS || (count === 1 && !canRejoin()) || !admissible(req)
         || req.method !== 'GET' || req.url !== ROUTE || req.headers.origin !== origin
         || req.headers['sec-websocket-protocol'] !== undefined) {
       socket.destroy();
@@ -172,7 +217,10 @@ async function serve(args) {
     relay.handleUpgrade(req, socket, head, downstream => {
       ++count;
       try {
-        active = bindSession(downstream, () => { active = null; });
+        active = bindSession(downstream, rejoinAt => {
+          if (count === 1) firstRejoinAt = rejoinAt;
+          active = null;
+        });
       } catch {
         downstream.on('error', () => {});
         downstream.close(1011);
