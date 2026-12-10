@@ -431,3 +431,12 @@ contract](docs/legacy-hud-settings.md).
 The opt-in local profile picker now starts with no choice and admits
 one explicitly selected, owned 26.2 test profile. It does not accept
 arbitrary servers or credentials.
+
+In the standalone preview, Mods (or focused Right Shift) opens the
+small FPS settings draft. Apply lasts for this page session; Cancel
+and Escape leave the imported preference unchanged.
+
+The separate secure local Survival experiment verified two trusted Dirt
+breaks over one local TLS 1.3 WSS session with the stock 26.2 fixture.
+It stays confined to its disposable loopback world and is not included
+in the four-file offline static preview.

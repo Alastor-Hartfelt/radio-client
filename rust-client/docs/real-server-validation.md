@@ -1333,3 +1333,25 @@ pixels changed with the terrain. Optional gameplay writes remained zero.
 A trusted Leave closed the browser socket and the native actor was
 independently evicted. This is not arbitrary-server selection, account
 authentication, physical-device testing, or normal upstream closure.
+
+### TLS-only writable Survival experiment
+
+The separate opt-in `local-secure-survival.html` page reuses the confined
+Survival sandbox controls. The Rust binder admits only the exact numeric
+loopback HTTPS page and derives the matching WSS path. It requires the
+original trusted Join and retains the existing trusted Leave, bounded
+session, empty-hand and two-disposable-target limits. Neither the read-only
+secure route, the picker, nor the offline artifact can enter this scope.
+
+The packaged browser suite exercises real Chromium through local TLS 1.3
+with a stock-format synthetic peer, including completed hold and early
+release. A separate no-egress native interoperability run used the pinned
+EaglerX/Velocity/Minestom 26.2 fixture. On a single local WSS session,
+trusted input moved and aimed between two bare-hand Dirt breaks. Native
+START/FINISH receipts preceded authoritative block changes; real rendered
+pixels changed independently. The server checked the world census and
+matched signed liveness before and after the actions. Trusted browser
+Leave closed the browser socket with code 1000; native actor retirement
+was proved separately. This does not establish an upstream normal close,
+account authentication, reconnecting via this TLS sandbox, physical-device
+support, general writable gameplay or production readiness.
