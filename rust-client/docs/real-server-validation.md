@@ -1312,3 +1312,24 @@ heartbeats around the traversal, unchanged terrain and inventory, zero
 optional writes and actor eviction after browser-local clean Leave.
 No physical Android or Chromebook device or upstream normal close was
 verified by this run.
+
+### Explicit selection of one owned local profile
+
+A separate opt-in HTTPS picker starts with no selection. The sole test
+row is the owned no-auth 26.2 profile. Its browser binder receives only
+the original trusted Join event, validates the actual selection on that
+document, and derives the existing same-origin WSS route with the fixed
+test identity. No addresses, account credentials, settings writes, or
+automatic retry are accepted. The original secure fixture and the
+offline static page remain separate.
+
+Chromium verified that a scripted selection and an untrusted Join did
+not dial, then selected the owned row with a trusted keyboard action
+and separately joined. The browser opened exactly one pinned local
+TLS/WSS socket; the native 26.2 witness confirmed the same fixed test
+identity, two terrain columns, grounded movement into the second
+column, wall contact and return, and exact signed liveness. Real WebGL2
+pixels changed with the terrain. Optional gameplay writes remained zero.
+A trusted Leave closed the browser socket and the native actor was
+independently evicted. This is not arbitrary-server selection, account
+authentication, physical-device testing, or normal upstream closure.

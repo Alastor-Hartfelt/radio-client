@@ -423,3 +423,11 @@ On touch-capable coarse-pointer browsers, the owned secure profile adds
 four held directions and visual-only drag-to-look. Android-emulated
 Chromium verified touch movement, contact cancellation and a real late
 native column; physical-device play remains unverified.
+
+The standalone preview can read Radio's original FPS toggle and corner
+without rewriting the stored profile. See [the narrow legacy HUD
+contract](docs/legacy-hud-settings.md).
+
+The opt-in local profile picker now starts with no choice and admits
+one explicitly selected, owned 26.2 test profile. It does not accept
+arbitrary servers or credentials.
