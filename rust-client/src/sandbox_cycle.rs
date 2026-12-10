@@ -48,6 +48,11 @@ pub(crate) struct DocumentCycle {
 }
 
 impl DocumentCycle {
+    /// A read-only observation for the UI, never claims a socket owner.
+    pub(crate) fn rejoin_ready(&self, now_ms: u64) -> bool {
+        matches!(self.phase, Phase::Cooling { ready_at } if now_ms >= ready_at)
+            && self.clock.is_some_and(|seen| now_ms >= seen)
+    }
     pub(crate) fn join(&mut self, now_ms: u64) -> Result<Ticket, AdmissionError> {
         // An invalid or stale caller must not age or change the owner.
         let owner = match self.phase {
