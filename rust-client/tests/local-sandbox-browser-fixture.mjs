@@ -48,10 +48,16 @@ const relay=new WebSocketServer({noServer:true,maxPayload:4096,perMessageDeflate
 const server=createServer(async(req,res)=>{
   if(req.socket.remoteAddress!==host||req.method!=='GET'||req.headers.host!==new URL(origin).host)
     return res.writeHead(403).end();
+  if(req.url==='/local-sandbox-rejoin'){
+    // This one-session peer models only readiness after its observed local close.
+    const allowed=req.headers.referer===origin+pagePath && req.headers['sec-fetch-site']==='same-origin';
+    return res.writeHead(allowed?(closedCode===1000?204:425):403).end();
+  }
   if(!assets.has(req.url))return res.writeHead(404).end();
   const connect=origin.replace('http:','ws:')+(req.url==='/local-preview.html'?'/local-direct-preview':route);
   const styles=req.url==='/local-preview.html'?"'unsafe-inline'":"'self'";
-  const csp=`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src ${styles}; connect-src ${origin}/pkg/radio_rust_web_bg.wasm ${connect}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+  const readiness=req.url===pagePath?' '+origin+'/local-sandbox-rejoin':'';
+  const csp=`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src ${styles}; connect-src ${origin}/pkg/radio_rust_web_bg.wasm ${connect}${readiness}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   try{
     const bytes=await readFile(resolve(root,'site'+req.url));
     res.writeHead(200,{'content-type':assets.get(req.url),'content-security-policy':csp}).end(bytes);
@@ -146,7 +152,7 @@ try{
   const context=await browser.newContext({viewport:{width:1050,height:790},serviceWorkers:'block'});
   await context.route('**/*',request=>{
     const req=request.request(),u=new URL(req.url());
-    if(u.origin===origin&&req.method()==='GET'&&!u.search&&(assets.has(u.pathname)||u.pathname==='/favicon.ico'))
+    if(u.origin===origin&&req.method()==='GET'&&!u.search&&(assets.has(u.pathname)||u.pathname==='/favicon.ico'||u.pathname==='/local-sandbox-rejoin'))
       return request.continue();
     fault='out-of-scope browser request';return request.abort();
   });
@@ -266,7 +272,8 @@ try{
   await leave.dispatchEvent('click');await delay(100);
   assert.equal(closedCode,undefined);assert.equal(await status.getAttribute('data-state'),'active');
   await leave.click();
-  await until(async()=>closedCode===1000&&await status.getAttribute('data-state')==='closed','trusted normal browser-side Leave');
+  await until(async()=>closedCode===1000&&await status.getAttribute('data-state')==='cooldown','trusted browser-local Leave before readiness');
+  await until(async()=>await status.getAttribute('data-state')==='closed'&&await join.isEnabled(),'ready after independently closed local socket');
   assert.equal(connections,1);assert.equal(fault,undefined);
   console.log('Packaged Chromium Sandbox: bounded synthetic authority, two distinct edits, local-only Leave');
 }finally{
