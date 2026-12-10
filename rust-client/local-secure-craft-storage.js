@@ -7,7 +7,7 @@ const close = document.getElementById("local-close-crafting");
 const storageStatus = document.getElementById("local-store-status");
 
 function exactPage(href) {
-  const match = /^https:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/local-secure-craft-storage\.html$/.exec(href);
+  const match = /^https:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/local-secure-craft-(?:storage|recipes)\.html$/.exec(href);
   const port = Number(match?.[1]);
   return match !== null && port <= 65535 && port !== 443 && globalThis.isSecureContext === true;
 }

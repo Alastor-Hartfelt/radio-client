@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' wss://127.0.0.1:*; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>Radio Client | Secure Local Craft Storage</title>
+  <link rel="stylesheet" href="./local-secure-craft.css">
+  <script type="module" src="./local-secure-craft-storage.js"></script>
+</head>
+<body>
+  <header>
+    <p class="tag">Radio Client · Owned local test</p>
+    <h1>Secure Local Craft Storage</h1>
+    <p class="intro">Try one oak-plank recipe and store its confirmed output in the disposable 26.2 test world. This page cannot select a server or use a Minecraft account.</p>
+  </header>
+  <main id="local-secure-craft-shell" aria-label="Owned secure crafting test">
+    <button id="local-join" type="button" aria-controls="game" aria-describedby="local-session-status" disabled>Join owned crafting world</button>
+    <p id="local-session-status" role="status" aria-live="polite" aria-atomic="true" data-state="idle">Waiting for the local test controls.</p>
+    <p id="status" aria-hidden="true" hidden></p>
+    <canvas id="game" tabindex="0" aria-label="Disposable crafting test world" aria-describedby="local-controls">This crafting test requires WebGL2.</canvas>
+    <div id="local-secure-craft-touch" hidden></div>
+    <section aria-label="Confirmed craft storage">
+      <button id="local-store" type="button" aria-describedby="local-store-status" disabled>Store confirmed planks</button>
+      <button id="local-close-crafting" type="button" aria-describedby="local-store-status" disabled>Close crafting menu</button>
+      <p id="local-store-status" role="status" aria-live="polite" data-native-state="waiting" data-native-close="unavailable">Waiting for an authoritative pickup.</p>
+    </section>
+    <p id="local-controls">Focus the world, aim at the crafting table, then right-click or use the table button on a touch screen. Use the recipe controls only when the server opens the menu. Close this test tab to leave.</p>
+  </main>
+</body>
+</html>
