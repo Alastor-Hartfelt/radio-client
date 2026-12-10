@@ -9,6 +9,7 @@ use crate::{
     craft_storage::CraftStoragePlan,
     crafting_wire::{self, CraftingWireError, OpenScreen, CRAFTING_TABLE_MENU_ID},
     inventory_wire::{InventoryPacket, ItemStack, MAX_STACK_COUNT},
+    recipe_sync_wire::{OwnedOakAuthority, RecipeSyncError, RECIPE_BOOK_ADD_ID, RECIPE_BOOK_REMOVE_ID},
 };
 
 pub const FIXTURE_CRAFT_CONTAINER_ID: i32 = 2;
@@ -35,6 +36,8 @@ pub enum FixtureCraftAuthorization {
     /// Explicit permission for one more primary click into empty storage.
     AimedLoopbackOakPlanksWithStorage,
     AimedLoopbackOakPlanksWithStorageAndClose,
+    /// Separate mode. Requires a current server-advertised recipe display.
+    AimedLoopbackOakPlanksWithAdvertisedRecipe,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -94,6 +97,7 @@ pub struct CraftSnapshot {
 
 #[derive(Clone, Copy)]
 struct Request {
+    recipe_display_id: i32,
     revision: i32,
     stored_logs: u32,
 }
@@ -119,6 +123,7 @@ pub struct FixtureCraft {
     storage: Option<CraftStoragePlan>,
     close_allowed: bool,
     close_sent: bool,
+    advertised_recipe: Option<OwnedOakAuthority>,
 }
 
 impl FixtureCraft {
@@ -166,7 +171,10 @@ impl FixtureCraft {
             return Err(FixtureCraftError::AlreadyArmed);
         }
         self.pickup_enabled = authorization != FixtureCraftAuthorization::LoopbackOakPlanks;
-        self.close_allowed = authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorageAndClose;
+        let advertised = authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithAdvertisedRecipe;
+        self.advertised_recipe = advertised.then(OwnedOakAuthority::default);
+        self.close_allowed = advertised
+            || authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorageAndClose;
         self.storage_allowed = self.close_allowed
             || authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorage;
         self.aimed_menu = self.storage_allowed
@@ -408,6 +416,40 @@ impl FixtureCraft {
         };
     }
 
+    /// Before a fill, the choice follows the current discovery. After fill,
+    /// pickup refers to the single submitted request, even if the book changed.
+    pub(crate) fn choice_display_id(&self) -> Option<i32> {
+        if let Some(submitted) = self.submitted {
+            return Some(submitted.recipe_display_id);
+        }
+        match self.advertised_recipe {
+            Some(authority) => authority.active(),
+            None => Some(FIXTURE_RECIPE_DISPLAY_ID),
+        }
+    }
+
+    /// Consume already ordered Play notices. The future session adapter must
+    /// apply this on bundle commit, never on a half-open bundle.
+    pub(crate) fn observe_fixture_recipe_book(
+        &mut self,
+        id: i32,
+        body: &[u8],
+    ) -> Result<bool, RecipeSyncError> {
+        use FixtureCraftStatus::*;
+        if matches!(self.status, Disarmed | Closed | Disconnected | NotConfirmed) {
+            return Ok(false);
+        }
+        let Some(authority) = &mut self.advertised_recipe else {
+            return Ok(false);
+        };
+        match id {
+            RECIPE_BOOK_ADD_ID => authority.apply_add(body)?,
+            RECIPE_BOOK_REMOVE_ID => authority.apply_remove(body)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     /// One `useMaxItems=false` request including no pickup. No model writes
     /// change slots; even a send failure spends this authorization.
     pub fn prepare_fill(&mut self) -> Result<(i32, Vec<u8>), FixtureCraftError> {
@@ -422,9 +464,11 @@ impl FixtureCraft {
         if snapshot.container_id != container_id {
             return Err(FixtureCraftError::NotReady);
         }
-        let packet = crafting_wire::encode_place_recipe_once(container_id, FIXTURE_RECIPE_DISPLAY_ID)
-        .map_err(FixtureCraftError::Wire)?;
+        let recipe_display_id = self.choice_display_id().ok_or(FixtureCraftError::NotReady)?;
+        let packet = crafting_wire::encode_place_recipe_once(container_id, recipe_display_id)
+            .map_err(FixtureCraftError::Wire)?;
         self.submitted = Some(Request {
+            recipe_display_id,
             revision: snapshot.revision,
             stored_logs: stored_logs(snapshot),
         });
@@ -572,6 +616,9 @@ impl FixtureCraft {
     }
 
     fn discard_aimed_history(&mut self) {
+        if let Some(authority) = &mut self.advertised_recipe {
+            *authority = OwnedOakAuthority::default();
+        }
         if self.aimed_menu {
             self.latest_revision = None;
             self.submitted = None;
@@ -1279,4 +1326,35 @@ mod tests {
         );
         assert!(fixture.snapshot().is_none());
     }
+
+    #[test]
+    fn advertised_fixture_uses_the_server_id_and_never_guesses_the_legacy_id() {
+        let mut fixture = FixtureCraft::default();
+        fixture.arm(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithAdvertisedRecipe).unwrap();
+        let open = decode_open_screen(&[2, 0x0c, 8, 0, 1, b'X']).unwrap();
+        fixture.observe_aimed_open(&open).unwrap();
+        fixture.observe_inventory(&contents(1, false)).unwrap();
+        assert_eq!(fixture.prepare_fill(), Err(FixtureCraftError::NotReady));
+
+        // One server-advertised exact display numbered 308. Recipe body is
+        // the stock shapeless one-log, four-plain-plank, table-station profile.
+        let packet = [
+            1, 0xb4, 2, 0, 1, 4, 0xa1, 1, 5, 63, 4, 0, 0, 4, 0xe8, 2, 0, 0, 0, 0, 1,
+        ];
+        assert_eq!(fixture.observe_fixture_recipe_book(RECIPE_BOOK_ADD_ID, &packet), Ok(true));
+        assert_eq!(fixture.observe_fixture_recipe_book(RECIPE_BOOK_REMOVE_ID, &[1, 0xb4, 2]), Ok(true));
+        assert_eq!(fixture.prepare_fill(), Err(FixtureCraftError::NotReady));
+        assert_eq!(fixture.observe_fixture_recipe_book(RECIPE_BOOK_ADD_ID, &packet), Ok(true));
+        assert_eq!(fixture.prepare_fill(), Ok((0x27, vec![2, 0xb4, 2, 0])));
+        assert_eq!(fixture.observe_fixture_recipe_book(RECIPE_BOOK_REMOVE_ID, &[1, 0xb4, 2]), Ok(true));
+        assert_eq!(fixture.choice_display_id(), Some(308), "pickup stays bound to the one submitted fill");
+
+        fixture.observe_close(2);
+        assert_eq!(fixture.observe_fixture_recipe_book(RECIPE_BOOK_ADD_ID, &packet), Ok(false));
+        assert_eq!(fixture.prepare_fill(), Err(FixtureCraftError::NotReady));
+        let mut legacy = ready(1);
+        assert_eq!(legacy.observe_fixture_recipe_book(RECIPE_BOOK_ADD_ID, &packet), Ok(false));
+        assert_eq!(legacy.prepare_fill(), Ok((0x27, vec![2, 7, 0])));
+    }
+
 }
