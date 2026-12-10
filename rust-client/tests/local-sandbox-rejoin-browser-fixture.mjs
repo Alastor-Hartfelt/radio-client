@@ -21,7 +21,9 @@ const {createDirectInteractivePeer}=await import(pathToFileURL(resolve(root,'tes
 const tls=process.argv.includes('--tls');
 const modes=process.argv.slice(2).filter(arg=>arg!=='--tls');
 const mode=modes[0]??'--rejoin';
-assert.ok(process.argv.length<=4&&modes.length<=1&&['--rejoin','--abnormal','--unsolicited-clean'].includes(mode));
+const mobile=mode==='--mobile-walk';
+assert.ok(process.argv.length<=4&&modes.length<=1&&
+  ['--rejoin','--abnormal','--unsolicited-clean','--mobile-walk'].includes(mode)&&(!mobile||tls));
 const tlsFixture=tls?await ephemeralLoopbackTls():null;
 const wsHref=href=>href.replace(/^http/,'ws');
 let round=1,openCount=0;
@@ -174,7 +176,8 @@ try{
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
     '--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist',
   ]});
-  const context=await browser.newContext({viewport:{width:1050,height:790},serviceWorkers:'block'});
+  const context=await browser.newContext({viewport:mobile?{width:390,height:880}:{width:1050,height:790},
+    hasTouch:mobile,isMobile:mobile,deviceScaleFactor:mobile?2:1,serviceWorkers:'block'});
   await context.route('**/*',request=>{
     const req=request.request(),u=new URL(req.url());
     if(u.origin===origin&&req.method()==='GET'&&!u.search&&(assets.has(u.pathname)||u.pathname===syntheticReadyPath||u.pathname==='/favicon.ico'))
@@ -277,7 +280,57 @@ try{
   await join.dispatchEvent('click');await click('left');await delay(100);
   assert.equal(connections,0);
   await bootstrap();
-  if(mode!=='--rejoin'){
+  if(mobile){
+    assert.deepEqual(await page.evaluate(()=>[navigator.maxTouchPoints>0,matchMedia('(any-pointer: coarse)').matches]),[true,true]);
+    const panel=page.locator('[data-mode="secure-creative-movement"]');
+    const buttons=panel.locator('button');
+    assert.equal(await buttons.count(),4);
+    assert.deepEqual(await buttons.evaluateAll(nodes=>nodes.map(node=>node.dataset.action)),['forward','back','left','right']);
+    const forward=panel.locator('[data-action=forward]');
+    await until(()=>forward.isEnabled(),'visible authoritative movement contacts');
+    const before=await shot();
+    const cdp=await context.newCDPSession(page);
+    const touch=(type,points=[])=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:points});
+    async function point(button,id){
+      const rect=await button.boundingBox();
+      assert.ok(rect&&rect.width>=44&&rect.height>=44);
+      return {x:rect.x+rect.width/2,y:rect.y+rect.height/2,id};
+    }
+    const old=last();
+    assert.equal((await draw()).grounded,'true');
+    // This fixture may not receive a movement record until a direction is held.
+    const initialZ=old?.z??12.5;
+    await forward.evaluate(node=>{
+      node.dispatchEvent(new PointerEvent('pointerdown',{pointerType:'touch',pointerId:19,button:0,buttons:1,bubbles:true}));
+    });
+    await delay(210);
+    assert.deepEqual(last(),old,'synthetic touch cannot publish move');
+    const p=await point(forward,1);
+    await touch('touchStart',[p]);
+    try{
+      await until(()=>last()?.z<initialZ-.25&&last().onGround,'trusted coarse forward sends native grounded movement');
+    }finally{await touch('touchCancel');}
+    assert.ok(pixels(before,await shot())>=35,'real pixels change after trusted movement');
+    await delay(140);
+    const stopped=last();
+    await delay(250);
+    assert.deepEqual(last(),stopped,'trusted cancellation stops movement');
+    const back=panel.locator('[data-action=back]');
+    await touch('touchStart',[await point(back,2)]);
+    try{await until(()=>last().z>stopped.z+.16&&last().onGround,'fresh held back moves after cancellation');}
+    finally{await touch('touchEnd');}
+    await delay(120);
+    const after=last();
+    await delay(250);
+    assert.deepEqual(last(),after,'trusted release stops movement');
+    assert.deepEqual(writes,[]);
+    assert.equal((await draw()).confirmed,0);
+    peer.keepAlive();await until(()=>peer.keepAliveReplies===2,'signed keepalive after trusted mobile input');
+    await leave.click();
+    await until(async()=>closedCode===1000&&await status.getAttribute('data-state')==='cooldown','trusted mobile browser-local Leave');
+    assert.equal(connections,1);assert.equal(openCount,1);assert.equal(fault,undefined);
+    console.log('Chromium coarse touch: TLS Creative grounded D-pad movement, synthetic input inert, cancel/release and no writes.');
+  }else if(mode!=='--rejoin'){
     if(mode==='--abnormal')wire.terminate();else wire.close(1000);
     await until(async()=>closedCode!==undefined&&await status.getAttribute('data-state')==='error',
       'unsolicited/abnormal upstream cannot enable another local Join');
