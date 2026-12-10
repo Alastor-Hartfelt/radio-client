@@ -93,17 +93,27 @@ impl AdmittedSecureCraft {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedSecureCraftStorage {
     port: u16,
+    advertised: bool,
 }
 
 impl AdmittedSecureCraftStorage {
     pub(crate) fn admit(href: &str) -> Option<Self> {
-        explicit_loopback_port(href, "/local-secure-craft-storage.html").map(|port| Self { port })
+        explicit_loopback_port(href, "/local-secure-craft-storage.html").map(|port| Self { port, advertised: false })
     }
+
+    pub(crate) fn admit_advertised(href: &str) -> Option<Self> {
+        explicit_loopback_port(href, "/local-secure-craft-recipes.html")
+            .map(|port| Self { port, advertised: true })
+    }
+
+    pub(crate) const fn uses_advertised_recipe(self) -> bool { self.advertised }
 
     pub(crate) const fn username(self) -> &'static str { "Radio" }
 
     pub(crate) fn endpoint(self) -> String {
-        format!("wss://127.0.0.1:{}/local-direct-secure-craft-storage", self.port)
+        let path = if self.advertised { "local-direct-secure-craft-recipes" }
+            else { "local-direct-secure-craft-storage" };
+        format!("wss://127.0.0.1:{}/{path}", self.port)
     }
 }
 
@@ -144,6 +154,20 @@ mod tests {
         assert!(AdmittedSecureCraftStorage::admit("https://127.0.0.1:30290/local-secure-craft.html").is_none());
         assert!(AdmittedSecureCraftStorage::admit("https://127.0.0.1:30290/local-craft.html").is_none());
         assert!(AdmittedSecureCraftStorage::admit("https://127.0.0.1:30290/local-secure-craft-storage.html#x").is_none());
+    }
+
+    #[test]
+    fn advertised_craft_admission_cannot_be_selected_with_query_parameters() {
+        let ordinary = "https://127.0.0.1:30290/local-secure-craft-storage.html";
+        let recipes = "https://127.0.0.1:30290/local-secure-craft-recipes.html";
+        assert!(!AdmittedSecureCraftStorage::admit(ordinary).unwrap().uses_advertised_recipe());
+        assert!(AdmittedSecureCraftStorage::admit(recipes).is_none());
+        assert!(AdmittedSecureCraftStorage::admit_advertised(ordinary).is_none());
+        assert!(AdmittedSecureCraftStorage::admit_advertised(&format!("{ordinary}?recipes=1")).is_none());
+        assert!(AdmittedSecureCraftStorage::admit_advertised(&format!("{recipes}#recipes")).is_none());
+        assert!(AdmittedSecureCraftStorage::admit_advertised("http://127.0.0.1:30290/local-secure-craft-recipes.html").is_none());
+        assert_eq!(AdmittedSecureCraftStorage::admit_advertised(recipes).unwrap().endpoint(),
+                   "wss://127.0.0.1:30290/local-direct-secure-craft-recipes");
     }
 
     #[test]
