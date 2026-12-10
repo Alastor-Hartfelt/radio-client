@@ -83,6 +83,8 @@ pub struct Input {
     pub forward:bool, pub back:bool, pub left:bool, pub right:bool,
     pub jump:bool, pub sneak:bool, pub sprint:bool,
     mouse:[f64;2],
+    #[cfg(any(test, target_arch = "wasm32"))]
+    secure_directional_keys: u8,
 }
 impl Input {
     pub fn key(&mut self,code:&str,pressed:bool) {
@@ -93,6 +95,31 @@ impl Input {
             "ControlLeft"=>self.sprint=pressed,_=>{}
         }
     }
+    /// Secure read-only browser navigation accepts physical aliases without
+    /// letting the release of either binding cancel another held key.
+    /// The caller has already required a trusted event and focused canvas.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn secure_direction(&mut self, code: &str, pressed: bool, repeat: bool, plain: bool) -> bool {
+        let bit = match code {
+            "KeyW" => 0x01, "ArrowUp"    => 0x02,
+            "KeyS" => 0x04, "ArrowDown"  => 0x08,
+            "KeyA" => 0x10, "ArrowLeft"  => 0x20,
+            "KeyD" => 0x40, "ArrowRight" => 0x80,
+            _ => return false,
+        };
+        if pressed {
+            if repeat || !plain { return false; }
+            self.secure_directional_keys |= bit;
+        } else {
+            self.secure_directional_keys &= !bit;
+        }
+        self.forward = self.secure_directional_keys & 0x03 != 0;
+        self.back    = self.secure_directional_keys & 0x0c != 0;
+        self.left    = self.secure_directional_keys & 0x30 != 0;
+        self.right   = self.secure_directional_keys & 0xc0 != 0;
+        true
+    }
+
     pub fn movement(&self)->[f32;2] {
         self.movement_with_touch([0.0;2])
     }
@@ -123,6 +150,33 @@ mod tests{
         assert!((x*x+z*z-1.0).abs()<0.00001);
         assert_eq!(i.movement_with_touch([f32::NAN,0.0]),[0.0,1.0]);
     }
+    #[test]
+    fn secure_direction_aliases_keep_independent_holds_and_retire_on_reset() {
+        let mut i = Input::default();
+        assert!(!i.secure_direction("ArrowUp", true, false, false));
+        assert!(!i.secure_direction("ArrowUp", true, true, true));
+        assert!(!i.secure_direction("Space", true, false, true));
+        assert_eq!(i.movement(), [0.0, 0.0]);
+        assert!(i.secure_direction("KeyW", true, false, true));
+        assert!(i.secure_direction("ArrowUp", true, false, true));
+        assert!(i.secure_direction("KeyW", false, false, false));
+        assert_eq!(i.movement(), [0.0, 1.0]);
+        assert!(i.secure_direction("ArrowDown", true, false, true));
+        assert_eq!(i.movement(), [0.0, 0.0]);
+        assert!(i.secure_direction("ArrowUp", false, false, false));
+        assert_eq!(i.movement(), [0.0, -1.0]);
+        i.clear();
+        assert_eq!(i.movement(), [0.0, 0.0]);
+        assert!(i.secure_direction("ArrowRight", true, false, true));
+        assert_eq!(i.movement(), [1.0, 0.0]);
+        assert!(i.secure_direction("KeyD", true, false, true));
+        assert!(i.secure_direction("ArrowRight", false, false, true));
+        assert_eq!(i.movement(), [1.0, 0.0]);
+        i.clear();
+        assert!(i.secure_direction("ArrowLeft", true, false, true));
+        assert_eq!(i.movement(), [-1.0, 0.0]);
+    }
+
     #[test] fn diagonal_and_focus_loss(){
         let mut i=Input::default();
         i.key("KeyW",true);i.key("KeyD",true);
