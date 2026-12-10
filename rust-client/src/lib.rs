@@ -21,6 +21,8 @@ mod legacy_fps_options;
 mod legacy_fps_draft;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod legacy_resolution;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod adaptive_resolution;
 #[cfg(target_arch = "wasm32")]
 mod browser_inventory;
 #[cfg(target_arch = "wasm32")]
