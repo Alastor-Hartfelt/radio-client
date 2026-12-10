@@ -385,6 +385,7 @@ impl LiveProbe {
                 creative_break_open_drawn: false,
                 readonly_observer_drawn_at: None,
                 secure_profile_view: false,
+                secure_passive_readbacks: false,
                 secure_creative_view: false,
                 secure_profile_epoch: None,
                 craft_lifetime_drawn_scene: None,
@@ -4342,6 +4343,7 @@ fn local_direct_live_impl(
     // This admission belongs only to the distinct read-only Direct routes.
     live.scoped_entity_motion = observation.is_some() || preview.is_some();
     live.terrain.borrow_mut().secure_profile_view = secure_profile;
+    live.terrain.borrow_mut().secure_passive_readbacks = secure_profile && options.secure_passive_readbacks;
     live.terrain.borrow_mut().secure_creative_view = options.secure_creative_page;
     if live.entity_visual_probe || live.scoped_entity_motion {
         live.terrain.borrow_mut().visual_entities = Some(EntityVisual::default());

@@ -1536,6 +1536,7 @@ pub(crate) struct LiveTerrain {
     pub creative_break_open_drawn: bool,
     pub(crate) readonly_observer_drawn_at: Option<(u64, f64)>,
     pub(crate) secure_profile_view: bool,
+    pub(crate) secure_passive_readbacks: bool,
     pub(crate) secure_creative_view: bool,
     pub(crate) secure_profile_epoch: Option<u64>,
     pub(crate) craft_lifetime_drawn_scene: Option<(u64, SceneRevisions)>,
@@ -2335,18 +2336,15 @@ fn start(
                 .and_then(|section| PresencePanel::mount(&document, section)).map(|p| Rc::new(RefCell::new(p))),
         _ => None,
     };
-    let dimension_panel = match &terrain {
-        Some(TerrainPreview::Live { state, .. }) if readonly_direct_observer
-            && state.borrow().preview_names.is_some() => document.get_element_by_id("local-preview-dimension")
-                .map(|element| Rc::new(RefCell::new(DimensionPanel::new(element)))),
-        _ => None,
-    };
-    let vitals_panel = match &terrain {
-        Some(TerrainPreview::Live { state, .. }) if readonly_direct_observer
-            && state.borrow().preview_names.is_some() => VitalsPanel::mount(&document)
-                .map(|panel| Rc::new(RefCell::new(panel))),
-        _ => None,
-    };
+    let passive_readbacks = readonly_direct_observer && matches!(&terrain,
+        Some(TerrainPreview::Live { state, .. }) if {
+            let world = state.borrow();
+            world.preview_names.is_some() || world.secure_passive_readbacks
+        });
+    let dimension_panel = passive_readbacks.then(|| document.get_element_by_id("local-preview-dimension")
+        .map(|element| Rc::new(RefCell::new(DimensionPanel::new(element))))).flatten();
+    let vitals_panel = passive_readbacks.then(|| VitalsPanel::mount(&document)
+        .map(|panel| Rc::new(RefCell::new(panel)))).flatten();
     let mut submitted_presence = Vec::new();
     let mut drawn_presence: Option<(u64, SceneRevisions, Vec<i32>)> = None;
     let mut last_survival_dirt_stage = None;
@@ -3737,6 +3735,7 @@ fn start(
                     width > 0 && height > 0 && !document.hidden() && renderer.count() > 0
                         && world.connected && world.motion_anchor_ready && !world.bundle_open
                         && world.correction.is_none() && *epoch == world.motion_epoch
+                        && (!world.secure_profile_view || world.secure_profile_epoch == Some(*epoch))
                         && world.readonly_observer_drawn_at.is_some_and(|(drawn, _)| drawn == *epoch)
                 });
                 if let Some(panel) = &dimension_panel {
