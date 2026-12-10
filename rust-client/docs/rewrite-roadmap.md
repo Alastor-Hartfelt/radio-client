@@ -74,3 +74,21 @@ unchanged terrain. Signed keepalives before and after the pickup matched.
 The backend supplies one recipe rule over native 26.2 inventory handlers.
 This is not general crafting support, proof of a normal upstream close,
 or permission to contact a public server.
+
+### Owned crafting-to-storage loop
+
+The separate secure storage profile adds one deliberate Store action. A
+trusted button can request it only after a complete current menu confirms
+the pickup and a real renderer still owns that scene. The candidate sends a
+primary click for one known empty inventory slot; it does not change the
+displayed inventory on the request. Only a newer complete snapshot in the
+same menu with the exact slot/cursor delta confirms storage.
+
+A real pinned owned 26.2 fixture and Chromium over HTTPS/WSS verified table,
+fill, pickup, then storage in native menu revisions 1 through 4. The stock
+inventory click handler moved four planks into the designated player slot;
+the cursor was empty and all other slots, the table and terrain retained
+their expected values. Signed keepalives continued after storage, and the
+backend verified the result again on disconnection. The fixture still
+supplies its own single recipe; this does not generalize all inventory
+interactions or imply public authentication or production readiness.
