@@ -11,9 +11,14 @@ import {chromium} from 'playwright';
 import {WebSocketServer} from 'ws';
 import {createDirectInteractivePeer} from './direct-interactive-peer.mjs';
 const menuId=2, media=process.argv[2]??'--touch';
-assert.ok(media==='--touch'||media==='--desktop');
+assert.ok(['--touch','--desktop','--recipes','--recipes-revoked'].includes(media));
+const advertised=media.startsWith('--recipes');
+const revoked=media==='--recipes-revoked';
+const chosen=revoked ? [103] : [0xb4, 2];
 const coarse=media==='--touch';
-const host='127.0.0.1', html='/local-secure-craft-storage.html', wsPath='/local-direct-secure-craft-storage';
+const host='127.0.0.1';
+const html=advertised?'/local-secure-craft-recipes.html':'/local-secure-craft-storage.html';
+const wsPath=advertised?'/local-direct-secure-craft-recipes':'/local-direct-secure-craft-storage';
 const certDir=mkdtempSync(join(tmpdir(),'radio-craft-touch-'));
 const key=join(certDir,'key.pem'), cert=join(certDir,'cert.pem');
 execFileSync('openssl',['req','-new','-x509','-newkey','rsa:2048','-nodes','-out',cert,'-keyout',key,
@@ -68,8 +73,13 @@ function verifyTableUse(message) {
 }
 
 
+function recipeBook(id, count, replace) {
+  return Buffer.from([0x4a, 1, ...id, 0, 1, 4, 0xa1, 1, 5, 63, count,
+    0, 0, 4, 0xe8, 2, 0, 0, 0, 0, Number(replace)]);
+}
+
 const faults=[];
-let browser, session, origin, expected=false, requests=0;
+let browser, session, origin, expected=false, requests=0, fills=0, allowFill=false;
 const relay = new WebSocketServer({noServer:true,maxPayload:4096,perMessageDeflate:false});
 const site=createServer({key:readFileSync(key),cert:leaf,minVersion:'TLSv1.3'},(req,res)=>{
   if(req.url==='/favicon.ico')return res.writeHead(204).end();
@@ -87,6 +97,12 @@ site.on('upgrade',(req,socket,head)=>{
       column:terrainColumn,send:bytes=>ws.send(bytes),
       validateMovement:({x,y,z})=>Math.abs(x-8.5)<.01&&Math.abs(y-1)<.002&&Math.abs(z-12)<.01,
       onPlayMessage(message){
+        if (advertised && message[0] === 0x27) {
+          assert.ok(allowFill && ++fills === 1, 'unauthorized or duplicate recipe fill');
+          assert.deepEqual(message,Buffer.from([0x27, menuId, ...chosen, 0]), 'fill uses the current advertised ID only');
+          peer.sendPlay(snapshot(2,'filled'));
+          return true;
+        }
         assert.ok(expected,'untrusted or repeated table action');expected=false;
         verifyTableUse(message);++requests;
         peer.sendPlay(Buffer.from([4,1]));
@@ -162,8 +178,42 @@ try{
     expected=true;
     await canvas.click({button:'right'});
   }
-  await until(async()=>requests===1&&await page.locator('#fixture-craft').getAttribute('data-state')==='ready',
-    'one exact table action did not produce the only menu');
+  const panel=page.locator('#fixture-craft'), fill=page.locator('#fixture-craft-request');
+  if (advertised) {
+    await until(async()=>requests===1&&await panel.count()===1,'only authorized table opens');
+    const fence=async(label)=>{
+      const before=session.peer.keepAliveReplies;
+      session.peer.keepAlive();
+      await until(()=>session.peer.keepAliveReplies===before+1,label);
+    };
+    session.peer.sendPlay(recipeBook([7],1,true)); // compatible item names, wrong result count
+    await fence('decoy reached the client');
+    assert.ok(await fill.isDisabled(),'initial full menu and legacy ID 7 never supply recipe authority');
+    session.peer.sendPlay(Buffer.from([0]));
+    session.peer.sendPlay(recipeBook(chosen,4,false));
+    await delay(120);
+    assert.ok(await fill.isDisabled(),'an incomplete bundle must not enable fill');
+    session.peer.sendPlay(Buffer.from([0]));
+    await fence('bundle and its follow-on keepalive were processed');
+    await until(async()=>await fill.isEnabled(),'matching authoritative recipe enables fill');
+    if(revoked) {
+      session.peer.sendPlay(Buffer.from([0x4b,1,...chosen]));
+      await fence('revocation reached the client');
+      await until(async()=>await fill.isDisabled(),'removed recipe disables fill');
+      const box=await fill.boundingBox(); assert.ok(box);
+      await page.mouse.click(box.x+box.width/2,box.y+box.height/2);
+      await fence('client remains active after denied fill');
+      assert.equal(fills,0);
+    } else {
+      allowFill=true;
+      await fill.click();
+      await until(async()=>fills===1&&await page.locator('#fixture-craft-pickup').isEnabled(),
+        'authoritative result arrives only after the exact dynamic ID request');
+    }
+  } else {
+    await until(async()=>requests===1&&await panel.getAttribute('data-state')==='ready',
+      'one exact table action did not produce the only menu');
+  }
   assert.equal(faults.length,0);
   console.log('Packaged secure craft table '+media+': one exact use, no synthetic or cancelled action.');
 }finally{
