@@ -4,6 +4,7 @@ const status = document.getElementById("local-session-status");
 const canvas = document.getElementById("game");
 const renderer = document.getElementById("status");
 const region = document.getElementById("local-secure-region");
+const inventory = document.getElementById("local-preview-inventory");
 const touch = document.getElementById("local-secure-profile-touch");
 const touchHint = document.getElementById("local-secure-profile-touch-hint");
 const keyboardHint = "local-secure-profile-keys";
@@ -48,6 +49,7 @@ function showTouch(ownedFrame) {
 
 function clearSignals() {
   showTouch(false);
+  if (inventory) { inventory.hidden = true; inventory.open = false; }
   region.hidden = true;
   region.textContent = "";
   renderer.dataset.state = "awaiting-local-frame";
@@ -70,11 +72,13 @@ if (!exactPage(location.href)) {
     try {
       if (owner.session.leave(event) !== true) return;
       owner.leaving = true;
+      if (inventory) { inventory.hidden = true; inventory.open = false; }
       showTouch(false);
       leave.disabled = true;
       show("leaving", "Leaving the local profile.");
     } catch {
       showTouch(false);
+      if (inventory) { inventory.hidden = true; inventory.open = false; }
       leave.disabled = true;
       show("error", "The local profile could not confirm Leave.");
     }
@@ -96,6 +100,7 @@ if (!exactPage(location.href)) {
         canvas.dataset.secureProfileReady === "true";
       showRegion(ownedFrame);
       showTouch(ownedFrame);
+      if (inventory && inventory.hidden === ownedFrame) inventory.hidden = !ownedFrame;
       if (current.active || !ownedFrame) return;
       current.active = true;
       leave.disabled = false;
