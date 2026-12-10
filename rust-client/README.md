@@ -392,3 +392,8 @@ One explicit second Join is available on the same owned Sandbox page after
 trusted local Leave, complete old connection retirement and cooldown.
 The native browser check retained both prior edits and accepted a fresh
 edit after rejoin. Normal upstream closure is not assumed.
+
+Local Survival Sandbox verifies two independently aimed bare-hand Dirt
+holds on the owned Direct plot. Each needs the exact ACK-gated hold,
+authoritative AIR and a fresh draw; movement stays distinct. Early release
+retires mining in this scoped test. It is not general Survival or a release.

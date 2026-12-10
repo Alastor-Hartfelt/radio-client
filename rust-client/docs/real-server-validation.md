@@ -1181,3 +1181,31 @@ local Leave retired it too; there was no automatic or third dial.
 This is a writable reconnect on one owned Plot, not disk persistence,
 upstream close-handshake proof, arbitrary Creative or Survival, physical
 device support, or release readiness.
+
+### Independently aimed repeat Survival holds
+
+The exact separate owned Survival Sandbox admitted two distinct bare-hand
+Dirt breaks with normal grounded W/D travel and separate trusted middle
+mouse aiming before and between the held left presses. The client refused
+mining before current native readiness and an empty canonical hand. Boot
+may deliver more than one validated position correction; no player edit
+is admitted before PlayerLoaded, and a later correction retires edits.
+
+On the genuine 26.2 Direct socket, Chromium measured 759.849 ms and
+778.505 ms from the respective START ACK receipts to sending FINISH.
+The native witness independently measured 788 and 807 ms from its outgoing
+START ACK to FINISH reception. Native sequence ACKs 1–4, matching raw AIR,
+and real WebGL2 draws confirmed both coordinates without prediction.
+The fixed-camera images differed by 25,756 and 25,762 pixels. The only
+optional writes were START, swing and FINISH for each independently
+aimed target. Native grounded travel resumed afterward, signed stock
+keepalives matched before and after, the remaining terrain and empty
+inventory passed their independent census, and trusted Leave confirmed
+a local clean close and old native player retirement.
+
+The portable Chromium case checked both pairings of authoritative receipt
+order, no credit before START ACK, no replay from a spent press, and
+retirement of optional writes on early release without sending ABORT
+or FINISH. Native early-release recovery, drops, broader Survival, disk
+persistence, public authentication and the upstream close handshake
+are not established by this exact local fixture.
