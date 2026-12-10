@@ -88,6 +88,25 @@ impl AdmittedSecureCraft {
     }
 }
 
+/// An explicit upgrade to the owned crafting fixture. The original
+/// one-pickup page cannot use this additional storage capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmittedSecureCraftStorage {
+    port: u16,
+}
+
+impl AdmittedSecureCraftStorage {
+    pub(crate) fn admit(href: &str) -> Option<Self> {
+        explicit_loopback_port(href, "/local-secure-craft-storage.html").map(|port| Self { port })
+    }
+
+    pub(crate) const fn username(self) -> &'static str { "Radio" }
+
+    pub(crate) fn endpoint(self) -> String {
+        format!("wss://127.0.0.1:{}/local-direct-secure-craft-storage", self.port)
+    }
+}
+
 fn explicit_loopback_port(href: &str, path: &str) -> Option<u16> {
     let port = href.strip_prefix("https://127.0.0.1:")?.strip_suffix(path)?;
     if !(1..=5).contains(&port.len()) || port.starts_with('0')
@@ -113,6 +132,19 @@ pub(crate) fn view_column([x, _, z]: [f32; 3]) -> Option<[i32; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_capability_is_distinct_even_from_the_secure_pickup_page() {
+        let good = "https://127.0.0.1:30290/local-secure-craft-storage.html";
+        let storage = AdmittedSecureCraftStorage::admit(good).unwrap();
+        assert_eq!(storage.endpoint(), "wss://127.0.0.1:30290/local-direct-secure-craft-storage");
+        assert_eq!(storage.username(), "Radio");
+        assert!(AdmittedSecureCraft::admit(good).is_none());
+        assert!(AdmittedSecureProfile::admit(good).is_none());
+        assert!(AdmittedSecureCraftStorage::admit("https://127.0.0.1:30290/local-secure-craft.html").is_none());
+        assert!(AdmittedSecureCraftStorage::admit("https://127.0.0.1:30290/local-craft.html").is_none());
+        assert!(AdmittedSecureCraftStorage::admit("https://127.0.0.1:30290/local-secure-craft-storage.html#x").is_none());
+    }
 
     #[test]
     fn secure_craft_capability_is_not_interchangeable() {
