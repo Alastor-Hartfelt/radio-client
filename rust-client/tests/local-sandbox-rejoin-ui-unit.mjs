@@ -5,8 +5,9 @@ import vm from 'node:vm';
 const source=readFileSync(new URL('../local-sandbox.js',import.meta.url),'utf8')
   .replace('import("./pkg/radio_rust_web.js")','fixtureImport()');
 const exact='http://127.0.0.1:22000/local-sandbox.html';
+const secureExact='https://127.0.0.1:22000/local-secure-sandbox.html';
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
-function make({href=exact,responses=[204],holdWarm=false}={}) {
+function make({href=exact,responses=[204],holdWarm=false,secureContext=false}={}) {
   let imports=0,clock=0,sequence=0;
   const timers=new Map(), observers=new Set(), sessions=[], requests=[];
   const body={}; let focus=body; let releaseWarm;
@@ -27,7 +28,7 @@ function make({href=exact,responses=[204],holdWarm=false}={}) {
   const [join,leave,status,stage,canvas,renderer]=ids.map(id=>elements.get(id));
   const location={href};
   vm.runInNewContext(source,{
-    location,
+    location, isSecureContext:secureContext,
     document:{body,get activeElement(){return focus;},getElementById:id=>elements.get(id)},
     MutationObserver:class {
       constructor(callback){this.callback=callback;}
@@ -44,16 +45,18 @@ function make({href=exact,responses=[204],holdWarm=false}={}) {
     },
     fixtureImport:async()=>{
       imports++;
-      return {default:()=>warm,probe_eagler_local_sandbox:event=>{
+      const start=kind=>event=>{
         assert.ok(event.isTrusted&&event.target===join&&event.currentTarget===join&& !join.disabled);
         let resolve,reject,leaves=0;
         const done=new Promise((ok,no)=>{resolve=ok;reject=no;});
-        sessions.push({resolve,reject,get leaves(){return leaves;}});
+        sessions.push({kind,resolve,reject,get leaves(){return leaves;}});
         return {done,leave:event=>{
           assert.ok(event.isTrusted&&event.target===leave&&event.currentTarget===leave&&!leave.disabled);
           leaves++;return true;
         }};
-      }};
+      };
+      return {default:()=>warm,probe_eagler_local_sandbox:start('local'),
+        probe_eagler_local_secure_sandbox:start('tls')};
     },
   });
   return {location,join,leave,status,stage,canvas,sessions,requests,imports:()=>imports,
@@ -77,6 +80,31 @@ for (const href of [exact+'?x',exact+'#x',exact.replace('127.0.0.1','localhost')
   assert.equal(app.status.dataset.state,'blocked');
   assert.equal(app.imports(),0);
 }
+const secure=make({href:secureExact,secureContext:true});
+await settle();assert.equal(secure.join.disabled,false);
+secure.join.click(false);secure.join.click(true);
+assert.deepEqual(secure.sessions.map(s=>s.kind),['tls']);
+secure.frame('ready','1');secure.leave.click(true);
+secure.sessions[0].resolve('Direct local sandbox left');await settle();
+await secure.tick(1000);
+assert.equal(secure.requests.length,1);
+assert.equal(secure.requests[0].path,'/local-secure-sandbox-rejoin');
+assert.equal(secure.requests[0].init.referrer,secureExact);
+secure.join.click(true);
+assert.deepEqual(secure.sessions.map(s=>s.kind),['tls','tls']);
+for (const [href,secureContext] of [
+  [secureExact,false], [secureExact+'#hash',true], [secureExact.replace('https:', 'http:'),true],
+  [secureExact.replace(':22000', ':443'),true],
+  [secureExact.replace('local-secure-sandbox','local-sandbox'),true],
+]) {
+  const rejected=make({href,secureContext}); await settle();
+  assert.equal(rejected.imports(),0);assert.equal(rejected.status.dataset.state,'blocked');
+}
+const changed=make({href:secureExact,secureContext:true,holdWarm:true});
+changed.location.href=exact; changed.releaseWarm();await settle();
+assert.equal(changed.join.disabled,true);
+changed.join.click(true);assert.equal(changed.sessions.length,0);
+
 const app=make({responses:[425,204],holdWarm:true});
 assert.equal(app.join.disabled,true);
 app.join.click(true);
