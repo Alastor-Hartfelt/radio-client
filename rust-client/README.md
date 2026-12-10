@@ -2,6 +2,8 @@
 
 Target: the Eaglercraft 26.2 Radio client. The Starling 1.21.11 work and the original Java/TeaVM Radio deployment are separate.
 
+See [the playability and release gates](docs/rewrite-roadmap.md) for remaining work.
+
 ## Current milestone
 
 The browser preview is a standalone Rust/Wasm voxel fixture, not Minecraft gameplay. Rust owns sparse world storage, visible-face meshing, geometry and first-person camera state. CI tests native Rust, packages the Wasm modules and checks a rendered scene and movement in Chromium with software WebGL2. The preview has no runtime dependency on the Java engine. That claim applies only to the isolated preview, not the full Radio replacement.
@@ -397,3 +399,8 @@ Local Survival Sandbox verifies two independently aimed bare-hand Dirt
 holds on the owned Direct plot. Each needs the exact ACK-gated hold,
 authoritative AIR and a fresh draw; movement stays distinct. Early release
 retires mining in this scoped test. It is not general Survival or a release.
+
+The [owned secure local profile](docs/real-server-validation.md#owned-read-only-httpswss-profile)
+verified a read-only world through HTTPS and same-origin WSS, with native
+grounded travel and stock keepalives. It is restricted to the disposable
+loopback fixture: no public server picker, account login, or deployment.

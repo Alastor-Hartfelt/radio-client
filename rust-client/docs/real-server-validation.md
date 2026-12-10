@@ -1209,3 +1209,32 @@ retirement of optional writes on early release without sending ABORT
 or FINISH. Native early-release recovery, drops, broader Survival, disk
 persistence, public authentication and the upstream close handshake
 are not established by this exact local fixture.
+
+### Owned read-only HTTPS/WSS profile
+
+The standalone Rust package includes an exact numeric-loopback HTTPS
+profile with no editable address, username, public login, or insecure
+fallback. It requires an enabled trusted Join in that document. Only a
+live rendered WebGL2 world, current PlayerLoaded epoch and a successfully
+sent Play heartbeat reply authorize its read-only presentation and trusted
+movement. Leave requires its own trusted control and a clean Close event
+from that browser socket.
+
+In a separate no-egress Chromium run, the exact package used a disposable
+short-lived IP-SAN certificate pinned to that browser process, never a
+blanket certificate-error override. The browser verified HTTPS TLS 1.3 and
+one same-origin WSS upgrade to the owned gateway. WebGL2 drew terrain
+(426,232 pixels differed from the sampled background threshold), and a
+trusted grounded W approach hit a solid wall with 14 displacement reports.
+The native 26.2 witness independently confirmed the matching collision
+report and accepted position, two matching signed stock keepalive replies
+around the traversal, zero optional gameplay writes, and unchanged terrain
+and all 46 inventory slots plus cursor. A trusted Leave produced a clean
+browser-local 1000; the native witness separately confirmed eviction.
+
+TLS terminated at the local gateway; its upstream stock EaglerX/Velocity
+hop used numeric loopback WS. This does not verify upstream normal closure,
+public trust or authentication, arbitrary server selection, devices,
+production hosting, or release readiness. Chromium also checks that the
+packaged page and its raw Wasm binding cannot open an HTTP loopback socket,
+even though Chromium treats that origin as potentially trustworthy.
