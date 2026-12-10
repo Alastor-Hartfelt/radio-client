@@ -107,6 +107,18 @@ pub(crate) fn in_plot(cell: [i32; 3]) -> bool {
     (0..3).all(|i| (PLOT_MIN[i]..=PLOT_MAX[i]).contains(&cell[i]))
 }
 
+/// Inspect only the dedicated local plot and its protected base. Proof must
+/// come from resident native raw states, not projected renderer materials.
+pub(crate) fn canonical_setup_plot(mut raw_at: impl FnMut([i32; 3]) -> Option<u32>) -> bool {
+    (PLOT_MIN[0]..=PLOT_MAX[0]).all(|x| {
+        (PLOT_MIN[2]..=PLOT_MAX[2]).all(|z| {
+            raw_at([x, PLOT_MIN[1] - 1, z]) == Some(STONE)
+                && (PLOT_MIN[1]..=PLOT_MAX[1])
+                    .all(|y| matches!(raw_at([x, y, z]), Some(AIR | STONE)))
+        })
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct View {
     pub(crate) epoch: u64,
@@ -481,6 +493,33 @@ mod tests {
             .check(request, view, now)
             .expect("one authoritative current draw");
         assert!(scope.commit(permit, sequence, now));
+    }
+
+    #[test]
+    fn setup_plot_does_not_infer_air_or_protected_floor_from_rendering() {
+        let raw = |[x, y, z]: [i32; 3]| {
+            if y == 0 || (x == 5 && y == 1 && z == 5) {
+                Some(STONE)
+            } else {
+                Some(AIR)
+            }
+        };
+        assert!(canonical_setup_plot(raw));
+        assert!(!canonical_setup_plot(|cell| if cell == [11, 2, 11] {
+            None
+        } else {
+            raw(cell)
+        }));
+        assert!(!canonical_setup_plot(|cell| if cell == [11, 2, 11] {
+            Some(15_293)
+        } else {
+            raw(cell)
+        }));
+        assert!(!canonical_setup_plot(|cell| if cell == [5, 0, 11] {
+            Some(AIR)
+        } else {
+            raw(cell)
+        }));
     }
 
     #[test]
