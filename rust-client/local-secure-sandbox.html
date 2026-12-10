@@ -11,7 +11,7 @@
     <header>
       <p class="eyebrow">Radio Client · Disposable local world</p>
       <h1>Secure Local Creative</h1>
-      <p class="detail" id="local-sandbox-scope">Explore and try block edits in an isolated test world. This desktop page needs the TLS-enabled local Radio test harness. It cannot connect to public servers or edit other worlds.</p>
+      <p class="detail" id="local-sandbox-scope">Explore and try block edits in an isolated test world. This page needs the TLS-enabled local Radio test harness. It cannot connect to public servers or edit other worlds.</p>
     </header>
     <section class="panel" aria-label="Local sandbox session">
       <button id="local-join" type="button" aria-controls="game" aria-describedby="local-sandbox-scope local-session-status" disabled>Join local sandbox</button>
@@ -20,7 +20,8 @@
       <p id="local-sandbox-stage" aria-live="polite" aria-atomic="true" hidden></p>
       <p id="status" aria-hidden="true" hidden></p>
       <canvas id="game" tabindex="0" aria-label="Disposable local sandbox world" aria-describedby="local-sandbox-keys">The Local Sandbox needs WebGL2.</canvas>
-      <p id="local-sandbox-keys" class="detail">Focus the game and use <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> to move. Hold the middle mouse button and drag to aim. A left click tries to break a block, and a right click tries to place one.</p>
+      <section id="local-secure-sandbox-touch" hidden aria-label="Touch movement"></section>
+      <p id="local-sandbox-keys" class="detail">Focus the game and use <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> to move. Hold the middle mouse button and drag to aim. A left click tries to break a block, and a right click tries to place one. On coarse touchscreens, the direction buttons move only; touch editing is not available.</p>
     </section>
   </main>
   <script type="module" src="./local-sandbox.js"></script>
