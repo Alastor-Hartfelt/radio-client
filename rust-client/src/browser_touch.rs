@@ -480,6 +480,7 @@ enum MountMode {
     Door,
     ReadonlyPreview,
     SecureReadonlyProfile,
+    SecureCreativeMovement,
 }
 
 impl MountMode {
@@ -519,13 +520,27 @@ impl TouchControls {
         )
     }
 
+    /// The writable Creative fixture can admit trusted movement contacts
+    /// without exposing Jump, looks, or any optional gameplay action.
+    pub(crate) fn mount_secure_creative_movement(
+        parent: &Element,
+        canvas: &HtmlCanvasElement,
+    ) -> Result<Self, JsValue> {
+        Self::mount_mode(parent, MountMode::SecureCreativeMovement, Some(canvas.as_ref()))
+    }
+
     fn mount_mode(
         parent: &Element,
         mode: MountMode,
         secure_canvas: Option<&Element>,
     ) -> Result<Self, JsValue> {
         let preview = mode == MountMode::ReadonlyPreview;
-        let secure = mode == MountMode::SecureReadonlyProfile;
+        let secure_mount = match mode {
+            MountMode::SecureReadonlyProfile => Some(("local-secure-profile-touch", "secure-readonly-profile")),
+            MountMode::SecureCreativeMovement => Some(("local-secure-sandbox-touch", "secure-creative-movement")),
+            _ => None,
+        };
+        let secure = secure_mount.is_some();
         let touch_only = preview || secure;
         let document = parent
             .owner_document()
@@ -542,20 +557,16 @@ impl TouchControls {
                 "read-only touch controls require the Local Preview mount",
             ));
         }
-        if secure
-            && (!document
-                .get_element_by_id("local-secure-profile-touch")
+        if let Some((mount_id, _)) = secure_mount {
+            if !document.get_element_by_id(mount_id)
                 .is_some_and(|mount| mount.is_same_node(Some(parent.as_ref())))
                 || !secure_canvas.is_some_and(|canvas| {
-                    canvas.is_connected()
-                        && document
-                            .get_element_by_id("game")
-                            .is_some_and(|owned| owned.is_same_node(Some(canvas.as_ref())))
-                }))
-        {
-            return Err(JsValue::from_str(
-                "Secure read-only touch requires its exact mount and canvas",
-            ));
+                    canvas.is_connected() && document.get_element_by_id("game")
+                        .is_some_and(|owned| owned.is_same_node(Some(canvas.as_ref())))
+                })
+            {
+                return Err(JsValue::from_str("Secure touch requires its exact mount and canvas"));
+            }
         }
         if document.get_element_by_id(PANEL_ID).is_some() {
             return Err(JsValue::from_str(
@@ -575,8 +586,8 @@ impl TouchControls {
         )?;
         if preview {
             panel.set_attribute("data-mode", "readonly-preview")?;
-        } else if secure {
-            panel.set_attribute("data-mode", "secure-readonly-profile")?;
+        } else if let Some((_, name)) = secure_mount {
+            panel.set_attribute("data-mode", name)?;
         }
         if !secure {
             let css = document.create_element("style")?;
