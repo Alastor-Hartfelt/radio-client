@@ -14,23 +14,24 @@
       padding:.2rem .45rem; background:rgba(14, 7, 9, .82); color:#ffe5e9;
       font: .85rem ui-monospace, monospace; border-left:2px solid #f3263e; }
     #radio-fps-hud[data-corner="right"] { left:auto; right:8px; top:6px; }
-    #radio-mods-trigger, #radio-mods button, #radio-mods select {
+    #radio-mods-trigger, #radio-video-trigger, dialog button, dialog select {
       min-height:44px; padding:.4rem .75rem; color:#fbe6eb; background:#241018;
       border:1px solid #85394a; border-radius:5px; font:inherit;
     }
-    #radio-mods-trigger:disabled { opacity:.55; }
-    #radio-mods { width:min(27rem, calc(100% - 3rem)); max-height:calc(100% - 3rem);
+    #radio-mods-trigger:disabled, #radio-video-trigger:disabled { opacity:.55; }
+    dialog { width:min(27rem, calc(100% - 3rem)); max-height:calc(100% - 3rem);
       border:1px solid #ac465e; border-radius:8px; color:#fbe6eb; background:#190c11; }
-    #radio-mods::backdrop { background:rgba(15,5,8,.72); }
-    #radio-mods label { display:flex; align-items:center; gap:.6rem; margin:1rem 0; }
-    #radio-mods .actions { display:flex; justify-content:flex-end; gap:.65rem; }
-    #radio-mods :focus-visible, #radio-mods-trigger:focus-visible { outline:2px solid #fa7290; outline-offset:2px; }
+    dialog::backdrop { background:rgba(15,5,8,.72); }
+    dialog label { display:flex; align-items:center; gap:.6rem; margin:1rem 0; }
+    dialog .actions { display:flex; justify-content:flex-end; gap:.65rem; }
+    dialog :focus-visible, #radio-mods-trigger:focus-visible, #radio-video-trigger:focus-visible { outline:2px solid #fa7290; outline-offset:2px; }
   </style>
 </head>
 <body>
   <h1>Radio Client — Rust prototype</h1>
   <p id="status" data-state="loading" role="status">Loading Rust/WebAssembly…</p>
   <button id="radio-mods-trigger" type="button" aria-haspopup="dialog" aria-controls="radio-mods" disabled>Mods</button>
+  <button id="radio-video-trigger" type="button" aria-haspopup="dialog" aria-controls="radio-video" disabled>Radio Video Settings</button>
   <div id="game-view">
     <canvas id="game" tabindex="0" aria-label="Radio Client voxel terrain demo" aria-describedby="hint">
       This preview requires a WebGL2-capable browser.
@@ -53,6 +54,21 @@
       <button id="radio-mods-apply" type="button">Apply</button>
     </div>
   </dialog>
+  <dialog id="radio-video" aria-labelledby="radio-video-title" aria-describedby="radio-video-summary">
+    <h2 id="radio-video-title">Radio Video Settings</h2>
+    <p id="radio-video-summary">Apply changes to this preview session only. The displayed game area stays the same size.</p>
+    <label for="radio-resolution-scale">Render Resolution
+      <select id="radio-resolution-scale" autofocus>
+        <option value="1">100%</option><option value="0.85">85%</option>
+        <option value="0.75">75%</option><option value="0.6">60%</option><option value="0.5">50%</option>
+      </select>
+    </label>
+    <label><input id="radio-resolution-hidpi" type="checkbox"> HiDPI Rendering</label>
+    <div class="actions">
+      <button id="radio-video-cancel" type="button">Cancel</button>
+      <button id="radio-video-apply" type="button">Apply</button>
+    </div>
+  </dialog>
   <script type="module">
     const status = document.getElementById("status");
     const renderer = new URLSearchParams(location.search).get("renderer");
@@ -60,11 +76,15 @@
     const modsDialog = document.getElementById("radio-mods");
     const fpsEnabled = document.getElementById("radio-fps-enabled");
     const fpsCorner = document.getElementById("radio-fps-corner");
+    const videoTrigger = document.getElementById("radio-video-trigger");
+    const videoDialog = document.getElementById("radio-video");
+    const scaleChoice = document.getElementById("radio-resolution-scale");
+    const hidpiChoice = document.getElementById("radio-resolution-hidpi");
     let fpsWasm;
     let returnFocus;
     const canEdit = () => status.dataset.state === "ready" && !!fpsWasm;
     function openMods(trigger) {
-      if (!canEdit() || modsDialog.open) return false;
+      if (!canEdit() || modsDialog.open || videoDialog.open) return false;
       const draft = fpsWasm.open_demo_fps_settings();
       if (!Array.isArray(draft)) return false;
       returnFocus = trigger;
@@ -109,8 +129,33 @@
       if (returnFocus?.isConnected) returnFocus.focus();
       returnFocus = undefined;
     });
+    videoTrigger.addEventListener("click", event => {
+      if (!event.isTrusted || !canEdit() || modsDialog.open || videoDialog.open) return;
+      const [scale, hidpi] = fpsWasm.current_demo_resolution();
+      scaleChoice.value = String(scale);
+      hidpiChoice.checked = hidpi;
+      try { videoDialog.showModal(); } catch { return; }
+    });
+    document.getElementById("radio-video-apply").addEventListener("click", event => {
+      if (!event.isTrusted || !canEdit() || !videoDialog.open) return;
+      fpsWasm.configure_demo_resolution(Number(scaleChoice.value), hidpiChoice.checked);
+      videoDialog.close();
+    });
+    document.getElementById("radio-video-cancel").addEventListener("click", event => {
+      if (event.isTrusted && videoDialog.open) videoDialog.close();
+    });
+    videoDialog.addEventListener("cancel", event => {
+      if (!event.isTrusted) return;
+      event.preventDefault();
+      videoDialog.close();
+    });
+    videoDialog.addEventListener("close", () => {
+      if (canEdit() && videoTrigger.isConnected) videoTrigger.focus();
+    });
     new MutationObserver(() => {
       modsTrigger.disabled = !canEdit();
+      videoTrigger.disabled = !canEdit();
+      if (!canEdit() && videoDialog.open) videoDialog.close();
       if (!canEdit() && modsDialog.open) closeMods(false);
     }).observe(status,{attributes:true,attributeFilter:["data-state"]});
     const message = error => error instanceof Error ? error.message : String(error);
