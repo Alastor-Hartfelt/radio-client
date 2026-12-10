@@ -8,6 +8,7 @@ use crate::{
     protocol::{decode_varint, encode_varint, DecodeError},
 };
 
+pub(crate) const SERVERBOUND_CLOSE_CRAFT_MENU: i32 = 0x13;
 pub const SERVERBOUND_PLACE_RECIPE: i32 = 0x27;
 pub const CLIENTBOUND_OPEN_SCREEN: i32 = 0x3b;
 pub const CLIENTBOUND_PLACE_GHOST_RECIPE: i32 = 0x3f;
@@ -63,6 +64,17 @@ pub struct GhostRecipe {
     pub ingredients: Vec<SlotDisplay>,
     pub result: SlotDisplay,
     pub crafting_station: SlotDisplay,
+}
+
+/// One standard Java 26.2 Close Container, only for an already-owned
+/// positive fixture menu ID. Verified via the pinned protocol-776 registry.
+pub(crate) fn encode_close_owned_craft_menu(container_id: i32) -> Result<(i32, Vec<u8>), CraftingWireError> {
+    if !(1..=100).contains(&container_id) {
+        return Err(CraftingWireError::InvalidContainerId(container_id));
+    }
+    let mut fields = Vec::with_capacity(1);
+    encode_varint(container_id, &mut fields);
+    Ok((SERVERBOUND_CLOSE_CRAFT_MENU, fields))
 }
 
 /// Ask the server to place one recipe. The supplied display index is scoped
