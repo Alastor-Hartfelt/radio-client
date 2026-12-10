@@ -34,6 +34,7 @@ pub enum FixtureCraftAuthorization {
     AimedLoopbackOakPlanksWithPickup,
     /// Explicit permission for one more primary click into empty storage.
     AimedLoopbackOakPlanksWithStorage,
+    AimedLoopbackOakPlanksWithStorageAndClose,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -78,6 +79,7 @@ pub enum FixtureCraftError {
     AlreadyRequested,
     PickupAlreadyRequested,
     StorageAlreadyRequested,
+    CloseAlreadyRequested,
     Click(ContainerClickError),
     Wire(CraftingWireError),
 }
@@ -115,6 +117,8 @@ pub struct FixtureCraft {
     pickup: Option<PickupRequest>,
     storage_allowed: bool,
     storage: Option<CraftStoragePlan>,
+    close_allowed: bool,
+    close_sent: bool,
 }
 
 impl FixtureCraft {
@@ -162,7 +166,9 @@ impl FixtureCraft {
             return Err(FixtureCraftError::AlreadyArmed);
         }
         self.pickup_enabled = authorization != FixtureCraftAuthorization::LoopbackOakPlanks;
-        self.storage_allowed = authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorage;
+        self.close_allowed = authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorageAndClose;
+        self.storage_allowed = self.close_allowed
+            || authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorage;
         self.aimed_menu = self.storage_allowed
             || authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithPickup;
         self.status = FixtureCraftStatus::WaitingForMenu;
@@ -174,6 +180,7 @@ impl FixtureCraft {
     pub(crate) fn disable_pickup(&mut self) {
         self.pickup_enabled = false;
         self.storage_allowed = false;
+        self.close_allowed = false;
     }
 
     /// A menu is authoritative only after the accepted Open Screen in its
@@ -501,6 +508,28 @@ impl FixtureCraft {
         Ok(request)
     }
 
+    /// A current full storage proof can admit one explicit close request.
+    /// Sending it never closes the local panel or proves server teardown.
+    pub(crate) fn storage_close_preflight(&self) -> Option<i32> {
+        if !self.close_allowed || self.close_sent || self.status != FixtureCraftStatus::StorageConfirmed {
+            return None;
+        }
+        let snap = self.snapshot.as_ref()?;
+        let plan = self.storage.as_ref()?;
+        (self.bound_container_id == Some(snap.container_id) && self.latest_revision == Some(snap.revision)
+            && plan.confirms(snap)).then_some(snap.container_id)
+    }
+
+    pub(crate) fn storage_close_requested(&self) -> bool { self.close_sent }
+
+    pub(crate) fn prepare_storage_close(&mut self) -> Result<(i32, Vec<u8>), FixtureCraftError> {
+        if self.close_sent { return Err(FixtureCraftError::CloseAlreadyRequested); }
+        let id = self.storage_close_preflight().ok_or(FixtureCraftError::NotReady)?;
+        let wire = crafting_wire::encode_close_owned_craft_menu(id).map_err(FixtureCraftError::Wire)?;
+        self.close_sent = true;
+        Ok(wire)
+    }
+
     /// A ghost display is not output or storage authority.
     pub fn observe_ghost(&mut self, container_id: i32) {
         if self.bound_container_id.is_some()
@@ -516,7 +545,9 @@ impl FixtureCraft {
         match self.bound_container_id {
             Some(bound) if bound == container_id => {
                 if self.aimed_menu {
-                    self.close_proof = if self.pickup_cursor().is_some() || self.status == FixtureCraftStatus::StorageConfirmed {
+                    // A stock player-menu update can precede the exact server close. A
+                    // previously earned, same-owner request says nothing about new stacks.
+                    self.close_proof = if self.pickup_cursor().is_some() || self.status == FixtureCraftStatus::StorageConfirmed || self.close_sent {
                         FixtureCraftCloseProof::OwnerClosedAfterConfirmedPickup
                     } else {
                         FixtureCraftCloseProof::OwnerClosed
@@ -799,6 +830,31 @@ mod tests {
         assert_eq!(craft.snapshot().unwrap().carried,None);
         craft.observe_close(2);
         assert_eq!(craft.close_proof(), FixtureCraftCloseProof::OwnerClosedAfterConfirmedPickup);
+    }
+
+    #[test]
+    fn an_owned_close_requires_a_separate_arm_and_waits_for_the_server() {
+        let mut existing = picked_for_storage(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorage);
+        existing.prepare_storage(11).unwrap();
+        existing.observe_inventory(&stored_contents(4)).unwrap();
+        assert_eq!(existing.prepare_storage_close(), Err(FixtureCraftError::NotReady));
+        let mut craft = picked_for_storage(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorageAndClose);
+        assert_eq!(craft.prepare_storage_close(), Err(FixtureCraftError::NotReady));
+        craft.prepare_storage(11).unwrap();
+        assert_eq!(craft.prepare_storage_close(), Err(FixtureCraftError::NotReady));
+        craft.observe_inventory(&stored_contents(4)).unwrap();
+        let before=craft.snapshot().unwrap().clone();
+        assert_eq!(craft.prepare_storage_close(), Ok((0x13, vec![2])));
+        assert_eq!(craft.snapshot(), Some(&before));
+        assert_eq!(craft.close_proof(), FixtureCraftCloseProof::None);
+        assert_eq!(craft.prepare_storage_close(), Err(FixtureCraftError::CloseAlreadyRequested));
+        craft.observe_inventory(&InventoryPacket::Cursor(None)).unwrap();
+        assert_eq!(craft.snapshot(), None);
+        assert_eq!(craft.close_proof(), FixtureCraftCloseProof::None);
+        craft.observe_close(2);
+        assert_eq!(craft.status(), FixtureCraftStatus::Closed);
+        assert_eq!(craft.close_proof(), FixtureCraftCloseProof::OwnerClosedAfterConfirmedPickup);
+        assert_eq!(craft.snapshot(), None);
     }
 
     #[test]
