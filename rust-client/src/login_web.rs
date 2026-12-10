@@ -385,6 +385,7 @@ impl LiveProbe {
                 creative_break_open_drawn: false,
                 readonly_observer_drawn_at: None,
                 secure_profile_view: false,
+                secure_creative_view: false,
                 secure_profile_epoch: None,
                 craft_lifetime_drawn_scene: None,
                 creative_roundtrip: None,
@@ -4113,6 +4114,7 @@ struct DirectFixtureOptions {
     secure_profile: Option<crate::secure_profile::AdmittedSecureProfile>,
     secure_survival: Option<(crate::secure_profile::AdmittedSecureSurvival, Object)>,
     secure_creative: Option<(crate::secure_profile::AdmittedSecureCreative, Object, SandboxTicket)>,
+    secure_creative_page: bool,
     survival_sandbox_operator: Option<Object>,
     sandbox_operator: Option<(Object, SandboxTicket)>,
     creative_roundtrip: bool,
@@ -4168,7 +4170,7 @@ fn local_direct_live_impl(
             || observation.is_some() || options.secure_profile.is_some() || options.secure_survival.is_some() {
             return Err(JsValue::from_str("Secure local Creative admission failed"));
         }
-        (DirectFixtureOptions { sandbox_operator: Some((owner, ticket)), jump_probe: true,
+        (DirectFixtureOptions { sandbox_operator: Some((owner, ticket)), jump_probe: true, secure_creative_page: true,
             ..Default::default() }, false)
     } else if let Some((permit, owner)) = options.secure_survival {
         if url != permit.endpoint() || username != permit.username() || preview.is_some()
@@ -4331,6 +4333,7 @@ fn local_direct_live_impl(
     // This admission belongs only to the distinct read-only Direct routes.
     live.scoped_entity_motion = observation.is_some() || preview.is_some();
     live.terrain.borrow_mut().secure_profile_view = secure_profile;
+    live.terrain.borrow_mut().secure_creative_view = options.secure_creative_page;
     if live.entity_visual_probe || live.scoped_entity_motion {
         live.terrain.borrow_mut().visual_entities = Some(EntityVisual::default());
     }

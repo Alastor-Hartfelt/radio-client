@@ -1517,6 +1517,7 @@ pub(crate) struct LiveTerrain {
     pub creative_break_open_drawn: bool,
     pub(crate) readonly_observer_drawn_at: Option<(u64, f64)>,
     pub(crate) secure_profile_view: bool,
+    pub(crate) secure_creative_view: bool,
     pub(crate) secure_profile_epoch: Option<u64>,
     pub(crate) craft_lifetime_drawn_scene: Option<(u64, SceneRevisions)>,
     pub(crate) creative_roundtrip: Option<creative_roundtrip::Surface>,
