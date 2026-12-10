@@ -171,6 +171,7 @@ pub mod block_shapes;
 pub mod direct_play;
 
 pub mod crafting_wire;
+mod craft_storage;
 pub mod fixture_craft;
 
 pub mod entity_visual;

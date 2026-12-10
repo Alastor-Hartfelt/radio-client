@@ -186,6 +186,26 @@ pub fn encode_hotbar_swap(
     Ok((SERVERBOUND_CONTAINER_CLICK, fields))
 }
 
+/// One primary click into a verified empty owned crafting storage slot.
+/// These predicted fields never alter the client snapshot.
+pub(crate) fn encode_craft_storage(
+    plan: &crate::craft_storage::CraftStoragePlan,
+) -> (i32, Vec<u8>) {
+    let (container, revision, slot, stack) = plan.click_fields();
+    let slot_bytes = (slot as i16).to_be_bytes(); // Validated owned 10..=45.
+    let mut fields = Vec::with_capacity(23);
+    encode_varint(container, &mut fields);
+    encode_varint(revision, &mut fields);
+    fields.extend_from_slice(&slot_bytes);
+    fields.push(0); // primary button
+    encode_varint(PICKUP, &mut fields);
+    encode_varint(1, &mut fields); // exactly one changed slot
+    fields.extend_from_slice(&slot_bytes);
+    append_hashed_stack(Some(stack), &mut fields);
+    append_hashed_stack(None, &mut fields); // predicted empty cursor
+    (SERVERBOUND_CONTAINER_CLICK, fields)
+}
+
 fn validate_hashed_stack(stack: ItemStack) -> Result<(), ContainerClickError> {
     if !(1..=i32::MAX as u32).contains(&stack.item_id) {
         return Err(ContainerClickError::InvalidItemId);
