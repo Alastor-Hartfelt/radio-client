@@ -64,6 +64,11 @@
       </select>
     </label>
     <label><input id="radio-resolution-hidpi" type="checkbox"> HiDPI Rendering</label>
+    <label><input id="radio-resolution-dynamic" type="checkbox"> Dynamic Resolution</label>
+    <label for="radio-resolution-target">Target FPS
+      <input id="radio-resolution-target" type="number" min="20" max="120" step="5" required>
+    </label>
+
     <div class="actions">
       <button id="radio-video-cancel" type="button">Cancel</button>
       <button id="radio-video-apply" type="button">Apply</button>
@@ -80,6 +85,11 @@
     const videoDialog = document.getElementById("radio-video");
     const scaleChoice = document.getElementById("radio-resolution-scale");
     const hidpiChoice = document.getElementById("radio-resolution-hidpi");
+    const dynamicChoice = document.getElementById("radio-resolution-dynamic");
+    const targetChoice = document.getElementById("radio-resolution-target");
+    function refreshDynamic() { targetChoice.disabled = !dynamicChoice.checked; }
+    dynamicChoice.addEventListener("change", refreshDynamic);
+
     let fpsWasm;
     let returnFocus;
     const canEdit = () => status.dataset.state === "ready" && !!fpsWasm;
@@ -131,14 +141,19 @@
     });
     videoTrigger.addEventListener("click", event => {
       if (!event.isTrusted || !canEdit() || modsDialog.open || videoDialog.open) return;
-      const [scale, hidpi] = fpsWasm.current_demo_resolution();
+      const [scale, hidpi, dynamic, target] = fpsWasm.current_demo_resolution();
       scaleChoice.value = String(scale);
       hidpiChoice.checked = hidpi;
+      dynamicChoice.checked = dynamic;
+      targetChoice.value = String(target);
+      refreshDynamic();
       try { videoDialog.showModal(); } catch { return; }
     });
     document.getElementById("radio-video-apply").addEventListener("click", event => {
       if (!event.isTrusted || !canEdit() || !videoDialog.open) return;
-      fpsWasm.configure_demo_resolution(Number(scaleChoice.value), hidpiChoice.checked);
+      if (dynamicChoice.checked && !targetChoice.reportValidity()) return;
+      fpsWasm.configure_demo_resolution(Number(scaleChoice.value), hidpiChoice.checked,
+        dynamicChoice.checked, targetChoice.valueAsNumber);
       videoDialog.close();
     });
     document.getElementById("radio-video-cancel").addEventListener("click", event => {
@@ -185,7 +200,8 @@
         if (profile === null || typeof profile !== "object" || Array.isArray(profile)) return [];
         const field = (key, type) => Object.hasOwn(profile, key) && typeof profile[key] === type
           ? profile[key] : undefined;
-        return [field("scale", "number"), field("hidpi", "boolean")];
+        return [field("scale", "number"), field("hidpi", "boolean"),
+          field("dynamic", "boolean"), field("targetFps", "number")];
       } catch {
         return [];
       }
