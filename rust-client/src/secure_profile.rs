@@ -50,6 +50,24 @@ impl AdmittedSecureSurvival {
     }
 }
 
+/// Separate typed scope for the existing two-cycle Creative fixture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmittedSecureCreative {
+    port: u16,
+}
+
+impl AdmittedSecureCreative {
+    pub(crate) fn admit(href: &str) -> Option<Self> {
+        explicit_loopback_port(href, "/local-secure-sandbox.html").map(|port| Self { port })
+    }
+
+    pub(crate) const fn username(self) -> &'static str { "RadioFixture" }
+
+    pub(crate) fn endpoint(self) -> String {
+        format!("wss://127.0.0.1:{}/local-direct-secure-sandbox", self.port)
+    }
+}
+
 fn explicit_loopback_port(href: &str, path: &str) -> Option<u16> {
     let port = href.strip_prefix("https://127.0.0.1:")?.strip_suffix(path)?;
     if !(1..=5).contains(&port.len()) || port.starts_with('0')
@@ -75,6 +93,29 @@ pub(crate) fn view_column([x, _, z]: [f32; 3]) -> Option<[i32; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_secure_creative_scope_cannot_admit_other_exact_pages() {
+        let good = "https://127.0.0.1:30290/local-secure-sandbox.html";
+        let permit = AdmittedSecureCreative::admit(good).unwrap();
+        assert_eq!(permit.endpoint(), "wss://127.0.0.1:30290/local-direct-secure-sandbox");
+        assert_eq!(permit.username(), "RadioFixture");
+        for path in ["local-sandbox", "local-secure-profile", "local-profile-select", "local-secure-survival"] {
+            assert_eq!(AdmittedSecureCreative::admit(&format!("https://127.0.0.1:30290/{path}.html")), None);
+        }
+        for href in [
+            "http://127.0.0.1:30290/local-secure-sandbox.html",
+            "https://127.0.0.1:443/local-secure-sandbox.html",
+            "https://127.0.0.1:030290/local-secure-sandbox.html",
+            "https://127.0.0.1:30290/local-secure-sandbox.html?other",
+            "https://127.0.0.1:30290/local-secure-sandbox.html#settings",
+            "https://localhost:30290/local-secure-sandbox.html",
+        ] {
+            assert_eq!(AdmittedSecureCreative::admit(href), None);
+        }
+        assert_eq!(AdmittedSecureSurvival::admit(good), None);
+        assert_eq!(AdmittedSecureProfile::admit(good), None);
+    }
 
     #[test]
     fn secure_survival_is_a_separate_fixed_page_and_endpoint() {
