@@ -381,6 +381,25 @@ pub fn start_webgpu(draw: js_sys::Function, count: u32) -> Result<(), JsValue> {
     )
 }
 
+/// Retire the isolated demo frame, never a live fixture. Delay releasing
+/// the callback so a rendering error can unwind its active Wasm call.
+#[wasm_bindgen]
+pub fn stop_demo() -> bool {
+    let retired = FRAME.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|frame| frame.fixture.is_none()) { slot.take() } else { None }
+    });
+    let Some(mut retired) = retired else { return false; };
+    if let Some(id) = retired.pending.take() {
+        let _ = retired.window.cancel_animation_frame(id);
+    }
+    retired.listeners.clear();
+    let callback = std::panic::AssertUnwindSafe(retired.callback);
+    let release = Closure::once_into_js(move || drop(callback));
+    retired.window.queue_microtask(release.unchecked_ref());
+    true
+}
+
 #[derive(Default)]
 struct Controls {
     input: Input,
