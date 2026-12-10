@@ -444,6 +444,7 @@ impl Drop for ProbeAbort {
 
 struct Probe {
     secure_profile: bool,
+    sealed_profile_ticket: Option<SandboxTicket>,
     secure_ready_epoch: Option<u64>,
     sandbox_ticket: Option<SandboxTicket>,
     survival_sandbox: bool,
@@ -477,6 +478,11 @@ impl Probe {
         }
         self.done = true;
         self.set_secure_ready(None);
+        if let Some(ticket) = self.sealed_profile_ticket {
+            if let Some(document) = self.window.document() {
+                sealed_profile_cycle(&document, |cycle| cycle.fail(ticket));
+            }
+        }
         let result = if let Some(ticket) = self.sandbox_ticket {
             // A pending owner is retired on every path other than the exact
             // close callback. That callback already transitioned the cycle.
@@ -863,6 +869,11 @@ impl Probe {
             || !self.window.document().is_some_and(|doc| trusted_sandbox_button(&doc, &event, "local-leave"))
         {
             return false;
+        }
+        if let Some(ticket) = self.sealed_profile_ticket {
+            let allowed = self.window.document().zip(self.sandbox_now()).and_then(|(doc, now)|
+                sealed_profile_cycle(&doc, |cycle| cycle.request_leave(ticket, now))).unwrap_or(false);
+            if !allowed { return false; }
         }
         self.set_secure_ready(None);
         self.leave_preview(owner);
@@ -4049,7 +4060,16 @@ pub fn probe_eagler_local_secure_survival(event: Option<Event>) -> Result<Object
     Ok(owner)
 }
 
-thread_local! { static USED_SECURE_PROFILE: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    static USED_SECURE_PROFILE_PICKER: Cell<bool> = const { Cell::new(false) };
+    static SEALED_PROFILE_CYCLE: RefCell<Option<SandboxDocument>> = const { RefCell::new(None) };
+}
+
+fn sealed_profile_cycle<T>(document: &Document, action: impl FnOnce(&mut DocumentCycle) -> T) -> Option<T> {
+    SEALED_PROFILE_CYCLE.with(|cell| cell.borrow_mut().as_mut()
+        .filter(|state| state.document.is_same_node(Some(document.as_ref())))
+        .map(|state| action(&mut state.cycle)))
+}
 
 fn current_sealed_profile(window: &Window) -> Option<crate::secure_profile::AdmittedSecureProfile> {
     if !Reflect::get(window.as_ref(), &JsValue::from_str("isSecureContext")).ok()?.as_bool()? {
@@ -4060,7 +4080,7 @@ fn current_sealed_profile(window: &Window) -> Option<crate::secure_profile::Admi
     crate::secure_profile::AdmittedSecureProfile::admit(&href)
 }
 
-/// Open the one sealed profile; no caller-provided host, identity or options.
+/// The same sealed page, with no caller-controlled destination or options.
 #[wasm_bindgen]
 pub fn probe_eagler_local_secure_profile(event: Option<Event>) -> Result<Object, JsValue> {
     let invalid = || JsValue::from_str("Secure local profile requires its exact HTTPS loopback page");
@@ -4070,10 +4090,25 @@ pub fn probe_eagler_local_secure_profile(event: Option<Event>) -> Result<Object,
     if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document, event, "local-join")) {
         return Err(JsValue::from_str("Secure local profile Join requires a trusted click"));
     }
-    if USED_SECURE_PROFILE.with(|used| used.replace(true)) {
-        return Err(JsValue::from_str("Secure local profile allows one Join per document"));
-    }
-    start_admitted_secure_profile(profile, true)
+    let now = sandbox_clock(&window).ok_or_else(invalid)?;
+    let ticket = SEALED_PROFILE_CYCLE.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let state = cell.get_or_insert_with(|| SandboxDocument{document:document.clone(),cycle:DocumentCycle::default()});
+        if !state.document.is_same_node(Some(document.as_ref())) { return Err(invalid()); }
+        state.cycle.join(now).map_err(|_| JsValue::from_str("Secure local profile Join is not available"))
+    })?;
+    let result = start_admitted_secure_profile(profile, Some(ticket));
+    if result.is_err() { sealed_profile_cycle(&document, |cycle| cycle.fail(ticket)); }
+    result
+}
+
+/// Observe rejoin availability without opening transport or reserving a ticket.
+#[wasm_bindgen]
+pub fn can_rejoin_local_secure_profile() -> bool {
+    let Some(window) = web_sys::window() else { return false; };
+    current_sealed_profile(&window).is_some() && window.document().zip(sandbox_clock(&window))
+        .and_then(|(document, now)| sealed_profile_cycle(&document, |cycle| cycle.rejoin_ready(now)))
+        .unwrap_or(false)
 }
 
 /// Read a current owned selection only during its original trusted Join event.
@@ -4099,16 +4134,16 @@ pub fn probe_eagler_local_profile_select(event: Option<Event>) -> Result<Object,
     let value = Reflect::get(choice.as_ref(), &JsValue::from_str("value"))
         .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
     let profile = crate::secure_profile::AdmittedSecureProfile::admit_selected(&href, &value).ok_or_else(invalid)?;
-    if USED_SECURE_PROFILE.with(|used| used.replace(true)) {
+    if USED_SECURE_PROFILE_PICKER.with(|used| used.replace(true)) {
         return Err(JsValue::from_str("Local profile selection allows one Join per document"));
     }
-    start_admitted_secure_profile(profile, false)
+    start_admitted_secure_profile(profile, None)
 }
 
-fn start_admitted_secure_profile(profile: crate::secure_profile::AdmittedSecureProfile, passive_readbacks: bool) -> Result<Object, JsValue> {
+fn start_admitted_secure_profile(profile: crate::secure_profile::AdmittedSecureProfile, ticket: Option<SandboxTicket>) -> Result<Object, JsValue> {
     let output = Object::new();
     let done = local_direct_live_impl(&profile.endpoint(), profile.username(),
-        DirectFixtureOptions { secure_profile: Some(profile), secure_passive_readbacks: passive_readbacks, jump_probe: true, ..Default::default() },
+        DirectFixtureOptions { secure_profile: Some(profile), sealed_profile_ticket: ticket, secure_passive_readbacks: ticket.is_some(), jump_probe: true, ..Default::default() },
         None, Some(output.clone()))?;
     if !Reflect::set(&output, &JsValue::from_str("done"), &done)? {
         return Err(JsValue::from_str("Could not mount the owned secure profile result"));
@@ -4119,6 +4154,7 @@ fn start_admitted_secure_profile(profile: crate::secure_profile::AdmittedSecureP
 #[derive(Default)]
 struct DirectFixtureOptions {
     secure_profile: Option<crate::secure_profile::AdmittedSecureProfile>,
+    sealed_profile_ticket: Option<SandboxTicket>,
     secure_passive_readbacks: bool,
     secure_survival: Option<(crate::secure_profile::AdmittedSecureSurvival, Object)>,
     secure_creative: Option<(crate::secure_profile::AdmittedSecureCreative, Object, SandboxTicket)>,
@@ -4195,7 +4231,8 @@ fn local_direct_live_impl(
         }
         // Reconstruct the fixed read-only options, rather than inheriting
         // any capability from other direct fixture callers.
-        (DirectFixtureOptions { jump_probe: true, secure_passive_readbacks: options.secure_passive_readbacks,
+        (DirectFixtureOptions { jump_probe: true, sealed_profile_ticket: options.sealed_profile_ticket,
+            secure_passive_readbacks: options.secure_passive_readbacks,
             ..Default::default() }, true)
     } else {
         fixture_port(url)
@@ -4386,6 +4423,7 @@ fn local_direct_live_impl(
         options.sandbox_operator,
         options.survival_sandbox_operator,
         secure_profile,
+        options.sealed_profile_ticket,
     )
 }
 
@@ -4459,6 +4497,7 @@ fn local_login_impl(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -4482,6 +4521,7 @@ fn start_probe(
     sandbox_operator: Option<(Object, SandboxTicket)>,
     survival_operator: Option<Object>,
     secure_profile: bool,
+    sealed_profile_ticket: Option<SandboxTicket>,
 ) -> Result<Promise, JsValue> {
     let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
@@ -4513,6 +4553,7 @@ fn start_probe(
             .then(DirectObservationProof::default);
         let probe = Rc::new(RefCell::new(Probe {
             secure_profile,
+            sealed_profile_ticket,
             secure_ready_epoch: None,
             sandbox_ticket: sandbox_operator.as_ref().map(|(_, ticket)| *ticket),
             survival_sandbox: survival_operator.is_some(),
@@ -4750,6 +4791,15 @@ fn start_probe(
                 } else {
                     Err(JsValue::from_str("Direct local preview disconnected without acknowledged Leave"))
                 };
+                let result = if let Some(ticket) = state.sealed_profile_ticket {
+                    let verified = state.window.document().zip(state.sandbox_now()).and_then(|(document, now)|
+                        sealed_profile_cycle(&document, |cycle|
+                            cycle.finish(ticket, now, owned_event && event.was_clean(), event.code(), result.is_ok())))
+                        .unwrap_or(false);
+                    if result.is_ok() && !verified {
+                        Err(JsValue::from_str("Secure local profile Leave ownership not confirmed"))
+                    } else { result }
+                } else { result };
                 state.settle(result);
                 return;
             }
