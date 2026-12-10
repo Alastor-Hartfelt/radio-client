@@ -20,3 +20,6 @@ kbd { padding:.04em .26em; border:1px solid #536987; border-radius:.24rem; font-
 #local-store { min-block-size:2.75rem; padding:.55rem 1rem; border:1px solid transparent; border-radius:.6rem; background:#77ddd7; color:#08212a; font:inherit; font-weight:750; }
 #local-store:disabled { background:#233852; color:#d2ddef; }
 #local-store:focus-visible { outline:3px solid #fbd788; outline-offset:3px; }
+
+#local-secure-craft-touch #fixture-touch-use-table { display:block; min-inline-size:44px; min-block-size:44px; touch-action:none; font:inherit; }
+#local-secure-craft-touch #fixture-touch-use-table[data-held="true"] { background:#253a57; color:#eef5ff; }
