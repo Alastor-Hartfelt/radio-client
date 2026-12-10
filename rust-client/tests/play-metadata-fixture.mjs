@@ -129,7 +129,13 @@ try {
     const canvas = page.locator('#game');
     const expected = presentationRoutes.includes(path) ? presentationFrames(path) : expectedMetadata(path);
     const labels = expected.map(frame => frame[0]);
-    const sentBefore = sent.length;
+    // The WebSocket peer can finish receiving the spawn echo before Chrome
+    // has delivered its corresponding inspector events to the test process.
+    // Fence on the exact nine startup frames before sending new metadata.
+    const expectedStartup = expectedDirectPlayTrace('/terrain').length;
+    await until(() => sent.length >= expectedStartup, 'Chromium inspector did not report the exact startup frames');
+    assert.equal(sent.length, expectedStartup, 'unexpected frame before staged Play metadata');
+    const sentBefore = expectedStartup;
     const start = () => frames.findIndex(body => Buffer.isBuffer(body) && body.equals(expected[0]));
 
     peer.sendMetadata();
