@@ -40,3 +40,21 @@ kbd { color:#f8e7bf; font:inherit; font-weight:700; }
 #game[data-secure-profile-canvas][data-fixture-render-active="true"][data-secure-profile-ready="true"][data-touch-look-enabled="true"] {
   touch-action:none;
 }
+
+/* Passive readbacks on the sealed profile; no inline styles under CSP. */
+#local-preview-vitals { margin-block-start:1rem; padding:.75rem 1rem; border:1px solid #304464; border-radius:.65rem; }
+#local-preview-vitals h2 { font-size:1rem; margin:0 0 .5rem; color:#b9ddd8; }
+#local-preview-vitals dl { display:flex; flex-wrap:wrap; gap:.45rem; margin:0; }
+#local-preview-vitals dl > div:not([hidden]) { flex:1 0 7rem; border:1px solid #304464; border-radius:.45rem; padding:.3rem .6rem; background:#162438; }
+#local-preview-vitals dt { font-size:.8rem; color:#bccce1; }
+#local-preview-vitals dd { margin:0; font-variant-numeric:tabular-nums; font-weight:650; }
+#local-preview-inventory { margin-block-start:1rem; padding:.65rem 1rem; border:1px solid #304464; border-radius:.65rem; }
+#local-preview-inventory summary { min-block-size:2.75rem; align-content:center; cursor:pointer; font-weight:650; }
+#local-preview-inventory summary:focus-visible { outline:3px solid #fbd788; outline-offset:3px; }
+#local-preview-inventory-status { margin-block:.5rem; }
+#local-preview-inventory #fixture-readonly-inventory { display:block; pointer-events:none; }
+#local-preview-inventory :is(#fixture-readonly-hotbar,#fixture-readonly-equipment) {
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(min(9rem,100%),1fr));
+  gap:.375rem; list-style:none; padding:0; margin:.5rem 0;
+}
+#local-preview-inventory .fixture-readonly-hotbar-slot[aria-current="true"] { font-weight:600; }
