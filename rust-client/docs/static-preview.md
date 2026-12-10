@@ -45,3 +45,29 @@ check verifies the same files again after rendering, without repackaging
 or deleting the caller's artifact. The manifest records integrity, not a
 signature or an attestation. This workflow does not upload or deploy
 anything on its own.
+
+Automatic startup checks for the browser's WebGPU API before requesting
+the optional WebGPU module. If the API is unavailable, it goes directly to
+WebGL2 without fetching that module. Explicit WebGPU mode still reports
+that it is unavailable; an API that fails only during initialization still
+takes the existing fresh-canvas fallback in automatic mode.
+
+The browser CI entry runs the same checked-in serial commands in two
+parallel shards, each in its original order. Both shards must succeed
+before CI can upload the preview. The unsharded list remains available as
+`npm run test:browser:serial` for diagnosis. This changes test scheduling,
+not renderer selection or the package's contents.
+
+For automatic mode, a reported runtime WebGPU loss also retires the old
+standalone Rust frame and switches once to a fresh WebGL2 canvas. The
+session-only video settings persist, but the demo camera restarts.
+Repeated stale failures cannot replace the recovered canvas. Forced
+WebGPU reports the failure instead. The new retire entry explicitly
+rejects a live native preview handle. Browser regressions inject a
+simulated runtime GPU failure, then check real WebGL2 terrain and
+movement rather than treating the mock draw as hardware WebGPU proof.
+
+The owned native 26.2 Creative regression stayed separate from these
+standalone changes. On the exact package, Android-emulated coarse input
+worked across two TLS lifetimes with the original edit census and actor
+retirement. Recovery of the standalone demo never reopened a game socket.
