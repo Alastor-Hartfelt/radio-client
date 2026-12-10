@@ -11,10 +11,11 @@ import {chromium} from 'playwright';
 import {WebSocketServer} from 'ws';
 import {createDirectInteractivePeer} from './direct-interactive-peer.mjs';
 const menuId=2, media=process.argv[2]??'--touch';
-assert.ok(['--touch','--desktop','--recipes','--recipes-revoked'].includes(media));
+assert.ok(['--touch','--desktop','--recipes','--recipes-revoked','--recipes-unrelated'].includes(media));
 const advertised=media.startsWith('--recipes');
 const revoked=media==='--recipes-revoked';
-const chosen=revoked ? [103] : [0xb4, 2];
+const unrelated=media==='--recipes-unrelated';
+const chosen=revoked||unrelated ? [103] : [0xb4, 2];
 const coarse=media==='--touch';
 const host='127.0.0.1';
 const html=advertised?'/local-secure-craft-recipes.html':'/local-secure-craft-storage.html';
@@ -205,6 +206,12 @@ try{
       await fence('client remains active after denied fill');
       assert.equal(fills,0);
     } else {
+      if(unrelated) {
+        // The book still contains the one-plank decoy with ID 7.
+        session.peer.sendPlay(Buffer.from([0x4b,1,7]));
+        await fence('unrelated removal reached the client');
+        assert.ok(await fill.isEnabled(),'removing the decoy must not retract the valid recipe');
+      }
       allowFill=true;
       await fill.click();
       await until(async()=>fills===1&&await page.locator('#fixture-craft-pickup').isEnabled(),
