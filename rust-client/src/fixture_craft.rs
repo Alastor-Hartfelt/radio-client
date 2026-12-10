@@ -6,6 +6,7 @@
 use crate::{
     client_inventory::MAX_CONTAINER_REVISION,
     container_click::{self, ContainerClickError},
+    craft_storage::CraftStoragePlan,
     crafting_wire::{self, CraftingWireError, OpenScreen, CRAFTING_TABLE_MENU_ID},
     inventory_wire::{InventoryPacket, ItemStack, MAX_STACK_COUNT},
 };
@@ -31,6 +32,8 @@ pub enum FixtureCraftAuthorization {
     LoopbackOakPlanksWithPickup,
     /// Require a preceding armed table interaction; bind the server-assigned ID once.
     AimedLoopbackOakPlanksWithPickup,
+    /// Explicit permission for one more primary click into empty storage.
+    AimedLoopbackOakPlanksWithStorage,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -44,6 +47,8 @@ pub enum FixtureCraftStatus {
     OutputAvailable,
     PickupPending,
     PickupConfirmed,
+    StoragePending,
+    StorageConfirmed,
     NotConfirmed,
     Closed,
     Disconnected,
@@ -72,6 +77,7 @@ pub enum FixtureCraftError {
     NotReady,
     AlreadyRequested,
     PickupAlreadyRequested,
+    StorageAlreadyRequested,
     Click(ContainerClickError),
     Wire(CraftingWireError),
 }
@@ -107,6 +113,8 @@ pub struct FixtureCraft {
     snapshot: Option<CraftSnapshot>,
     submitted: Option<Request>,
     pickup: Option<PickupRequest>,
+    storage_allowed: bool,
+    storage: Option<CraftStoragePlan>,
 }
 
 impl FixtureCraft {
@@ -154,8 +162,9 @@ impl FixtureCraft {
             return Err(FixtureCraftError::AlreadyArmed);
         }
         self.pickup_enabled = authorization != FixtureCraftAuthorization::LoopbackOakPlanks;
-        self.aimed_menu =
-            authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithPickup;
+        self.storage_allowed = authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorage;
+        self.aimed_menu = self.storage_allowed
+            || authorization == FixtureCraftAuthorization::AimedLoopbackOakPlanksWithPickup;
         self.status = FixtureCraftStatus::WaitingForMenu;
         Ok(())
     }
@@ -164,6 +173,7 @@ impl FixtureCraft {
     /// its Direct-only picking capability.
     pub(crate) fn disable_pickup(&mut self) {
         self.pickup_enabled = false;
+        self.storage_allowed = false;
     }
 
     /// A menu is authoritative only after the accepted Open Screen in its
@@ -227,6 +237,8 @@ impl FixtureCraft {
                 | Status::OutputAvailable
                 | Status::PickupPending
                 | Status::PickupConfirmed
+                | Status::StoragePending
+                | Status::StorageConfirmed
         ) {
             return Ok(false);
         }
@@ -302,6 +314,22 @@ impl FixtureCraft {
         for stack in slots.iter().copied().chain([carried]) {
             checked_stack(stack)?;
         }
+        if let Some(storage) = &self.storage {
+            let (_, original_revision, _, _) = storage.click_fields();
+            if revision == original_revision {
+                return Ok(false);
+            }
+            checked_revision(Some(original_revision), revision)?;
+            let snapshot = CraftSnapshot { container_id, revision, slots, carried };
+            self.latest_revision = Some(revision);
+            self.status = if storage.confirms(&snapshot) {
+                Status::StorageConfirmed
+            } else {
+                Status::NotConfirmed
+            };
+            self.store_snapshot(snapshot);
+            return Ok(true);
+        }
         if let Some(pickup) = &self.pickup {
             if revision == pickup.before.revision {
                 return Ok(false);
@@ -362,7 +390,9 @@ impl FixtureCraft {
 
     fn withdraw_snapshot(&mut self) {
         self.snapshot = None;
-        self.status = if self.pickup.is_some() {
+        self.status = if self.storage.is_some() {
+            FixtureCraftStatus::StoragePending
+        } else if self.pickup.is_some() {
             FixtureCraftStatus::PickupPending
         } else if self.submitted.is_some() {
             FixtureCraftStatus::FillPending
@@ -448,13 +478,35 @@ impl FixtureCraft {
         Ok(packet)
     }
 
-    /// A ghost display is not output; the bounded peer may report rejection
-    /// this way. No decoding of general recipe catalogs is needed here.
+    /// Check the current complete menu without reserving a click.
+    pub(crate) fn storage_preflight(&self, slot: usize) -> Option<CraftStoragePlan> {
+        if !self.storage_allowed || self.storage.is_some() {
+            return None;
+        }
+        let plan = CraftStoragePlan::from_confirmed_pickup(self, slot)?;
+        let (container, revision, _, _) = plan.click_fields();
+        (self.bound_container_id == Some(container) && self.latest_revision == Some(revision)).then_some(plan)
+    }
+
+    /// Consume the one scoped storage authorization before handing out bytes.
+    /// Only the next complete exact readback can update the visible inventory.
+    pub(crate) fn prepare_storage(&mut self, slot: usize) -> Result<(i32, Vec<u8>), FixtureCraftError> {
+        if self.storage.is_some() {
+            return Err(FixtureCraftError::StorageAlreadyRequested);
+        }
+        let plan = self.storage_preflight(slot).ok_or(FixtureCraftError::NotReady)?;
+        let request = container_click::encode_craft_storage(&plan);
+        self.storage = Some(plan);
+        self.status = FixtureCraftStatus::StoragePending;
+        Ok(request)
+    }
+
+    /// A ghost display is not output or storage authority.
     pub fn observe_ghost(&mut self, container_id: i32) {
         if self.bound_container_id.is_some()
             && ((self.aimed_menu && self.bound_container_id != Some(container_id))
                 || (self.bound_container_id == Some(container_id)
-                    && matches!(self.status, FixtureCraftStatus::FillPending | FixtureCraftStatus::PickupPending)))
+                    && matches!(self.status, FixtureCraftStatus::FillPending | FixtureCraftStatus::PickupPending | FixtureCraftStatus::StoragePending)))
         {
             self.invalidate();
         }
@@ -464,7 +516,7 @@ impl FixtureCraft {
         match self.bound_container_id {
             Some(bound) if bound == container_id => {
                 if self.aimed_menu {
-                    self.close_proof = if self.pickup_cursor().is_some() {
+                    self.close_proof = if self.pickup_cursor().is_some() || self.status == FixtureCraftStatus::StorageConfirmed {
                         FixtureCraftCloseProof::OwnerClosedAfterConfirmedPickup
                     } else {
                         FixtureCraftCloseProof::OwnerClosed
@@ -493,6 +545,7 @@ impl FixtureCraft {
             self.latest_revision = None;
             self.submitted = None;
             self.pickup = None;
+            self.storage = None;
         }
     }
 
@@ -701,6 +754,65 @@ mod tests {
             assert_eq!(fixture.pickup_cursor(), PLANKS);
             assert_eq!(fixture.output(), None);
         }
+    }
+
+    fn picked_for_storage(authorization: FixtureCraftAuthorization) -> FixtureCraft {
+        let mut craft = FixtureCraft::default();
+        craft.arm(authorization).unwrap();
+        craft.observe_aimed_open(&decode_open_screen(OPEN).unwrap()).unwrap();
+        craft.observe_inventory(&contents(1, false)).unwrap();
+        craft.prepare_fill().unwrap();
+        craft.observe_inventory(&contents(2, true)).unwrap();
+        craft.prepare_pickup().unwrap();
+        craft.observe_inventory(&pickup_contents(3)).unwrap();
+        assert_eq!(craft.pickup_cursor(), PLANKS);
+        craft
+    }
+
+    fn stored_contents(revision: i32) -> InventoryPacket {
+        let mut packet = pickup_contents(revision);
+        if let InventoryPacket::Content { slots, carried, .. } = &mut packet {
+            slots[11] = PLANKS;
+            *carried = None;
+        }
+        packet
+    }
+
+    #[test]
+    fn storage_requires_its_distinct_arm_and_confirming_whole_snapshot() {
+        let mut legacy = picked_for_storage(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithPickup);
+        assert_eq!(legacy.prepare_storage(11), Err(FixtureCraftError::NotReady));
+        let mut craft = picked_for_storage(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorage);
+        let before = craft.snapshot().unwrap().clone();
+        assert_eq!(craft.prepare_storage(10), Err(FixtureCraftError::NotReady));
+        assert_eq!(craft.prepare_storage(11), Ok((0x12, vec![2,3,0,11,0,0,1,0,11,1,63,4,0,0,0])));
+        assert_eq!(craft.snapshot(), Some(&before));
+        assert_eq!(craft.status(), FixtureCraftStatus::StoragePending);
+        assert_eq!(craft.prepare_storage(12), Err(FixtureCraftError::StorageAlreadyRequested));
+        assert_eq!(craft.observe_inventory(&stored_contents(3)), Ok(false));
+        craft.observe_inventory(&InventoryPacket::Cursor(None)).unwrap();
+        assert_eq!(craft.snapshot(), None);
+        assert_eq!(craft.status(), FixtureCraftStatus::StoragePending);
+        craft.observe_inventory(&stored_contents(4)).unwrap();
+        assert_eq!(craft.status(), FixtureCraftStatus::StorageConfirmed);
+        assert_eq!(craft.snapshot().unwrap().slots[11], PLANKS);
+        assert_eq!(craft.snapshot().unwrap().carried,None);
+        craft.observe_close(2);
+        assert_eq!(craft.close_proof(), FixtureCraftCloseProof::OwnerClosedAfterConfirmedPickup);
+    }
+
+    #[test]
+    fn storage_rejects_mismatched_delta_without_retry() {
+        let mut craft = picked_for_storage(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorage);
+        craft.prepare_storage(11).unwrap();
+        let mut bad = stored_contents(4);
+        if let InventoryPacket::Content { slots, .. } = &mut bad {
+            slots[10] = None;
+        }
+        craft.observe_inventory(&bad).unwrap();
+        assert_eq!(craft.status(), FixtureCraftStatus::NotConfirmed);
+        assert_eq!(craft.snapshot(), None);
+        assert_eq!(craft.prepare_storage(11), Err(FixtureCraftError::NotReady));
     }
 
     #[test]
