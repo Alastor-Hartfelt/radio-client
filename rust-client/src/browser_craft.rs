@@ -285,8 +285,9 @@ mod dom {
 
             let root = document.create_element("section")?;
             root.set_id(SECTION_ID);
+            let external_css = document.get_element_by_id("local-secure-craft-shell").is_some();
             root.set_attribute("aria-labelledby", HEADING_ID)?;
-            root.set_attribute("style", "margin-block:1rem;padding:.75rem;border:1px solid currentColor;border-radius:.35rem")?;
+            if !external_css { root.set_attribute("style", "margin-block:1rem;padding:.75rem;border:1px solid currentColor;border-radius:.35rem")?; }
 
             let heading = document.create_element("h2")?;
             heading.set_id(HEADING_ID);
@@ -310,7 +311,7 @@ mod dom {
             button.set_attribute("type", "button")?;
             button.set_attribute("disabled", "")?;
             button.set_attribute("aria-describedby", &format!("{HELP_ID} {STATUS_ID}"))?;
-            button.set_attribute("style", "font:inherit;padding:.4rem .65rem")?;
+            if !external_css { button.set_attribute("style", "font:inherit;padding:.4rem .65rem")?; }
             button.set_text_content(Some("Request one recipe fill"));
             root.append_child(&button)?;
 
@@ -331,7 +332,7 @@ mod dom {
                 button.set_attribute("type", "button")?;
                 button.set_attribute("disabled", "")?;
                 button.set_attribute("aria-describedby", &format!("{HELP_ID} {STATUS_ID}"))?;
-                button.set_attribute("style", "font:inherit;padding:.4rem .65rem")?;
+                if !external_css { button.set_attribute("style", "font:inherit;padding:.4rem .65rem")?; }
                 button.set_text_content(Some("Take one confirmed result"));
                 root.append_child(&button)?;
 
