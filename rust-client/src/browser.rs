@@ -2160,7 +2160,18 @@ fn start(
         None
     };
 
-    let touch_controls = if secure_preview_touch {
+    let secure_creative_touch = sandbox.as_ref().is_some_and(|(state, _)| {
+        state.borrow().secure_creative_view
+            && window.navigator().max_touch_points() > 0
+            && media("(any-pointer: coarse)")
+    });
+    let touch_controls = if secure_creative_touch {
+        let mount = document.get_element_by_id("local-secure-sandbox-touch")
+            .ok_or_else(|| err("Missing secure Creative movement mount."))?;
+        let control = TouchControls::mount_secure_creative_movement(&mount, &canvas)?;
+        mount.remove_attribute("hidden")?;
+        Some(control)
+    } else if secure_preview_touch {
         let parent = document.get_element_by_id("local-secure-profile-touch")
             .ok_or_else(|| err("Missing Secure Profile touch controls container."))?;
         Some(TouchControls::mount_secure_readonly_profile(&parent, &canvas)?)
@@ -2521,6 +2532,24 @@ fn start(
                 cancel_sandbox_input(&canvas, input, state);
             }
         }
+        if secure_creative_touch {
+            let mounted = document.get_element_by_id("local-secure-sandbox-touch")
+                .and_then(|mount| mount.query_selector("[data-mode='secure-creative-movement']").ok().flatten());
+            let visible = mounted.is_some_and(|panel| {
+                let bounds = panel.get_bounding_client_rect();
+                let width = browser.inner_width().ok().and_then(|n| n.as_f64()).unwrap_or(0.0);
+                let height = browser.inner_height().ok().and_then(|n| n.as_f64()).unwrap_or(0.0);
+                panel.is_connected() && bounds.width() >= 44.0 && bounds.height() >= 44.0
+                    && bounds.left() < width && bounds.top() < height && bounds.right() > 0.0 && bounds.bottom() > 0.0
+            });
+            let drawn = sandbox.as_ref().is_some_and(|(state, input)| {
+                let world = state.borrow();
+                input.borrow().drawn.is_some_and(|proof| proof.epoch == world.motion_epoch && proof.scene == world.scene_stamp)
+            });
+            if let Some(input) = &touch_input {
+                input.set_secure_ready(sandbox_motion_ready && grounded == Some(true) && drawn && visible);
+            }
+        }
         let look_ready = if let Some(look) = &preview_look {
             let bounds = canvas.get_bounding_client_rect();
             let width = browser.inner_width().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
@@ -2758,7 +2787,8 @@ fn start(
         let (dx, dy, side, forward) = if let Some((_, input)) = &sandbox {
             let mut control = input.borrow_mut();
             let [x, y] = std::mem::take(&mut control.delta);
-            let [s, f] = control.keys.movement();
+            let stick = secure_creative_touch.then(|| touch_input.as_ref().map(TouchInput::sample)).flatten();
+            let [s, f] = stick.filter(|held| held.active).map_or_else(|| control.keys.movement(), |held| held.movement);
             if sandbox_motion_ready { (x, y, s, f) } else { (0.0, 0.0, 0.0, 0.0) }
         } else if let Some(state) = roundtrip.as_ref() {
             (dx, dy, 0.0, roundtrip_browser::direction(state, fixture_canvas_active(&document, &canvas), motion_ready))
