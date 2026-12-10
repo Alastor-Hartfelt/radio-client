@@ -122,3 +122,17 @@ verified fresh grounded movement and a signed heartbeat without reconnect.
 Stock clients may acknowledge their own close locally; this explicit
 fixture notice is not a promise about arbitrary servers or upstream
 WebSocket teardown.
+
+### Server-advertised recipe draft
+
+The separate HTTPS loopback recipe fixture now uses the server's current
+display ID for one supported oak-log recipe. The ordinary local fixture
+keeps the fixed ID agreement. Native protocol-776 serialization confirmed
+two distinct IDs and the removal packet. Packaged Chromium tests require
+a complete book bundle to enable a trusted fill, reject a decoy, and keep
+fill disabled after revocation. Storage and close keep their existing
+inventory and authority gates.
+
+This is not a general book or a public route. An independent test through
+the owned EaglerX/Velocity stack must still confirm the exact native craft,
+storage, menu closure, and resumed movement on the same connection.
