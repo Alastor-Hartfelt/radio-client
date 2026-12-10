@@ -3976,8 +3976,39 @@ pub fn probe_eagler_local_survival_sandbox(event: Option<Event>) -> Result<Objec
     Ok(output)
 }
 
+thread_local! { static USED_SECURE_PROFILE: Cell<bool> = const { Cell::new(false) }; }
+
+/// Open the one sealed profile; no caller-provided host, identity or options.
+#[wasm_bindgen]
+pub fn probe_eagler_local_secure_profile(event: Option<Event>) -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Secure local profile requires its exact HTTPS loopback page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    if Reflect::get(window.as_ref(), &JsValue::from_str("isSecureContext")).ok()
+        .and_then(|value| value.as_bool()) != Some(true) {
+        return Err(invalid());
+    }
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let profile = crate::secure_profile::AdmittedSecureProfile::admit(&href).ok_or_else(invalid)?;
+    let document = window.document().ok_or_else(invalid)?;
+    if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document, event, "local-join")) {
+        return Err(JsValue::from_str("Secure local profile Join requires a trusted click"));
+    }
+    if USED_SECURE_PROFILE.with(|used| used.replace(true)) {
+        return Err(JsValue::from_str("Secure local profile allows one Join per document"));
+    }
+    let output = Object::new();
+    let done = local_direct_live_impl(&profile.endpoint(), "RadioFixture",
+        DirectFixtureOptions { secure_profile: Some(profile), jump_probe: true, ..Default::default() },
+        None, Some(output.clone()))?;
+    if !Reflect::set(&output, &JsValue::from_str("done"), &done)? { return Err(invalid()); }
+    Ok(output)
+}
+
 #[derive(Default)]
 struct DirectFixtureOptions {
+    secure_profile: Option<crate::secure_profile::AdmittedSecureProfile>,
     survival_sandbox_operator: Option<Object>,
     sandbox_operator: Option<(Object, SandboxTicket)>,
     creative_roundtrip: bool,
@@ -4028,9 +4059,19 @@ fn local_direct_live_impl(
     observation: Option<(Object, i32)>,
     preview: Option<Object>,
 ) -> Result<Promise, JsValue> {
-    fixture_port(url)
-        .ok_or_else(|| JsValue::from_str("direct fixture requires ws://127.0.0.1:<port>"))?;
-    let secure_profile = false;
+    let (options, secure_profile) = if let Some(profile) = options.secure_profile {
+        if url != profile.endpoint() || username != "RadioFixture" || preview.is_none()
+            || observation.is_some() {
+            return Err(JsValue::from_str("Secure local profile admission failed"));
+        }
+        // Reconstruct the fixed read-only options, rather than inheriting
+        // any capability from other direct fixture callers.
+        (DirectFixtureOptions { jump_probe: true, ..Default::default() }, true)
+    } else {
+        fixture_port(url)
+            .ok_or_else(|| JsValue::from_str("direct fixture requires ws://127.0.0.1:<port>"))?;
+        (options, false)
+    };
     let mut session = DirectPlay::new_live(username)
         .map_err(|e| JsValue::from_str(&format!("invalid direct fixture request: {e:?}")))?;
     session
