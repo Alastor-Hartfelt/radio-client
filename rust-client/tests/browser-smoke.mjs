@@ -50,7 +50,7 @@ try {
   const fetched = new Set();
   if (staticArtifact) {
     for (const missing of ['/local-preview.html','/local-sandbox.html','/local-survival-sandbox.html',
-      '/local-secure-profile.html','/local-direct-secure-profile','/pkg/radio_rust_web.d.ts','/build.py']) {
+      '/local-secure-profile.html','/local-profile-select.html','/local-profile-select.js','/local-direct-secure-profile','/pkg/radio_rust_web.d.ts','/build.py']) {
       const response = await fetch(origin + missing, {redirect:'manual'});
       assert.equal(response.status, 404, missing);
       await response.arrayBuffer();
