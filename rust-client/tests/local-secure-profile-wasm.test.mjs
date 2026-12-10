@@ -4,15 +4,26 @@ import {createServer} from 'node:http';
 import {test} from 'node:test';
 import {chromium} from 'playwright';
 
-const assets = new Map([
-  ['/local-secure-profile.html', 'text/html; charset=utf-8'],
-  ['/local-secure-profile.js', 'text/javascript; charset=utf-8'],
-  ['/local-creative-roundtrip.css', 'text/css; charset=utf-8'],
-  ['/pkg/radio_rust_web.js', 'text/javascript; charset=utf-8'],
-  ['/pkg/radio_rust_web_bg.wasm', 'application/wasm'],
-]);
-
-test('packaged secure profile and direct Wasm binder both reject HTTP loopback', {timeout:18000}, async () => {
+const surfaces = [
+  {page:'/local-secure-profile.html',script:'/local-secure-profile.js',
+    exported:'probe_eagler_local_secure_profile',
+    error:'Secure local profile requires its exact HTTPS loopback page'},
+  {page:'/local-secure-survival.html',script:'/local-survival-sandbox.js',
+    exported:'probe_eagler_local_secure_survival',
+    error:'Secure local Survival requires its exact HTTPS loopback page'},
+  {page:'/local-secure-sandbox.html',script:'/local-sandbox.js',
+    exported:'probe_eagler_local_secure_sandbox',
+    error:'Secure local Creative sandbox requires its exact HTTPS loopback page'},
+];
+for(const surface of surfaces){
+test(`packaged ${surface.page} and its Rust binder both reject HTTP loopback`, {timeout:18000}, async () => {
+  const assets = new Map([
+    [surface.page, 'text/html; charset=utf-8'],
+    [surface.script, 'text/javascript; charset=utf-8'],
+    ['/local-creative-roundtrip.css', 'text/css; charset=utf-8'],
+    ['/pkg/radio_rust_web.js', 'text/javascript; charset=utf-8'],
+    ['/pkg/radio_rust_web_bg.wasm', 'application/wasm'],
+  ]);
   const seen = new Set();
   let upgrades = 0;
   const server = createServer(async (req, res) => {
@@ -50,7 +61,7 @@ test('packaged secure profile and direct Wasm binder both reject HTTP loopback',
         },
       });
     });
-    await page.goto(origin + '/local-secure-profile.html');
+    await page.goto(origin + surface.page);
     assert.equal(await page.locator('#local-session-status').getAttribute('data-state'), 'blocked');
     const join = page.locator('#local-join');
     assert.equal(await join.isDisabled(), true);
@@ -58,17 +69,17 @@ test('packaged secure profile and direct Wasm binder both reject HTTP loopback',
     assert.equal(seen.has('/pkg/radio_rust_web.js'), false);
     // Chromium treats HTTP loopback as potentially trustworthy. The raw
     // Rust entry still requires HTTPS even for a real enabled trusted click.
-    await page.evaluate(async () => {
+    await page.evaluate(async exported => {
       const pkg = await import('/pkg/radio_rust_web.js');
       await pkg.default();
       const join = document.getElementById('local-join');
       join.disabled = false;
       join.addEventListener('click', event => {
         globalThis.secureFixtureEvent = event.isTrusted;
-        try { pkg.probe_eagler_local_secure_profile(event); }
+        try { pkg[exported](event); }
         catch (error) { globalThis.secureFixtureRejection = String(error); }
       }, {once:true});
-    });
+    },surface.exported);
     await join.click();
     const proof = await page.evaluate(() => ({
       potentiallyTrustworthy: globalThis.isSecureContext,
@@ -79,7 +90,7 @@ test('packaged secure profile and direct Wasm binder both reject HTTP loopback',
     assert.deepEqual(proof, {
       potentiallyTrustworthy:true,
       trusted:true,
-      rejection:'Secure local profile requires its exact HTTPS loopback page',
+      rejection:surface.error,
       attempts:0,
     });
     assert.equal(upgrades, 0);
@@ -89,3 +100,4 @@ test('packaged secure profile and direct Wasm binder both reject HTTP loopback',
     await new Promise(resolve => server.close(resolve));
   }
 });
+}
