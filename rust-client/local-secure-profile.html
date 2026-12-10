@@ -20,7 +20,9 @@
       <p id="local-session-status" role="status" aria-live="polite" aria-atomic="true" data-state="idle" data-can-join="false">Waiting for the local controls.</p>
       <p id="local-secure-region" hidden></p>
       <p id="status" aria-hidden="true" hidden></p>
-      <canvas id="game" tabindex="0" aria-label="Read-only disposable local world" aria-describedby="local-secure-profile-keys">The Secure Local Profile needs WebGL2.</canvas>
+      <canvas id="game" data-secure-profile-canvas tabindex="0" aria-label="Read-only disposable local world" aria-describedby="local-secure-profile-keys">The Secure Local Profile needs WebGL2.</canvas>
+      <div id="local-secure-profile-touch" hidden></div>
+      <p id="local-secure-profile-touch-hint" class="detail" hidden>Drag on the game to look around. Hold an arrow on the movement pad to move.</p>
       <p id="local-secure-profile-keys" class="detail">Focus the game and use WASD or the arrow keys to move.</p>
     </section>
   </main>
