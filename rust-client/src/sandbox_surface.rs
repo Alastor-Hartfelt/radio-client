@@ -3,7 +3,10 @@ use crate::{
     browser::FixtureAction,
     camera::Camera,
     network_chunk::RawPlot,
-    sandbox_action::{Phase, Permit, Request, SandboxAction, View},
+    sandbox_action::{
+        canonical_setup_plot, LifetimeError, Permit, Phase, Request, SandboxAction,
+        SandboxLifetime, View,
+    },
     voxel_target::Hit,
 };
 
@@ -17,6 +20,7 @@ pub(crate) struct Queued {
 
 pub(crate) struct SandboxSurface {
     action: SandboxAction,
+    lifetime: SandboxLifetime,
     view: Option<View>,
     loaded: Option<u64>,
     raw: Option<RawPlot>,
@@ -46,6 +50,7 @@ impl SandboxSurface {
     pub(crate) fn new(now_ms: u64) -> Self {
         Self {
             action: SandboxAction::new(now_ms),
+            lifetime: SandboxLifetime::new(now_ms),
             view: None,
             loaded: None,
             raw: None,
@@ -108,9 +113,29 @@ impl SandboxSurface {
         }
     }
 
+    pub(crate) fn active_at(&mut self, now_ms: u64) -> Result<bool, LifetimeError> {
+        let result = self.lifetime.active_at(now_ms);
+        if result.is_err() {
+            self.invalidate();
+        }
+        result
+    }
+
+    pub(crate) fn remaining(&mut self, now_ms: u64) -> Result<i32, LifetimeError> {
+        let result = self.lifetime.remaining(now_ms);
+        if result.is_err() {
+            self.invalidate();
+        }
+        result
+    }
+
+    /// Pre-draw eligibility, also used by the browser to produce the first
+    /// verified frame. Wire movement requires the additional active latch.
     pub(crate) fn motion_ready(&self) -> bool {
         !self.closing && !self.invalid && self.raw.is_some()
             && self.view.is_some_and(|view| Some(view.epoch) == self.loaded)
+            && (self.lifetime.admitted()
+                || (self.has_stone() && canonical_setup_plot(|cell| self.raw_at(cell))))
     }
 
     pub(crate) fn has_stone(&self) -> bool {
@@ -142,13 +167,29 @@ impl SandboxSurface {
     }
 
     pub(crate) fn note_draw(&mut self, camera: Camera, grounded: bool, now_ms: u64) {
-        if !self.motion_ready() || !grounded || !canonical_ground_camera(camera) {
+        let active = self.active_at(now_ms);
+        if active.is_err() || !self.motion_ready() || !grounded || !canonical_ground_camera(camera)
+        {
             self.drawn_camera = None;
             self.clear_click();
             return;
         }
         if let Some(view) = self.view {
             self.action.drawn(view, now_ms);
+            if active == Ok(false) {
+                if !self.has_stone()
+                    || self.action.phase() != Phase::Ready
+                    || !canonical_setup_plot(|cell| self.raw_at(cell))
+                {
+                    self.drawn_camera = None;
+                    self.clear_click();
+                    return;
+                }
+                if self.lifetime.ready_draw(now_ms).is_err() {
+                    self.invalidate();
+                    return;
+                }
+            }
             self.drawn_camera = Some(camera);
         }
     }
@@ -161,7 +202,8 @@ impl SandboxSurface {
         now_ms: u64,
     ) -> bool {
         self.clear_click();
-        if !self.motion_ready() || !self.has_stone() || !canonical_ground_camera(camera)
+        if self.active_at(now_ms) != Ok(true)
+            || !self.motion_ready() || !self.has_stone() || !canonical_ground_camera(camera)
             || !self.drawn_camera.is_some_and(|drawn| same_camera(camera, drawn))
             || !hit.distance.is_finite() || !(0.0..=4.5).contains(&hit.distance)
         {
@@ -189,7 +231,9 @@ impl SandboxSurface {
     }
 
     pub(crate) fn bind_sequence(&mut self, permit: Permit, seq: u32, now_ms: u64) -> bool {
-        self.motion_ready() && self.action.commit(permit, seq, now_ms)
+        self.active_at(now_ms) == Ok(true)
+            && self.motion_ready()
+            && self.action.commit(permit, seq, now_ms)
     }
 
     pub(crate) fn confirmed(&self) -> u8 {
