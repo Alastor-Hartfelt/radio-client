@@ -418,3 +418,8 @@ without rebuilding it.
 
 The focused secure profile accepts either WASD or the arrow keys.
 Scripted arrow events do not move it.
+
+On touch-capable coarse-pointer browsers, the owned secure profile adds
+four held directions and visual-only drag-to-look. Android-emulated
+Chromium verified touch movement, contact cancellation and a real late
+native column; physical-device play remains unverified.

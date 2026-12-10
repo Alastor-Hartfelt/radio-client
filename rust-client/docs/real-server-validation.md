@@ -1292,3 +1292,23 @@ crossed into the late fourth native column, hit the wall and returned
 to the preceding Stone; native authority and real WebGL2 pixels agreed.
 On the secure profile, both sets of movement keys require focus on the
 current game canvas. Other fixture bindings stayed unchanged.
+
+### Secure touch movement in Android-emulated Chromium
+
+At 390×760 with actual Chromium touch/coarse input emulation, the owned
+secure profile showed exactly four computed 44px-or-larger directions.
+There was no Jump or gameplay action control. A Chromium-dispatched
+trusted touch drag changed the rendered camera, then a reverse drag
+restored it. Neither drag moved the player or sent a movement packet.
+Scripted inputs were inert, and genuine cancellation or canvas focus
+loss released the held contact without rearming it.
+
+Fresh trusted D-pad holds then crossed the stock view center, caused
+the fourth native column to arrive on the same WSS connection, hit its
+Red Sandstone wall and returned to the preceding Stone column. Browser
+pixels independently changed from Stone to Red Sandstone and back.
+The exact native witness verified grounded crossing, paired signed
+heartbeats around the traversal, unchanged terrain and inventory, zero
+optional writes and actor eviction after browser-local clean Leave.
+No physical Android or Chromebook device or upstream normal close was
+verified by this run.
