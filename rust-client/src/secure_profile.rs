@@ -68,6 +68,26 @@ impl AdmittedSecureCreative {
     }
 }
 
+/// Distinct capability for the owned one-table, one-recipe experiment.
+/// Its endpoint is derived from exactly one canonical TLS document and
+/// cannot be constructed through any of the read-only or sandbox routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmittedSecureCraft {
+    port: u16,
+}
+
+impl AdmittedSecureCraft {
+    pub(crate) fn admit(href: &str) -> Option<Self> {
+        explicit_loopback_port(href, "/local-secure-craft.html").map(|port| Self { port })
+    }
+
+    pub(crate) const fn username(self) -> &'static str { "Radio" }
+
+    pub(crate) fn endpoint(self) -> String {
+        format!("wss://127.0.0.1:{}/local-direct-secure-craft", self.port)
+    }
+}
+
 fn explicit_loopback_port(href: &str, path: &str) -> Option<u16> {
     let port = href.strip_prefix("https://127.0.0.1:")?.strip_suffix(path)?;
     if !(1..=5).contains(&port.len()) || port.starts_with('0')
