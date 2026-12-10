@@ -3,7 +3,8 @@
 //! confirms PlayerList.placeNewPlayer -> ServerRecipeBook.sendInitialRecipeBook
 //! -> ClientboundRecipeBookAddPacket and the notification/highlight flag bits.
 //! Wire layout: mc26-data v0.262.2 packet_schema.json and registries.json.
-//! No recipe data is retained or used to advertise crafting support.
+//! Receipt-only callers retain nothing. The isolated owned fixture can
+//! track one exact semantic display without advertising general crafting.
 use crate::{
     network_nbt,
     protocol::{decode_varint, DecodeError},
@@ -108,6 +109,33 @@ pub fn validate_update_recipes(payload: &[u8]) -> Result<(), RecipeSyncError> {
 /// SlotDisplay support is shared with Update Recipes: unverified unframed
 /// stack component additions remain fail-closed.
 pub fn discard_recipe_book_add(payload: &[u8]) -> Result<(), RecipeSyncError> {
+    parse_recipe_book_add(payload, false, None).map(|_| ())
+}
+
+// The pinned protocol-776 fixture advertises one shapeless oak log (161),
+// an unmodified stack of four oak planks (63), and crafting table (360).
+// Do not treat tags, composites, or unrelated displays as authority.
+const OWNED_OAK_DISPLAY: &[u8] = &[0, 1, 4, 0xa1, 1, 5, 63, 4, 0, 0, 4, 0xe8, 2];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FixtureDisplay {
+    #[default]
+    Absent,
+    Unique(i32),
+    Ambiguous,
+}
+
+struct FixtureAdd {
+    display: FixtureDisplay,
+    replace: bool,
+    tracked_id_present: bool,
+}
+
+fn parse_recipe_book_add(
+    payload: &[u8],
+    retain_fixture_display: bool,
+    tracked_id: Option<i32>,
+) -> Result<FixtureAdd, RecipeSyncError> {
     use RecipeSyncError::*;
     if payload.len() > MAX_BYTES {
         return Err(PacketTooLarge);
@@ -118,6 +146,7 @@ pub fn discard_recipe_book_add(payload: &[u8]) -> Result<(), RecipeSyncError> {
     };
     let count = reader.count(MAX_RECIPES)?;
     let mut seen = BTreeSet::new();
+    let mut display = FixtureDisplay::Absent;
     for _ in 0..count {
         let id = reader.varint()?;
         if id < 0 {
@@ -126,7 +155,16 @@ pub fn discard_recipe_book_add(payload: &[u8]) -> Result<(), RecipeSyncError> {
         if !seen.insert(id) {
             return Err(DuplicateRecipeId);
         }
+        let before_display = reader.bytes;
         reader.recipe_display()?;
+        if retain_fixture_display
+            && &before_display[..before_display.len() - reader.bytes.len()] == OWNED_OAK_DISPLAY
+        {
+            display = match display {
+                FixtureDisplay::Absent if id > 0 => FixtureDisplay::Unique(id),
+                _ => FixtureDisplay::Ambiguous,
+            };
+        }
         if reader.varint()? < 0 {
             // optional group: 0 absent; positive value is group+1
             return Err(InvalidRecipeId);
@@ -145,11 +183,15 @@ pub fn discard_recipe_book_add(payload: &[u8]) -> Result<(), RecipeSyncError> {
             return Err(InvalidRecipeFlags);
         }
     }
-    reader.byte()?; // BOOL replace, nonzero is true in Minecraft.
+    let replace = reader.byte()? != 0;
     if !reader.bytes.is_empty() {
         return Err(TrailingBytes);
     }
-    Ok(())
+    Ok(FixtureAdd {
+        display,
+        replace,
+        tracked_id_present: tracked_id.is_some_and(|id| seen.contains(&id)),
+    })
 }
 
 fn parse_recipe_book_remove(payload: &[u8], tracked: Option<i32>) -> Result<bool, RecipeSyncError> {
@@ -179,6 +221,60 @@ fn parse_recipe_book_remove(payload: &[u8], tracked: Option<i32>) -> Result<bool
 
 pub fn discard_recipe_book_remove(payload: &[u8]) -> Result<(), RecipeSyncError> {
     parse_recipe_book_remove(payload, None).map(|_| ())
+}
+
+/// Scoped admission state; independently require the current trusted crafting
+/// menu and an intentional fill before emitting anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OwnedOakAuthority(FixtureDisplay);
+
+impl OwnedOakAuthority {
+    pub fn active(&self) -> Option<i32> {
+        match self.0 {
+            FixtureDisplay::Unique(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn apply_add(&mut self, payload: &[u8]) -> Result<(), RecipeSyncError> {
+        use FixtureDisplay::*;
+        let add = match parse_recipe_book_add(payload, true, self.active()) {
+            Ok(add) => add,
+            Err(error) => {
+                self.0 = Ambiguous;
+                return Err(error);
+            }
+        };
+        self.0 = if add.replace {
+            add.display
+        } else {
+            match (self.0, add.display) {
+                (Ambiguous, _) | (_, Ambiguous) => Ambiguous,
+                (Absent, next) => next,
+                (Unique(old), Absent) if !add.tracked_id_present => Unique(old),
+                (Unique(_), Absent) => Absent,
+                (Unique(old), Unique(next)) if old == next || add.tracked_id_present => {
+                    Unique(next)
+                }
+                (Unique(_), Unique(_)) => Ambiguous,
+            }
+        };
+        Ok(())
+    }
+
+    pub fn apply_remove(&mut self, payload: &[u8]) -> Result<(), RecipeSyncError> {
+        match parse_recipe_book_remove(payload, self.active()) {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                self.0 = FixtureDisplay::Absent;
+                Ok(())
+            }
+            Err(error) => {
+                self.0 = FixtureDisplay::Ambiguous;
+                Err(error)
+            }
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -831,18 +927,81 @@ mod recipe_book_add_tests {
     }
 }
 
-
 #[cfg(test)]
-mod owned_removal_wire_preview_tests {
+mod fixture_recipe_lifecycle_tests {
     use super::*;
+    use crate::protocol::encode_varint;
+
+    fn entry(station: i32, count: i32) -> Vec<u8> {
+        let mut data = Vec::new();
+        for v in [0, 1, 4, 161, 5, 63, count, 0, 0, 4, station] {
+            encode_varint(v, &mut data);
+        }
+        data
+    }
+
+    fn add(entries: &[(i32, Vec<u8>)], replace: bool) -> Vec<u8> {
+        let mut data = Vec::new();
+        encode_varint(entries.len() as i32, &mut data);
+        for (id, recipe) in entries {
+            encode_varint(*id, &mut data);
+            data.extend(recipe);
+            data.extend([0, 0, 0, 0]); // optional group and ingredients absent; no flags
+        }
+        data.push(u8::from(replace));
+        data
+    }
+
     #[test]
-    fn accepts_pinned_native_two_id_recipe_removal() {
-        let native = [0x02, 0x67, 0xb4, 0x02];
+    fn stock_remove_vector_revokes_only_a_matching_selected_id() {
+        // From the pinned Minestom protocol 776 native serializer: two
+        // Java display IDs, one single-byte VarInt and one multi-byte.
+        let removal = [0x02, 0x67, 0xb4, 0x02];
         assert_eq!(RECIPE_BOOK_REMOVE_ID, 0x4b);
-        assert_eq!(discard_recipe_book_remove(&native), Ok(()));
-        assert_eq!(parse_recipe_book_remove(&native, Some(308)), Ok(true));
-        assert_eq!(parse_recipe_book_remove(&native, Some(309)), Ok(false));
-        assert_eq!(discard_recipe_book_remove(&[2, 7, 7]), Err(RecipeSyncError::DuplicateRecipeId));
-        assert_eq!(discard_recipe_book_remove(&[0, 7]), Err(RecipeSyncError::TrailingBytes));
+        assert_eq!(discard_recipe_book_remove(&removal), Ok(()));
+        for (id, expected) in [(103, None), (308, None), (309, Some(309))] {
+            let mut led = OwnedOakAuthority::default();
+            led.apply_add(&add(&[(7, entry(360, 1)), (id, entry(360, 4))], true))
+                .unwrap();
+            assert_eq!(led.active(), Some(id));
+            led.apply_remove(&removal).unwrap();
+            assert_eq!(led.active(), expected);
+        }
+    }
+
+    #[test]
+    fn a_redefinition_replaces_the_prior_semantics() {
+        let mut led = OwnedOakAuthority::default();
+        led.apply_add(&add(&[(308, entry(360, 4))], true)).unwrap();
+        led.apply_add(&add(&[(7, entry(360, 1))], false)).unwrap();
+        assert_eq!(led.active(), Some(308));
+        led.apply_add(&add(&[(308, entry(361, 4))], false)).unwrap();
+        assert_eq!(led.active(), None);
+    }
+
+    #[test]
+    fn ambiguity_and_malformed_packets_are_closed_until_clean_replace() {
+        let mut led = OwnedOakAuthority::default();
+        led.apply_add(&add(&[(103, entry(360, 4)), (308, entry(360, 4))], true))
+            .unwrap();
+        led.apply_add(&add(&[(308, entry(360, 4))], false)).unwrap();
+        assert_eq!(led.active(), None);
+        led.apply_add(&add(&[(308, entry(360, 4))], true)).unwrap();
+        assert_eq!(led.active(), Some(308));
+        assert_eq!(
+            led.apply_remove(&[1, 0xb4]),
+            Err(RecipeSyncError::Truncated)
+        );
+        assert_eq!(led.active(), None);
+        assert_eq!(
+            discard_recipe_book_remove(&[2, 7, 7]),
+            Err(RecipeSyncError::DuplicateRecipeId)
+        );
+        assert_eq!(
+            discard_recipe_book_remove(&[0, 7]),
+            Err(RecipeSyncError::TrailingBytes)
+        );
+        led.apply_add(&add(&[(0, entry(360, 4))], true)).unwrap();
+        assert_eq!(led.active(), None);
     }
 }
