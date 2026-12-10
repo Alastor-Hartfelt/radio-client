@@ -32,6 +32,8 @@ mod status_web;
 mod loopback_fixture;
 #[cfg(any(target_arch = "wasm32", test))]
 mod direct_observer_policy;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod secure_profile;
 
 pub mod login;
 

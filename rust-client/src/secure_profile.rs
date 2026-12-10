@@ -1,0 +1,64 @@
+//! Admission for the one explicitly owned, read-only TLS fixture.
+//! The input is the browser's serialized href, not raw navigational input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmittedSecureProfile {
+    port: u16,
+}
+
+impl AdmittedSecureProfile {
+    pub(crate) fn admit(href: &str) -> Option<Self> {
+        let port = href.strip_prefix("https://127.0.0.1:")?
+            .strip_suffix("/local-secure-profile.html")?;
+        if !(1..=5).contains(&port.len()) || port.starts_with('0')
+            || !port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let port = port.parse().ok()?;
+        // The browser omits the default HTTPS port in canonical hrefs.
+        (port != 443).then_some(Self { port })
+    }
+
+    pub(crate) fn endpoint(self) -> String {
+        format!("wss://127.0.0.1:{}/local-direct-secure-profile", self.port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_numeric_explicit_nondefault_port_maps_to_fixed_wss_route() {
+        for port in [1, 444, 30269, 65535] {
+            let href = format!("https://127.0.0.1:{port}/local-secure-profile.html");
+            assert_eq!(AdmittedSecureProfile::admit(&href).unwrap().endpoint(),
+                format!("wss://127.0.0.1:{port}/local-direct-secure-profile"));
+        }
+    }
+
+    #[test]
+    fn rejects_transport_alias_credentials_and_non_exact_paths() {
+        let invalid = [
+            "https://127.0.0.1/local-secure-profile.html",
+            "http://127.0.0.1:8443/local-secure-profile.html",
+            "wss://127.0.0.1:8443/local-secure-profile.html",
+            "https://localhost:8443/local-secure-profile.html",
+            "https://127.1:8443/local-secure-profile.html",
+            "https://user@127.0.0.1:8443/local-secure-profile.html",
+            "https://127.0.0.1:0/local-secure-profile.html",
+            "https://127.0.0.1:443/local-secure-profile.html",
+            "https://127.0.0.1:08443/local-secure-profile.html",
+            "https://127.0.0.1:65536/local-secure-profile.html",
+            "https://127.0.0.1:８４４３/local-secure-profile.html",
+            "https://127.0.0.1:+8443/local-secure-profile.html",
+            "https://127.0.0.1:8443/local-secure-profile.html?other=1",
+            "https://127.0.0.1:8443/local-secure-profile.html#other",
+            "https://127.0.0.1:8443/local-secure-profile.html/",
+            "https://127.0.0.1:8443/local-direct-secure-profile",
+        ];
+        for href in invalid {
+            assert_eq!(AdmittedSecureProfile::admit(href), None, "{href}");
+        }
+    }
+}
