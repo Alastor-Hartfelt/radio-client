@@ -132,10 +132,24 @@
         return [];
       }
     }
+    function readLegacyResolution() {
+      try {
+        const raw = localStorage.getItem("rise.config");
+        if (!raw || raw.length > 65536) return [];
+        const profile = JSON.parse(raw);
+        if (profile === null || typeof profile !== "object" || Array.isArray(profile)) return [];
+        const field = (key, type) => Object.hasOwn(profile, key) && typeof profile[key] === type
+          ? profile[key] : undefined;
+        return [field("scale", "number"), field("hidpi", "boolean")];
+      } catch {
+        return [];
+      }
+    }
     async function start() {
       const wasm = await import("./pkg/radio_rust_web.js");
       await wasm.default();
       wasm.configure_demo_fps(...readLegacyFps());
+      wasm.configure_demo_resolution(...readLegacyResolution());
       fpsWasm = wasm;
       if (renderer !== "webgl2") {
         const canvas = document.getElementById("game");
