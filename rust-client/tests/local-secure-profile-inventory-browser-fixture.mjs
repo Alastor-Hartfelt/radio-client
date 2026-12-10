@@ -13,6 +13,7 @@ import {WebSocketServer} from 'ws';
 import {createDirectInteractivePeer} from './direct-interactive-peer.mjs';
 
 const host = '127.0.0.1';
+const verifyRejoin = process.argv.includes('--rejoin');
 const tmp = mkdtempSync(pathJoin(tmpdir(), 'radio-secure-passive-'));
 const keyPath = pathJoin(tmp, 'key.pem'), certPath = pathJoin(tmp, 'cert.pem');
 execFileSync('openssl', ['req','-new','-x509','-newkey','rsa:2048','-nodes','-keyout',keyPath,
@@ -47,7 +48,7 @@ function column() {
 upstream.on('upgrade', (req, socket, head) => {
   if (req.socket.remoteAddress !== host || req.headers.host !== `${host}:${upstream.address().port}` ||
       req.method !== 'GET' || req.url !== '/local-direct-secure-profile' || req.headers.cookie !== undefined ||
-      req.headers.authorization !== undefined || sessions.length >= 1 || sessions.some(s => !s.closed)) {
+      req.headers.authorization !== undefined || sessions.length >= (verifyRejoin ? 2 : 1) || sessions.some(s => !s.closed)) {
     faults++;
     socket.destroy();
     return;
@@ -229,6 +230,44 @@ try {
   await vitals.waitFor({state:'hidden'});
   assert.equal(await panel.count(),0);
   assert.equal(faults,0);
+  if (verifyRejoin) {
+    assert.equal(await join.isDisabled(),true);
+    await join.dispatchEvent('click');
+    assert.equal(sessions.length,1);
+    await until(async()=>!(await join.isDisabled()),3500);
+    assert.equal(await join.textContent(),'Rejoin owned local profile');
+    assert.equal(sessions.length,1);  // Waiting never opens a transport.
+    await join.dispatchEvent('click');
+    assert.equal(sessions.length,1);
+    await join.click();
+    await until(()=>sessions[1]?.peer.chunkAcks===1&&sessions[1]?.peer.keepAliveReplies===1,4500);
+    const next=sessions[1];
+    assert.equal(await vitals.isHidden(),true);
+    assert.equal(await panel.count(),0);
+    assert.equal(await inventory.evaluate(node=>node.open),false);
+    next.allowedReadies++;
+    next.peer.sendPlay(loadStart);
+    await until(()=>next.readies===1,4000);
+    next.peer.keepAlive();
+    await until(()=>next.peer.keepAliveReplies===2,2500);
+    await status.and(page.locator('[data-state=active]')).waitFor({state:'attached'});
+    assert.equal(await vitals.isHidden(),true);
+    next.peer.sendPlay(full(1,new Map([[36,oneStone]])));
+    next.peer.sendPlay(held(0));
+    await inventory.locator('summary').click();
+    await panel.waitFor({state:'visible'});
+    assert.equal(await panel.locator('[aria-current=true]').textContent(),'Slot 1: 1 item');
+    assert.equal(await panel.locator('#fixture-readonly-equipment li').last().textContent(),'Offhand: empty');
+    await page.locator('#local-leave').click();
+    await status.and(page.locator('[data-state=closed]')).waitFor({state:'attached'});
+    await until(()=>next.closed,1000);
+    await delay(1100);
+    assert.equal(await join.isDisabled(),true);
+    await join.dispatchEvent('click');
+    assert.equal(sessions.length,2);
+    assert.equal(faults,0);
+    console.log('Same document manually rejoined: two serial native-shaped authorities, stale rows retired, no third owner.');
+  }
   console.log('Pinned HTTPS Chromium: signed frame gates independent vitals and current authoritative passive inventory; no optional writes, both retire on Leave.');
 } finally {
   clearTimeout(watchdog);
