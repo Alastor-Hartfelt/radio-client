@@ -19,6 +19,8 @@ mod fps_meter;
 mod legacy_fps_options;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod legacy_fps_draft;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod legacy_resolution;
 #[cfg(target_arch = "wasm32")]
 mod browser_inventory;
 #[cfg(target_arch = "wasm32")]
