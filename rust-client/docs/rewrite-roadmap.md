@@ -106,3 +106,19 @@ Android-emulated Chromium used an actual captured tap and the same native
 Desktop Chromium retained the right-click path and did not mount the
 touch-only table button. These are controlled browser/stock fixtures, not
 physical Android testing or broad touch and server compatibility.
+
+### Close the owned crafting menu and resume
+
+After confirmed storage, the owned crafting page can request one close of
+its current menu. Rust sends the original trusted control's exact
+protocol-776 close; neither a successful send nor an unrelated inventory
+update closes the displayed panel. A matching server close retires old
+controls. A fresh movement gesture can then move on the same socket.
+
+A real owned 26.2 Chromium run verified the native close handler removed
+the table menu and retained the planks with an empty cursor. The fixture
+sent a positive matched close notice after that stock transition, then
+verified fresh grounded movement and a signed heartbeat without reconnect.
+Stock clients may acknowledge their own close locally; this explicit
+fixture notice is not a promise about arbitrary servers or upstream
+WebSocket teardown.
