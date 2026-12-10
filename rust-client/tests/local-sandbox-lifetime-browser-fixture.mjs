@@ -18,7 +18,7 @@ const {chromium}=require('playwright');
 const {PNG}=require('pngjs');
 const {createDirectInteractivePeer}=await import(pathToFileURL(resolve(root,'tests/direct-interactive-peer.mjs')));
 const mode=process.argv[2]??'--absolute';
-assert.ok(process.argv.length<=3&&['--absolute','--leave'].includes(mode));
+assert.ok(process.argv.length<=3&&['--absolute','--setup-expiry','--invalid-plot','--leave'].includes(mode));
 const host='127.0.0.1' , pagePath='/local-sandbox.html', route='/local-direct-sandbox';
 const quiet=Buffer.from('RadioFixture'), ordinary=Buffer.from('Radio');
 const at=(x,y,z)=>{const p=Buffer.alloc(8);p.writeBigUInt64BE(BigInt(x)<<38n|BigInt(z)<<12n|BigInt(y));return p;};
@@ -253,6 +253,31 @@ try{
   assert.deepEqual(writes,[]);
   assert.deepEqual(await page.evaluate(()=>sandboxTestClock.snapshot()),[[15_000,0]]);
   await click('right'); // before selection/inventory authority
+  if(mode==='--setup-expiry'||mode==='--invalid-plot'){
+    if(mode==='--invalid-plot'){
+      peer.sendPlay(Buffer.from([0x26,3,0x3f,0x80,0,0]));
+      peer.sendPlay(Buffer.from([0x26,13,0,0,0,0]));
+      peer.sendPlay(properties);peer.sendPlay(Buffer.from([0x69,0]));
+      await until(async()=>loaded===1&&(await draw()).vertices>0&&
+        await page.locator('#status').getAttribute('data-renderer')==='webgl2',
+      'noncanonical plot must truly render before setup failure');
+    }
+    // Keep a real responsive peer and a partial scene: no approved native
+    // Loaded+Creative+inventory frame has appeared before the setup boundary.
+    const before=samples.length;
+    await canvas.focus();await page.keyboard.down('w');await delay(110);
+    await page.keyboard.up('w');await scripted();
+    assert.equal(samples.length,before);assert.deepEqual(writes,[]);assert.equal(loaded,mode==='--invalid-plot'?1:0);
+    await page.evaluate(()=>sandboxTestClock.set(14_999));
+    await delay(125);
+    assert.notEqual(await status.getAttribute('data-state'),'error');assert.notEqual((await draw()).input,'true');assert.equal(closedCode,undefined);
+    await page.evaluate(()=>{sandboxTestClock.set(15_000);sandboxTestClock.fire(15_000,0);});
+    await until(async()=>closedCode!==undefined&&await status.getAttribute('data-state')==='error',
+      'no approved draw must expire at original setup deadline');
+    assert.equal(samples.length,before);assert.deepEqual(writes,[]);assert.equal(connections,1);
+    console.log('Sandbox virtual setup deadline: no approved draw, no grounded input or optional gameplay writes.');
+    returnFromTest=true;
+  }
   if(!returnFromTest){
   peer.sendPlay(Buffer.from([0x26,3,0x3f,0x80,0,0])); // Creative gamemode stock Game Event.
   peer.sendPlay(Buffer.from([0x26,13,0,0,0,0])); // Start waiting for native-style chunk readiness.
