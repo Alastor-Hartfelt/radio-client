@@ -11,6 +11,8 @@ pub mod world;
 
 #[cfg(target_arch = "wasm32")]
 mod browser;
+#[cfg(target_arch = "wasm32")]
+mod browser_fps;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod fps_meter;
 #[cfg(any(test, target_arch = "wasm32"))]
