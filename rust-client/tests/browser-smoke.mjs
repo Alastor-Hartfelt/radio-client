@@ -1,24 +1,36 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 
-const site = path.resolve('site');
 const mode = process.argv[2] ?? 'webgl2';
+const args = process.argv.slice(3);
+assert.ok(args.length === 0 || (args.length === 2 && args[0] === '--static-artifact' && path.isAbsolute(args[1])));
+const staticArtifact = args.length === 2;
+const site = staticArtifact ? args[1] : path.resolve('site');
 const allowed = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/webgpu.js', ['webgpu.js', 'text/javascript; charset=utf-8']],
   ['/pkg/radio_rust_web.js', ['pkg/radio_rust_web.js', 'text/javascript; charset=utf-8']],
   ['/pkg/radio_rust_web_bg.wasm', ['pkg/radio_rust_web_bg.wasm', 'application/wasm']]
 ]);
+if (staticArtifact) {
+  // Validate the real served tree, not just the allowlist in this test server.
+  assert.equal(await realpath(site), site);
+  assert.ok((await lstat(site)).isDirectory());
+  assert.deepEqual((await readdir(site)).sort(), ['index.html','pkg','webgpu.js']);
+  assert.ok((await lstat(path.join(site, 'pkg'))).isDirectory());
+  assert.deepEqual((await readdir(path.join(site, 'pkg'))).sort(), ['radio_rust_web.js','radio_rust_web_bg.wasm']);
+  for (const [file] of allowed.values()) assert.ok((await lstat(path.join(site, file))).isFile(), file);
+}
 const server = http.createServer(async (req, res) => {
   const file = allowed.get(new URL(req.url, 'http://localhost').pathname);
   if (!file) { res.writeHead(404).end(); return; }
   try {
     const body = await readFile(path.join(site, file[0]));
-    res.writeHead(200, { 'Content-Type': file[1] }).end(body);
+    res.writeHead(200, { 'Content-Type': file[1], 'X-Content-Type-Options':'nosniff' }).end(body);
   } catch {
     res.writeHead(500).end();
   }
@@ -29,13 +41,27 @@ try {
   browser = await chromium.launch({
     args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', ...(mode === 'webgpu' ? ['--enable-unsafe-webgpu','--use-webgpu-adapter=swiftshader'] : [])]
   });
-  const page = await browser.newPage({ viewport: { width: 1000, height: 750 } });
+  const page = await browser.newPage({ viewport: { width: 1000, height: 750 }, serviceWorkers:'block' });
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
   // The packaged home page must be self-contained, even when WebGPU fails.
   // Reject any new runtime asset before it can leave the fixture origin.
   const origin = 'http://127.0.0.1:' + server.address().port;
   const fetched = new Set();
+  if (staticArtifact) {
+    for (const missing of ['/local-preview.html','/local-sandbox.html','/local-survival-sandbox.html',
+      '/local-secure-profile.html','/local-direct-secure-profile','/pkg/radio_rust_web.d.ts','/build.py']) {
+      const response = await fetch(origin + missing, {redirect:'manual'});
+      assert.equal(response.status, 404, missing);
+      await response.arrayBuffer();
+    }
+    const wasm = await fetch(origin + '/pkg/radio_rust_web_bg.wasm', {redirect:'manual'});
+    assert.equal(wasm.status, 200);
+    assert.equal(wasm.headers.get('content-type'), 'application/wasm');
+    assert.equal(wasm.headers.get('x-content-type-options'), 'nosniff');
+    const header = new Uint8Array(await wasm.arrayBuffer(),0,8);
+    assert.deepEqual([...header], [0,97,115,109,1,0,0,0], 'expected a WebAssembly v1 binary');
+  }
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
     if (url.origin !== origin || !allowed.has(url.pathname)) {
