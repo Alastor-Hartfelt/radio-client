@@ -15,3 +15,5 @@ cp local-survival-dirt.html local-survival-dirt.js site/
 cp local-sandbox.html local-sandbox.js site/
 cp local-survival-sandbox.html local-survival-sandbox.js site/
 cp local-secure-profile.html local-secure-profile.js site/
+
+cp local-profile-select.html local-profile-select.js site/
