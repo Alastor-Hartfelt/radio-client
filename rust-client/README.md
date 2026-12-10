@@ -440,3 +440,7 @@ The separate secure local Survival experiment verified two trusted Dirt
 breaks over one local TLS 1.3 WSS session with the stock 26.2 fixture.
 It stays confined to its disposable loopback world and is not included
 in the four-file offline static preview.
+
+An additional opt-in secure local Creative page exercised a manually
+rejoined still-running test room, including fresh server-confirmed edits
+after reconnect. This remains an owned fixture, not a public server client.

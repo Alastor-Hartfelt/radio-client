@@ -1355,3 +1355,35 @@ Leave closed the browser socket with code 1000; native actor retirement
 was proved separately. This does not establish an upstream normal close,
 account authentication, reconnecting via this TLS sandbox, physical-device
 support, general writable gameplay or production readiness.
+
+### Writable retained-room rejoin over local TLS
+
+The separate `local-secure-sandbox.html` serves the same owned Creative
+Plot controls over numeric loopback HTTPS. The first trusted Join can open
+only its fixed same-origin WSS route. A second trusted Join requires a
+clean requested browser Leave, full adapter retirement and the existing
+monotonic one-second cooldown. There is no automatic second socket. The
+readiness route is same-origin and cannot dial; a third Join stays disabled.
+Peer-first, unsolicited and abnormal closes do not grant another socket.
+
+On the pinned 26.2 stock proxy/native fixture, the first trusted browser
+session broke A and placed B. After browser-local code 1000 and independent
+native eviction, the same Chromium document started its second WSS session
+about 1.34 seconds later. A fresh native actor saw the retained first edits
+in its initial column, and successfully placed Stone at A with a new stock
+sequence 1. Native signed heartbeats, matching receipts, real WebGL2 pixel
+changes and the final edit/retirement census passed. The browser made exactly
+two serial TLS 1.3 connections with the one disposable loopback adapter.
+The Rust-only static package does not include this fixture. This is not
+production deployment, general server compatibility, disk persistence, an
+upstream normal-close assertion, or a physical-device test.
+
+The exact same Wasm package also repeated the secure Survival experiment
+for a further 300.753 seconds after the two verified edits. Five fresh,
+trusted movement intervals one minute apart produced grounded displacement
+and independent draws; the browser matched 122 signed native heartbeat
+challenges over the full session. The only optional actions were the two
+previously scoped Dirt sequences. The unchanged non-target census and
+actor retirement passed again. This tests intermittent active input over
+five minutes, not continuous combat, general world writes, or Survival
+rejoin through this page.
