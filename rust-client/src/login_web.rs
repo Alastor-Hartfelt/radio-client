@@ -3923,6 +3923,11 @@ fn fail_sandbox_owner(ticket: SandboxTicket) {
     });
 }
 
+enum SandboxStart {
+    Local(String),
+    Tls(crate::secure_profile::AdmittedSecureCreative),
+}
+
 /// Only a synchronous trusted click on the exact document's current Join
 /// button may open either of the two independently owned local sessions.
 #[wasm_bindgen]
@@ -3933,6 +3938,26 @@ pub fn probe_eagler_local_sandbox(event: Option<Event>) -> Result<Object, JsValu
     let href = Reflect::get(&location, &JsValue::from_str("href"))
         .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
     let url = crate::loopback_fixture::sandbox_target_from_href(&href).ok_or_else(invalid)?;
+    start_owned_creative(window, event, SandboxStart::Local(url))
+}
+
+#[wasm_bindgen]
+pub fn probe_eagler_local_secure_sandbox(event: Option<Event>) -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Secure local Creative sandbox requires its exact HTTPS loopback page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    if Reflect::get(window.as_ref(), &JsValue::from_str("isSecureContext")).ok()
+        .and_then(|value| value.as_bool()) != Some(true) {
+        return Err(invalid());
+    }
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let permit = crate::secure_profile::AdmittedSecureCreative::admit(&href).ok_or_else(invalid)?;
+    start_owned_creative(window, event, SandboxStart::Tls(permit))
+}
+
+fn start_owned_creative(window: Window, event: Option<Event>, route: SandboxStart) -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Local Sandbox requires the current owned document");
     let document = window.document().ok_or_else(invalid)?;
     if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document, event, "local-join")) {
         return Err(JsValue::from_str("Local Sandbox Join requires a trusted current button click"));
@@ -3947,9 +3972,14 @@ pub fn probe_eagler_local_sandbox(event: Option<Event>) -> Result<Object, JsValu
     })?;
     let start = (|| {
         let output = Object::new();
-        let done = local_direct_live(&url, "RadioFixture", DirectFixtureOptions {
-            sandbox_operator: Some((output.clone(), ticket)), jump_probe: true, ..Default::default()
-        })?;
+        let done = match route {
+            SandboxStart::Local(url) => local_direct_live(&url, "RadioFixture", DirectFixtureOptions {
+                sandbox_operator: Some((output.clone(), ticket)), jump_probe: true, ..Default::default()
+            }),
+            SandboxStart::Tls(permit) => local_direct_live(&permit.endpoint(), permit.username(), DirectFixtureOptions {
+                secure_creative: Some((permit, output.clone(), ticket)), ..Default::default()
+            }),
+        }?;
         if !Reflect::set(&output, &JsValue::from_str("done"), &done)? {
             return Err(JsValue::from_str("Local Sandbox owner result could not be mounted"));
         }
@@ -4082,6 +4112,7 @@ fn start_admitted_secure_profile(profile: crate::secure_profile::AdmittedSecureP
 struct DirectFixtureOptions {
     secure_profile: Option<crate::secure_profile::AdmittedSecureProfile>,
     secure_survival: Option<(crate::secure_profile::AdmittedSecureSurvival, Object)>,
+    secure_creative: Option<(crate::secure_profile::AdmittedSecureCreative, Object, SandboxTicket)>,
     survival_sandbox_operator: Option<Object>,
     sandbox_operator: Option<(Object, SandboxTicket)>,
     creative_roundtrip: bool,
@@ -4132,7 +4163,14 @@ fn local_direct_live_impl(
     observation: Option<(Object, i32)>,
     preview: Option<Object>,
 ) -> Result<Promise, JsValue> {
-    let (options, secure_profile) = if let Some((permit, owner)) = options.secure_survival {
+    let (options, secure_profile) = if let Some((permit, owner, ticket)) = options.secure_creative {
+        if url != permit.endpoint() || username != permit.username() || preview.is_some()
+            || observation.is_some() || options.secure_profile.is_some() || options.secure_survival.is_some() {
+            return Err(JsValue::from_str("Secure local Creative admission failed"));
+        }
+        (DirectFixtureOptions { sandbox_operator: Some((owner, ticket)), jump_probe: true,
+            ..Default::default() }, false)
+    } else if let Some((permit, owner)) = options.secure_survival {
         if url != permit.endpoint() || username != permit.username() || preview.is_some()
             || observation.is_some() || options.secure_profile.is_some() {
             return Err(JsValue::from_str("Secure local Survival admission failed"));
