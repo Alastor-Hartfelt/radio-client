@@ -147,6 +147,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn readiness_observations_do_not_claim_or_advance_a_lease() {
+        let mut gate = DocumentCycle::default();
+        assert!(!gate.rejoin_ready(u64::MAX));
+        let ticket = gate.join(1).unwrap();
+        assert!(gate.request_leave(ticket, 2));
+        assert!(!gate.rejoin_ready(u64::MAX));
+        assert!(gate.finish(ticket, 3, true, 1000, true));
+        assert!(!gate.rejoin_ready(1002));
+        assert!(gate.rejoin_ready(u64::MAX));
+        assert_eq!(gate.join(1003), Ok(Ticket::Second));
+        assert!(!gate.rejoin_ready(1004));
+    }
+
+    #[test]
     fn manual_clean_first_leave_earns_one_fresh_owner_after_cooldown() {
         let mut gate = DocumentCycle::default();
         let first = gate.join(20).unwrap();
