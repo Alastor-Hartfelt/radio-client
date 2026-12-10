@@ -10,7 +10,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture({href = exact, secure = true, holdWarm = false} = {}) {
   const ids = ['local-join', 'local-leave', 'local-session-status', 'game', 'status', 'local-secure-region',
-    'local-secure-profile-touch', 'local-secure-profile-touch-hint'];
+    'local-secure-profile-touch', 'local-secure-profile-touch-hint', 'local-preview-inventory'];
   const observers = new Set(), sessions = [];
   let imports = 0, releaseWarm, focus;
   const body = {};
@@ -21,7 +21,7 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
     const attrs = new Map();
     if (id === 'game') attrs.set('aria-describedby', 'local-secure-profile-keys');
     const button = {
-      dataset: {}, disabled: true, textContent: '', hidden: id.startsWith('local-secure-'),
+      dataset: {}, disabled: true, textContent: '', hidden: id.startsWith('local-secure-') || id === 'local-preview-inventory',
       children: [],
       get firstElementChild() { return this.children[0] ?? null; },
       getAttribute(name) { return attrs.get(name) ?? null; },
@@ -36,7 +36,7 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
     };
     return [id, button];
   }));
-  const [join, leave, status, canvas, renderer, region, touch, touchHint] = ids.map(id => nodes[id]);
+  const [join, leave, status, canvas, renderer, region, touch, touchHint, inventory] = ids.map(id => nodes[id]);
   const notify = () => { for (const observer of observers) observer.callback(); };
   vm.runInNewContext(source, {
     location: {href}, isSecureContext: secure,
@@ -61,7 +61,7 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
       }};
     },
   });
-  return {join, leave, status, canvas, region, touch, touchHint, sessions, releaseWarm, get imports() { return imports; },
+  return {join, leave, status, canvas, region, touch, touchHint, inventory, sessions, releaseWarm, get imports() { return imports; },
     frame({owned = true, rendererKind = 'webgl2', frameActive = true, vertices = '36', chunk} = {}) {
       Object.assign(renderer.dataset, {state: 'ready', renderer: rendererKind});
       Object.assign(canvas.dataset, {fixtureRenderActive: String(frameActive), vertices});
@@ -99,6 +99,27 @@ test('rejects noncanonical or nonsecure pages before loading Wasm', async () => 
     assert.equal(app.status.dataset.state, 'blocked');
     assert.equal(app.imports, 0);
   }
+});
+
+test('secure inventory cannot outlive a signed visible frame or Leave', async () => {
+  const app = fixture();
+  await tick();
+  assert.equal(app.inventory.hidden, true);
+  app.join.click(true);
+  app.frame({owned:false});
+  assert.equal(app.inventory.hidden, true);
+  app.frame();
+  assert.equal(app.inventory.hidden, false);
+  app.inventory.open = true;
+  app.frame({frameActive:false});
+  assert.equal(app.inventory.hidden, true);
+  app.frame();
+  app.leave.click(true);
+  assert.equal(app.inventory.hidden, true);
+  assert.equal(app.inventory.open, false);
+  app.sessions[0].resolve('Direct local secure profile left');
+  await tick();
+  assert.equal(app.inventory.hidden, true);
 });
 
 test('one trusted Join/Leave, only after a matching real-renderer-ready signal', async () => {
