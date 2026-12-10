@@ -23,13 +23,72 @@ function show(state, text) {
   status.textContent = text;
 }
 
+const MAX_SESSIONS = 2;
+const REJOIN_COOLDOWN_MS = 1000;
+const REJOIN_QUERIES = 5;
+const REJOIN_QUERY_MS = 300;
+const REJOIN_SPACING_MS = 100;
+const REJOIN_PATH = "/local-sandbox-rejoin";
+
+const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+function setJoinAvailable(available) {
+  join.disabled = !available;
+  status.dataset.canJoin = String(available);
+}
+
+function clearSandboxSignals() {
+  renderer.dataset.state = "awaiting-local-frame";
+  delete renderer.dataset.renderer;
+  delete canvas.dataset.fixtureRenderActive;
+  delete canvas.dataset.vertices;
+  delete canvas.dataset.sandboxState;
+  delete canvas.dataset.sandboxActionState;
+  delete canvas.dataset.sandboxInputReady;
+  delete canvas.dataset.sandboxConfirmed;
+  stage.hidden = true;
+  stage.textContent = "";
+}
+
+async function waitForRejoin() {
+  const earliest = performance.now() + REJOIN_COOLDOWN_MS;
+  await wait(REJOIN_COOLDOWN_MS);
+  // The browser's local close and cooldown alone do not certify that the
+  // old upstream socket retired. Only this exact, read-only adapter route
+  // can release the second button; it never opens a socket.
+  for (let attempt = 0; attempt < REJOIN_QUERIES; ++attempt) {
+    if (!exactPage(location.href)) return false;
+    const remaining = earliest - performance.now();
+    if (remaining > 0) await wait(Math.ceil(remaining));
+    if (performance.now() < earliest || !exactPage(location.href)) return false;
+    try {
+      const response = await fetch(REJOIN_PATH, {method:"GET", mode:"same-origin",
+        cache:"no-store", credentials:"omit", redirect:"error",
+        referrer:location.href, referrerPolicy:"same-origin",
+        signal:AbortSignal.timeout(REJOIN_QUERY_MS)});
+      if (response.status === 204) return exactPage(location.href);
+      if (response.status !== 425) return false;
+    } catch {
+      return false;
+    }
+    if (attempt + 1 < REJOIN_QUERIES) await wait(REJOIN_SPACING_MS);
+  }
+  return false;
+}
+
 if (!exactPage(location.href)) {
   show("blocked", "Open the exact 127.0.0.1 page from the local test harness.");
 } else {
   let owner;
-  let used = false;
-  join.disabled = false;
-  show("idle", "Ready to start the local sandbox.");
+  let attempts = 0;
+  let bindings;
+  let joinAllowed = false;
+  const allowJoin = available => {
+    joinAllowed = available;
+    setJoinAvailable(available);
+  };
+  allowJoin(false);
+  show("idle", "Preparing the local sandbox controls.");
 
   leave.addEventListener("click", event => {
     if (!event.isTrusted || !owner?.session || !owner.active || owner.leaving || !exactPage(location.href)) return;
@@ -46,18 +105,15 @@ if (!exactPage(location.href)) {
   });
 
   join.addEventListener("click", async event => {
-    if (!event.isTrusted || used || !exactPage(location.href)) return;
-    used = true;
-    join.disabled = true;
+    if (!event.isTrusted || !bindings || !joinAllowed || owner || attempts >= MAX_SESSIONS
+        || !exactPage(location.href)) return;
+    ++attempts;
+    joinAllowed = false; // block DOM reentry without disabling the native Event target yet
+    status.dataset.canJoin = "false";
     const current = { session:null, active:false, leaving:false };
     owner = current;
-    show("connecting", "Starting the local sandbox.");
-    renderer.dataset.state = "awaiting-local-frame";
-    delete renderer.dataset.renderer;
-    delete canvas.dataset.fixtureRenderActive;
-    delete canvas.dataset.vertices;
-    delete canvas.dataset.sandboxState;
-    delete canvas.dataset.sandboxConfirmed;
+    show("connecting", attempts === 1 ? "Starting the local sandbox." : "Starting a fresh local sandbox session.");
+    clearSandboxSignals();
 
     const inspect = () => {
       if (owner !== current || !current.session || current.leaving) return;
@@ -89,29 +145,59 @@ if (!exactPage(location.href)) {
     ]});
     observer.observe(renderer, {attributes:true, attributeFilter:["data-state", "data-renderer"]});
 
+    let clean = false;
     try {
-      const bindings = await import("./pkg/radio_rust_web.js");
-      await bindings.default();
-      if (owner !== current || !exactPage(location.href)) throw new Error("Local sandbox page changed.");
-      const session = bindings.probe_eagler_local_sandbox();
+      // Keep the original trusted Event currentTarget: the native binder is
+      // called synchronously during dispatch, before any suspension.
+      const session = bindings.probe_eagler_local_sandbox(event);
+      setJoinAvailable(false);
       if (typeof session?.done?.then !== "function" || typeof session?.leave !== "function") {
         throw new Error("Local sandbox owner unavailable.");
       }
       current.session = session;
       inspect();
       const result = await session.done;
-      if (!current.leaving || result !== CLEAN_LEAVE) throw new Error("Local Leave not confirmed.");
-      show("closed", "Your browser left the local sandbox. The upstream close was not verified.");
+      clean = current.leaving && result === CLEAN_LEAVE;
+      if (!clean) throw new Error("Local Leave not confirmed.");
     } catch {
       show("error", current.leaving
         ? "The local sandbox ended before confirming Leave."
         : "The local sandbox ended without a confirmed Leave.");
     } finally {
       observer.disconnect();
+      setJoinAvailable(false);
       leave.disabled = true;
-      stage.hidden = true;
-      stage.textContent = "";
+      clearSandboxSignals();
       owner = undefined;
     }
+    if (!clean) return;
+    if (attempts === MAX_SESSIONS) {
+      show("closed", "Your browser left the second local sandbox session. The upstream close was not verified.");
+      return;
+    }
+    show("cooldown", "Your browser left the local sandbox. Waiting for the previous connection to retire.");
+    if (await waitForRejoin()) {
+      join.textContent = "Join local sandbox again";
+      show("closed", "Your browser left. You can join once more. The upstream close was not verified.");
+      allowJoin(true);
+    } else {
+      show("error", "Your browser left, but the adapter did not confirm readiness for another Join.");
+    }
   });
+
+  async function prepare() {
+    try {
+      const module = await import("./pkg/radio_rust_web.js");
+      await module.default();
+      if (!exactPage(location.href) || typeof module.probe_eagler_local_sandbox !== "function") {
+        throw new Error("Local sandbox controls unavailable.");
+      }
+      bindings = module;
+      show("idle", "Ready to start the local sandbox.");
+      allowJoin(true);
+    } catch {
+      show("error", "The local sandbox controls could not start.");
+    }
+  }
+  void prepare();
 }
