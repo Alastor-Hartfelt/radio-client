@@ -6,7 +6,7 @@ use std::{
 
 use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
-use web_sys::{AbortSignal, BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
+use web_sys::{AbortSignal, BinaryType, CloseEvent, Document, Event, MessageEvent, WebSocket, Window};
 
 use crate::{
     block_registry::{oak_door_state, OakDoorHalf},
@@ -38,6 +38,7 @@ use crate::{
     player_status::GameMode,
     player_input_wire::PlayerInput,
     protocol::MAX_FRAME_BYTES,
+    sandbox_cycle::{DocumentCycle, Ticket as SandboxTicket},
     sandbox_surface::{self, SandboxSurface},
     scene_revisions::{SceneLayer, SceneRevisions},
     terrain_cache::TerrainCache,
@@ -435,7 +436,8 @@ impl Drop for ProbeAbort {
 }
 
 struct Probe {
-    sandbox_session: bool,
+    sandbox_ticket: Option<SandboxTicket>,
+    sandbox_clean_leave: bool,
     transport: Transport,
     test_spawn: bool,
     test_terrain: bool,
@@ -464,6 +466,14 @@ impl Probe {
             return;
         }
         self.done = true;
+        let result = if let Some(ticket) = self.sandbox_ticket {
+            // A pending owner is retired on every path other than the exact
+            // close callback. That callback already transitioned the cycle.
+            fail_sandbox_owner(ticket);
+            if result.is_ok() && !self.sandbox_clean_leave {
+                Err(JsValue::from_str("Local Sandbox ended without an owned clean Leave"))
+            } else { result }
+        } else { result };
         self.abort.take();
         // Unhook only this probe's socket and timer before retiring its UI.
         // Handlers from a later probe are installed on a different socket.
@@ -648,12 +658,11 @@ impl Probe {
     }
 
     fn sandbox_now(&self) -> Option<u64> {
-        let now = self.window.performance()?.now();
-        (now.is_finite() && now >= 0.0 && now < u64::MAX as f64).then_some(now.floor() as u64)
+        sandbox_clock(&self.window)
     }
 
     fn sandbox_active(&self) -> Result<Option<bool>, JsValue> {
-        if !self.sandbox_session { return Ok(None); }
+        if self.sandbox_ticket.is_none() { return Ok(None); }
         let live = self.live.as_ref()
             .ok_or_else(|| JsValue::from_str("Missing Local Sandbox owner"))?;
         let mut world = live.terrain.borrow_mut();
@@ -666,7 +675,7 @@ impl Probe {
     }
 
     fn sandbox_closing(&self) -> bool {
-        self.sandbox_session && self.live.as_ref().is_some_and(|live|
+        self.sandbox_ticket.is_some() && self.live.as_ref().is_some_and(|live|
             live.terrain.borrow().sandbox.as_ref().is_some_and(SandboxSurface::closing))
     }
 
@@ -705,11 +714,10 @@ impl Probe {
     }
 
     fn leave_sandbox(&mut self, owner: &Weak<RefCell<Self>>, event: Event) -> bool {
-        if self.done || !event.is_trusted() || event.type_() != "click"
-            || self.socket.ready_state() != WebSocket::OPEN
-            || !self.window.document().and_then(|doc| doc.get_element_by_id("local-leave"))
-                .is_some_and(|button| event.current_target().is_some_and(|target|
-                    js_sys::Object::is(button.as_ref(), target.as_ref())))
+        let Some(ticket) = self.sandbox_ticket else { return false; };
+        let Some(document) = self.window.document() else { return false; };
+        if self.done || self.socket.ready_state() != WebSocket::OPEN
+            || !trusted_sandbox_button(&document, &event, "local-leave")
         {
             return false;
         }
@@ -723,6 +731,11 @@ impl Probe {
             let Some(scope) = terrain.sandbox.as_mut().filter(|scope| !scope.closing()) else {
                 return false;
             };
+            let Some(now) = self.sandbox_now() else { return false; };
+            let allowed = SANDBOX_DOCUMENT_CYCLE.with(|slot| slot.borrow_mut().as_mut()
+                .filter(|owner| owner.document.is_same_node(Some(document.as_ref())))
+                .is_some_and(|owner| owner.cycle.request_leave(ticket, now)));
+            if !allowed { return false; }
             scope.begin_close();
         }
         let owner = owner.clone();
@@ -958,7 +971,7 @@ impl Probe {
                 || !(7.45..11.55).contains(&z)
             { return Ok(()); }
         }
-        if self.sandbox_session {
+        if self.sandbox_ticket.is_some() {
             let ready = self.live.as_ref().is_some_and(|live| {
                 let world = live.terrain.borrow();
                 world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready()
@@ -1246,7 +1259,7 @@ impl Probe {
     }
 
     fn send_action(&mut self, target: ActionTarget, command: FixtureAction) -> Result<(), JsValue> {
-        if self.sandbox_session {
+        if self.sandbox_ticket.is_some() {
             return self.send_sandbox_action(target, command);
         }
         if self.live.as_ref().is_some_and(|live| live.terrain.borrow().creative_roundtrip.is_some()) {
@@ -3653,7 +3666,7 @@ pub fn probe_eagler_local_placeholder_terrain(
 thread_local! {
     static USED_CREATIVE_ROUNDTRIP_DOCUMENT: Cell<bool> = const { Cell::new(false) };
     static USED_SURVIVAL_DIRT_DOCUMENT: Cell<bool> = const { Cell::new(false) };
-    static USED_SANDBOX_DOCUMENT: Cell<bool> = const { Cell::new(false) };
+    static SANDBOX_DOCUMENT_CYCLE: RefCell<Option<SandboxDocument>> = const { RefCell::new(None) };
 }
 
 /// One fixed numeric same-origin owned operator. No target, account, options
@@ -3699,28 +3712,70 @@ pub fn probe_eagler_local_survival_dirt() -> Result<Object, JsValue> {
     Ok(output)
 }
 
+struct SandboxDocument {
+    document: Document,
+    cycle: DocumentCycle,
+}
+
+fn sandbox_clock(window: &Window) -> Option<u64> {
+    let now = window.performance()?.now();
+    (now.is_finite() && now >= 0.0 && now < u64::MAX as f64).then_some(now.floor() as u64)
+}
+
+fn trusted_sandbox_button(document: &Document, event: &Event, id: &str) -> bool {
+    event.is_trusted() && event.type_() == "click"
+        && document.get_element_by_id(id).is_some_and(|button| {
+            button.is_connected() && button.tag_name() == "BUTTON" && !button.has_attribute("disabled")
+                && event.current_target().is_some_and(|target| js_sys::Object::is(button.as_ref(), target.as_ref()))
+                && event.target().is_some_and(|target| js_sys::Object::is(button.as_ref(), target.as_ref()))
+        })
+}
+
+fn fail_sandbox_owner(ticket: SandboxTicket) {
+    SANDBOX_DOCUMENT_CYCLE.with(|slot| {
+        if let Some(owner) = slot.borrow_mut().as_mut() { owner.cycle.fail(ticket); }
+    });
+}
+
+/// Only a synchronous trusted click on the exact document's current Join
+/// button may open either of the two independently owned local sessions.
 #[wasm_bindgen]
-pub fn probe_eagler_local_sandbox() -> Result<Object, JsValue> {
+pub fn probe_eagler_local_sandbox(event: Option<Event>) -> Result<Object, JsValue> {
     let invalid = || JsValue::from_str("Local sandbox requires its exact numeric loopback page");
     let window = web_sys::window().ok_or_else(invalid)?;
     let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
     let href = Reflect::get(&location, &JsValue::from_str("href"))
         .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
     let url = crate::loopback_fixture::sandbox_target_from_href(&href).ok_or_else(invalid)?;
-    if USED_SANDBOX_DOCUMENT.with(|used| used.replace(true)) {
-        return Err(JsValue::from_str("Local sandbox allows one Join per document"));
+    let document = window.document().ok_or_else(invalid)?;
+    if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document, event, "local-join")) {
+        return Err(JsValue::from_str("Local Sandbox Join requires a trusted current button click"));
     }
-    let output = Object::new();
-    let done = local_direct_live(&url, "RadioFixture", DirectFixtureOptions {
-        sandbox_operator: Some(output.clone()), jump_probe: true, ..Default::default()
+    let now = sandbox_clock(&window)
+        .ok_or_else(|| JsValue::from_str("Local Sandbox requires a monotonic clock"))?;
+    let ticket = SANDBOX_DOCUMENT_CYCLE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let owner = slot.get_or_insert_with(|| SandboxDocument { document: document.clone(), cycle: DocumentCycle::default() });
+        if !owner.document.is_same_node(Some(document.as_ref())) { return Err(invalid()); }
+        owner.cycle.join(now).map_err(|error| JsValue::from_str(error.message()))
     })?;
-    Reflect::set(&output, &JsValue::from_str("done"), &done)?;
-    Ok(output)
+    let start = (|| {
+        let output = Object::new();
+        let done = local_direct_live(&url, "RadioFixture", DirectFixtureOptions {
+            sandbox_operator: Some((output.clone(), ticket)), jump_probe: true, ..Default::default()
+        })?;
+        if !Reflect::set(&output, &JsValue::from_str("done"), &done)? {
+            return Err(JsValue::from_str("Local Sandbox owner result could not be mounted"));
+        }
+        Ok(output)
+    })();
+    if start.is_err() { fail_sandbox_owner(ticket); }
+    start
 }
 
 #[derive(Default)]
 struct DirectFixtureOptions {
-    sandbox_operator: Option<Object>,
+    sandbox_operator: Option<(Object, SandboxTicket)>,
     creative_roundtrip: bool,
     creative_trial: bool,
     creative_place: bool,
@@ -4026,7 +4081,7 @@ fn start_probe(
     abort_signal: Option<AbortSignal>,
     preview: Option<Object>,
     dirt_operator: Option<Object>,
-    sandbox_operator: Option<Object>,
+    sandbox_operator: Option<(Object, SandboxTicket)>,
 ) -> Result<Promise, JsValue> {
     let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
@@ -4057,7 +4112,8 @@ fn start_probe(
         let direct_observation = (matches!(transport, Transport::Direct) && observation_minimum_ms.is_some())
             .then(DirectObservationProof::default);
         let probe = Rc::new(RefCell::new(Probe {
-            sandbox_session: sandbox_operator.is_some(),
+            sandbox_ticket: sandbox_operator.as_ref().map(|(_, ticket)| *ticket),
+            sandbox_clean_leave: false,
             transport,
             test_spawn,
             test_terrain,
@@ -4139,7 +4195,7 @@ fn start_probe(
             }
         }
 
-        if let Some(output) = sandbox_operator.as_ref() {
+        if let Some((output, _)) = sandbox_operator.as_ref() {
             let weak = Rc::downgrade(&probe);
             let leave = Closure::<dyn FnMut(Event) -> bool>::new(move |event| {
                 weak.upgrade().is_some_and(|probe| probe.try_borrow_mut().is_ok_and(|mut state|
@@ -4204,10 +4260,14 @@ fn start_probe(
             if state.done {
                 return;
             }
-            let sandbox_close = state.live.as_ref().and_then(|live|
-                live.terrain.borrow().sandbox.as_ref().map(SandboxSurface::closing));
-            if let Some(requested) = sandbox_close {
-                let result = if requested && event.was_clean() && event.code() == 1000 {
+            if let Some(ticket) = state.sandbox_ticket {
+                let socket_event = event.is_trusted()
+                    && event.current_target().is_some_and(|target|
+                        js_sys::Object::is(state.socket.as_ref(), target.as_ref()))
+                    && event.target().is_some_and(|target|
+                        js_sys::Object::is(state.socket.as_ref(), target.as_ref()));
+                let clean = socket_event && event.was_clean();
+                let result = if state.sandbox_closing() && clean && event.code() == 1000 {
                     match &mut state.engine {
                         Engine::Direct(direct) => direct.finish_play_input().map_err(|_|
                             JsValue::from_str("Incomplete Local sandbox stream")),
@@ -4216,6 +4276,14 @@ fn start_probe(
                 } else {
                     Err(JsValue::from_str("Local sandbox closed without acknowledged operator Leave"))
                 };
+                let owned = state.window.document().zip(state.sandbox_now()).is_some_and(|(document, now)|
+                    SANDBOX_DOCUMENT_CYCLE.with(|slot| slot.borrow_mut().as_mut()
+                        .filter(|owner| owner.document.is_same_node(Some(document.as_ref())))
+                        .is_some_and(|owner| owner.cycle.finish(ticket, now, clean, event.code(), result.is_ok()))));
+                state.sandbox_clean_leave = owned;
+                let result = if result.is_ok() && !owned {
+                    Err(JsValue::from_str("Local Sandbox Leave ownership could not be confirmed"))
+                } else { result };
                 state.settle(result);
                 return;
             }
@@ -4358,7 +4426,7 @@ fn start_probe(
             if current.done {
                 return;
             }
-            if current.sandbox_session {
+            if current.sandbox_ticket.is_some() {
                 current.tick_sandbox_timer(&Rc::downgrade(&state));
                 return;
             }
