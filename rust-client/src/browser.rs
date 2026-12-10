@@ -1124,6 +1124,7 @@ struct FixtureResources {
     controls: Rc<RefCell<Controls>>,
     sandbox: Option<(Rc<RefCell<LiveTerrain>>, Rc<RefCell<SandboxControls>>)>,
     mouse_look: Option<Rc<PreviewLook>>,
+    secure_touch_look: Option<Rc<PreviewLook>>,
     preview_jump_diagnostics: Option<(&'static str, &'static str)>,
     audio: Option<(Element, Rc<RefCell<PreviewAudio>>)>,
     system_chat: Option<Rc<RefCell<SystemChatPanel>>>,
@@ -1258,6 +1259,20 @@ impl LiveFixtureHandle {
         });
         if let Some(look) = look {
             look.retire();
+        }
+    }
+
+    pub(crate) fn revoke_secure_touch(&self) {
+        let owned = FRAME.with(|slot| {
+            let slot = slot.borrow();
+            let frame = slot.as_ref().filter(|frame| Rc::ptr_eq(&frame.owner, &self.0))?;
+            let fixture = frame.fixture.as_ref()?;
+            let look = fixture.secure_touch_look.clone()?;
+            Some((look, frame.touch.as_ref().map(TouchControls::handle)))
+        });
+        if let Some((look, input)) = owned {
+            look.set_enabled(false);
+            if let Some(input) = input { input.set_secure_ready(false); }
         }
     }
 
@@ -2304,6 +2319,7 @@ fn start(
         controls: Rc::clone(&controls),
         sandbox: sandbox.clone(),
         mouse_look: preview_look.as_ref().filter(|look| look.kind() == PreviewLookKind::Mouse).cloned(),
+        secure_touch_look: None,
         preview_jump_diagnostics,
         audio: audio.clone(),
     });
