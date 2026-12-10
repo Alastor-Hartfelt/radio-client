@@ -1260,3 +1260,35 @@ Leave confirmed local 1000, and the native witness verified actor eviction.
 This test proves movement between existing resident columns, not lazy
 initial streaming, arbitrary world sizes, general player interactions,
 public TLS trust or normal upstream close.
+
+### Native column arrives only after movement
+
+The same exact secure browser runtime next began with three Stone columns.
+On this finite owned stock server, a real grounded W crossed the first
+view-center boundary. Only then did the fourth stock column arrive on the
+same WSS socket. Its decoded full-height packet had a distinct Red
+Sandstone floor and wall. The native view-center receipt and send were
+independently tied to the accepted grounded position. The renderer
+rebuilt the affected terrain, and a fresh W moved into the newly received
+column and hit the wall. Fresh S returned to the prior Stone column.
+The fixed lower image crop independently showed Stone, Red Sandstone,
+and Stone again. The browser sent no optional gameplay commands.
+
+Five signed Play replies were seen on the browser socket, with exact
+matching stock native receipts on either side of the traversal. The native
+witness checked all 393,216 cells and the unchanged 46 slots plus cursor.
+An optional stock forget of the old initial column occurred while crossing
+forward. No old-column resend occurred in this run. Trusted Leave gave
+a clean browser-local 1000; the native actor was separately evicted.
+
+This proves a genuinely deferred native view subscription under these
+constraints. It does not establish server-side generation, public login,
+general playability, a hardware WebGPU path, or normal upstream closure.
+
+A follow-up exact package repeated the deferred-column round trip using
+trusted ArrowUp and ArrowDown instead of W and S. A scripted ArrowUp
+left the camera stationary and did not send displacement. Real arrows
+crossed into the late fourth native column, hit the wall and returned
+to the preceding Stone; native authority and real WebGL2 pixels agreed.
+On the secure profile, both sets of movement keys require focus on the
+current game canvas. Other fixture bindings stayed unchanged.

@@ -410,3 +410,11 @@ generated terrain entry point and its three runtime assets. It excludes
 the local multiplayer/operator pages and runs without a socket. The
 private secure profile now also verifies an out-and-back traversal across
 two resident native chunks; it is not part of that public-shaped demo.
+
+The secure local test also verified a fourth native chunk arriving after
+the player changed the stock server's view center. The static preview
+verifier can separately check the exact four-file artifact and manifest
+without rebuilding it.
+
+The focused secure profile accepts either WASD or the arrow keys.
+Scripted arrow events do not move it.
