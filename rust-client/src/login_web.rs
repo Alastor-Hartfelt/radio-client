@@ -2766,15 +2766,15 @@ impl Probe {
                 live.creative_trial.is_some(),
                 live.creative_trial.as_ref().is_some_and(|trial| trial.placement),
                 self.direct_observation.is_some() || self.direct_preview_leaving.is_some() || live.survival_hotbar_trial.is_some(),
-                (self.direct_preview_leaving.is_some() && !self.secure_profile).then(|| {
+                self.direct_preview_leaving.filter(|leaving| !leaving).and_then(|_| {
                     use crate::browser_preview_look::PreviewLookKind;
                     if self.window.navigator().max_touch_points() > 0
                         && self.window.match_media("(any-pointer: coarse)").ok().flatten()
                             .is_some_and(|query| query.matches())
                     {
-                        PreviewLookKind::Touch
+                        Some(PreviewLookKind::Touch)
                     } else {
-                        PreviewLookKind::Mouse
+                        (!self.secure_profile).then_some(PreviewLookKind::Mouse)
                     }
                 }),
                 live.survival_hotbar_trial.is_some(),
