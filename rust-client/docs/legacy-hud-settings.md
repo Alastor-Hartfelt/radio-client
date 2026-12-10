@@ -21,3 +21,19 @@ used separate synthetic records in Chromium, verified no write
 to the named settings record, and checked idle and active
 WebGL2 counts. This is one compatibility slice, not the complete Mod Menu,
 HUD, original keybinds, or production client.
+
+## A narrow Mods → HUD Apply flow
+
+The standalone preview also offers a Mods button and a focused-canvas
+Right Shift shortcut. Its FPS Display and Position changes stay in a
+draft until Apply. Cancel and Escape discard the draft and restore
+focus. Apply changes the Rust preview for this page session, never the
+original `rise.mods` record. Reload therefore re-reads the existing
+profile. Original Radio has a configurable native binding when that
+bridge is present; only the old Right Shift fallback is represented
+here.
+
+Real Chromium verified the shortcut and button, draft isolation,
+Cancel/Escape, explicit Apply, unchanged original storage and reload.
+The rest of the Mod Menu and native configurable bindings are not
+implemented by this slice.
