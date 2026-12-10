@@ -9,26 +9,49 @@
     canvas { display:block; width:100%; aspect-ratio:16/9; background:#1f2937; touch-action:none; }
     canvas:focus-visible { outline:3px solid #60a5fa; }
     #hint { color:#d1d5db; }
+    #game-view { position:relative; }
+    #radio-fps-hud { position:absolute; top:20px; left:8px; pointer-events:none;
+      padding:.2rem .45rem; background:rgba(14, 7, 9, .82); color:#ffe5e9;
+      font: .85rem ui-monospace, monospace; border-left:2px solid #f3263e; }
+    #radio-fps-hud[data-corner="right"] { left:auto; right:8px; top:6px; }
   </style>
 </head>
 <body>
   <h1>Radio Client — Rust prototype</h1>
   <p id="status" data-state="loading" role="status">Loading Rust/WebAssembly…</p>
-  <canvas id="game" tabindex="0" aria-label="Radio Client voxel terrain demo" aria-describedby="hint">
-    This preview requires a WebGL2-capable browser.
-  </canvas>
+  <div id="game-view">
+    <canvas id="game" tabindex="0" aria-label="Radio Client voxel terrain demo" aria-describedby="hint">
+      This preview requires a WebGL2-capable browser.
+    </canvas>
+    <output id="radio-fps-hud" aria-live="off" aria-label="Terrain frames submitted per second" hidden></output>
+  </div>
   <p id="hint">Focus the view and use WASD to move; drag to look around. This is a local terrain demo, not a playable Minecraft client.</p>
   <script type="module">
     const status = document.getElementById("status");
     const renderer = new URLSearchParams(location.search).get("renderer");
     const message = error => error instanceof Error ? error.message : String(error);
     function fail(error) {
+      document.getElementById("radio-fps-hud").hidden = true;
       status.dataset.state = "error";
       status.textContent = "Rust preview failed: " + message(error);
+    }
+    function readLegacyFps() {
+      try {
+        const raw = localStorage.getItem("rise.mods");
+        if (!raw || raw.length > 65536) return [];
+        const profile = JSON.parse(raw);
+        if (profile === null || typeof profile !== "object" || Array.isArray(profile)) return [];
+        const field = (key, type) => Object.hasOwn(profile, key) && typeof profile[key] === type
+          ? profile[key] : undefined;
+        return [field("fps", "boolean"), field("fpsCorner", "string"), field("_v", "number")];
+      } catch {
+        return [];
+      }
     }
     async function start() {
       const wasm = await import("./pkg/radio_rust_web.js");
       await wasm.default();
+      wasm.configure_demo_fps(...readLegacyFps());
       if (renderer !== "webgl2") {
         const canvas = document.getElementById("game");
         let backend;
