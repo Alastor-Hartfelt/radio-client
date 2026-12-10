@@ -1125,6 +1125,35 @@ not demonstrate a normal upstream close.
 
 This deliberately disposable Creative sandbox has a bounded fixed plot,
 admitted block states, one in-flight action, eight total attempts, and a
-two-minute session. It does not expose mutations in ordinary Local Preview.
+two-minute session in the initial batch. It does not expose mutations in
+ordinary Local Preview.
 It does not establish representative Creative/Survival gameplay, public
 server authentication, physical devices, or stable release parity.
+
+### Active Creative endurance and same-room read-only return
+
+A rendered current ground pose, the canonical resident plot and the complete
+plain-Stone hand must now qualify within 15 seconds. Success permits normal
+scope-limited gameplay up to the original 340-second cap; it does not start
+another clock. The adapter's absolute 350-second ceiling is independent.
+An unsupported or missing plot cannot authorize optional gameplay sends.
+The eight-attempt and per-action limits still apply.
+
+The exact packaged browser actively played on one owned native Direct 26.2
+connection. The independent server recorded 305.979 seconds after readiness,
+grounded movement in all six 50-second intervals plus fresh movement at
+305.781 seconds, and 121 matched signed stock heartbeats (maximum gap
+2.564 seconds at the 2.5-second lab cadence). Chromium drew eleven
+independent trusted movement samples with no added optional packet types.
+It broke A and placed B under fresh look and motion, with matching native ACKs
+and 143.841 seconds between the independently confirmed edits. The two
+fixed-camera images changed by 15,596 and 15,120 pixels respectively.
+The native census found no other changes to the disposable room or inventory.
+
+After trusted local code-1000 Leave and native eviction, a fresh read-only
+browser connection loaded the same living room under a different native
+player ID. Its first column already held A as AIR and B as STONE. A fresh
+grounded W crossed the retained opening, with signed heartbeat matches
+before and after and no new optional gameplay writes. The upstream close
+handshake, disk/save persistence, public account compatibility, broader
+world/gameplay coverage and physical devices are not verified by this trial.
