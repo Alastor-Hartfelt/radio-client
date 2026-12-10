@@ -69,6 +69,7 @@ const OBSERVATION_JOIN_GRACE_MS: i32 = 15_000;
 const OBSERVATION_COMPLETE: &str = "Synthetic read-only Wisp observation completed";
 const COMBINED_WEBGPU_ABORTED: &str = "combined WebGPU fixture aborted";
 const DIRECT_PREVIEW_WEBGPU_ABORTED: &str = "local preview WebGPU aborted";
+const SECURE_PROFILE_LEFT: &str = "Direct local secure profile left";
 const DIRECT_PREVIEW_LEFT: &str = "Direct local preview left";
 const DIRECT_PREVIEW_OWNED_LIFETIME_MS: i32 = 600_000;
 const DIRECT_OBSERVATION_COMPLETE: &str = "Direct loopback observation completed";
@@ -438,6 +439,8 @@ impl Drop for ProbeAbort {
 }
 
 struct Probe {
+    secure_profile: bool,
+    secure_ready_epoch: Option<u64>,
     sandbox_ticket: Option<SandboxTicket>,
     survival_sandbox: bool,
     sandbox_clean_leave: bool,
@@ -469,6 +472,7 @@ impl Probe {
             return;
         }
         self.done = true;
+        self.set_secure_ready(None);
         let result = if let Some(ticket) = self.sandbox_ticket {
             // A pending owner is retired on every path other than the exact
             // close callback. That callback already transitioned the cycle.
@@ -560,6 +564,8 @@ impl Probe {
                         "Direct local Survival sandbox left"
                     } else if self.live.as_ref().is_some_and(|live| live.terrain.borrow().sandbox.is_some()) {
                         "Direct local sandbox left"
+                    } else if self.secure_profile {
+                        SECURE_PROFILE_LEFT
                     } else if self.direct_preview_leaving.is_some() {
                         DIRECT_PREVIEW_LEFT
                     } else if self.direct_observation.is_some() {
@@ -820,6 +826,39 @@ impl Probe {
             .filter(|(epoch, _)| *epoch == world.motion_epoch)
     }
 
+    fn secure_draw_epoch(&self) -> Option<u64> {
+        let (epoch, _) = self.direct_draw_mark()?;
+        let live = self.live.as_ref()?;
+        let world = live.terrain.borrow();
+        (world.preview_loaded_epoch == Some(epoch) && world.correction.is_none()
+            && self.socket.ready_state() == WebSocket::OPEN)
+            .then_some(epoch)
+    }
+
+    fn set_secure_ready(&mut self, epoch: Option<u64>) {
+        if !self.secure_profile || self.secure_ready_epoch == epoch { return; }
+        self.secure_ready_epoch = epoch;
+        if let Some(canvas) = self.window.document().and_then(|doc| doc.get_element_by_id("game")) {
+            if epoch.is_some() {
+                let _ = canvas.set_attribute("data-secure-profile-ready", "true");
+            } else {
+                let _ = canvas.remove_attribute("data-secure-profile-ready");
+            }
+        }
+    }
+
+    fn leave_secure_profile(&mut self, owner: &Weak<RefCell<Self>>, event: Event) -> bool {
+        if self.done || self.direct_preview_leaving != Some(false)
+            || self.secure_ready_epoch.is_none() || self.secure_draw_epoch() != self.secure_ready_epoch
+            || !self.window.document().is_some_and(|doc| trusted_sandbox_button(&doc, &event, "local-leave"))
+        {
+            return false;
+        }
+        self.set_secure_ready(None);
+        self.leave_preview(owner);
+        self.direct_preview_leaving == Some(true) && !self.done
+    }
+
     fn craft_epoch(&self, require_draw: bool) -> Option<u64> {
         let live = self.live.as_ref()?;
         let renderer = live.renderer.as_ref()?;
@@ -1014,6 +1053,10 @@ impl Probe {
         if self.direct_observation.as_ref().is_some_and(DirectObservationProof::is_closing)
             || self.direct_preview_leaving.is_some_and(|leaving|
                 leaving || !(trusted_directional_attempt || trusted_preview_jump_motion)) {
+            return Ok(());
+        }
+        if self.secure_profile && (self.secure_ready_epoch.is_none()
+            || self.secure_draw_epoch() != self.secure_ready_epoch || !trusted_directional_attempt) {
             return Ok(());
         }
         if self.live.as_ref().and_then(|live| live.survival_stone_trial.as_ref()).is_some_and(|trial| trial.dirt) {
@@ -2715,7 +2758,7 @@ impl Probe {
                 live.creative_trial.is_some(),
                 live.creative_trial.as_ref().is_some_and(|trial| trial.placement),
                 self.direct_observation.is_some() || self.direct_preview_leaving.is_some() || live.survival_hotbar_trial.is_some(),
-                self.direct_preview_leaving.is_some().then(|| {
+                (self.direct_preview_leaving.is_some() && !self.secure_profile).then(|| {
                     use crate::browser_preview_look::PreviewLookKind;
                     if self.window.navigator().max_touch_points() > 0
                         && self.window.match_media("(any-pointer: coarse)").ok().flatten()
@@ -2985,6 +3028,15 @@ impl Probe {
                     send_bounded(&self.socket, &outgoing)?;
                 }
                 self.update_live(probe)?;
+                if self.secure_profile {
+                    let epoch = self.secure_draw_epoch();
+                    if self.direct_preview_leaving != Some(false) || epoch != self.secure_ready_epoch {
+                        self.set_secure_ready(None);
+                    }
+                    if heartbeat_sent && self.direct_preview_leaving == Some(false) {
+                        self.set_secure_ready(epoch);
+                    }
+                }
                 if let Some(live) = &self.live {
                     let mut world = live.terrain.borrow_mut();
                     if let Some(scope) = world.creative_roundtrip.as_mut() {
@@ -3978,6 +4030,7 @@ fn local_direct_live_impl(
 ) -> Result<Promise, JsValue> {
     fixture_port(url)
         .ok_or_else(|| JsValue::from_str("direct fixture requires ws://127.0.0.1:<port>"))?;
+    let secure_profile = false;
     let mut session = DirectPlay::new_live(username)
         .map_err(|e| JsValue::from_str(&format!("invalid direct fixture request: {e:?}")))?;
     session
@@ -4008,7 +4061,7 @@ fn local_direct_live_impl(
         session.session_mut().arm_fixture_pickup()
             .map_err(|_| JsValue::from_str("could not arm fixture pickup"))?;
     }
-    let local_preview_inventory = preview.is_some();
+    let local_preview_inventory = preview.is_some() && !secure_profile;
     if options.survival_sandbox_operator.is_some() {
         if options.sandbox_operator.is_some() || preview.is_some() || observation.is_some()
             || options.gpu.is_some() || options.creative_roundtrip || options.creative_trial
@@ -4155,6 +4208,7 @@ fn local_direct_live_impl(
         options.dirt_operator,
         options.sandbox_operator,
         options.survival_sandbox_operator,
+        secure_profile,
     )
 }
 
@@ -4227,6 +4281,7 @@ fn local_login_impl(
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -4249,6 +4304,7 @@ fn start_probe(
     dirt_operator: Option<Object>,
     sandbox_operator: Option<(Object, SandboxTicket)>,
     survival_operator: Option<Object>,
+    secure_profile: bool,
 ) -> Result<Promise, JsValue> {
     let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
@@ -4279,6 +4335,8 @@ fn start_probe(
         let direct_observation = (matches!(transport, Transport::Direct) && observation_minimum_ms.is_some())
             .then(DirectObservationProof::default);
         let probe = Rc::new(RefCell::new(Probe {
+            secure_profile,
+            secure_ready_epoch: None,
             sandbox_ticket: sandbox_operator.as_ref().map(|(_, ticket)| *ticket),
             survival_sandbox: survival_operator.is_some(),
             sandbox_clean_leave: false,
@@ -4350,13 +4408,20 @@ fn start_probe(
         }
         if let Some(output) = preview.as_ref() {
             let weak = Rc::downgrade(&probe);
-            let leave = Closure::<dyn FnMut()>::new(move || {
-                if let Some(owner) = weak.upgrade() {
-                    if let Ok(mut state) = owner.try_borrow_mut() {
-                        state.leave_preview(&weak);
+            let leave = if secure_profile {
+                Closure::<dyn FnMut(Event) -> bool>::new(move |event| {
+                    weak.upgrade().is_some_and(|probe| probe.try_borrow_mut().is_ok_and(|mut state|
+                        state.leave_secure_profile(&weak, event)))
+                }).into_js_value()
+            } else {
+                Closure::<dyn FnMut()>::new(move || {
+                    if let Some(owner) = weak.upgrade() {
+                        if let Ok(mut state) = owner.try_borrow_mut() {
+                            state.leave_preview(&weak);
+                        }
                     }
-                }
-            }).into_js_value();
+                }).into_js_value()
+            };
             if !matches!(Reflect::set(output, &JsValue::from_str("leave"), &leave), Ok(true)) {
                 probe.borrow_mut().settle(Err(JsValue::from_str("could not mount preview Leave")));
                 return;
@@ -4496,7 +4561,10 @@ fn start_probe(
                 return;
             }
             if let Some(leaving) = state.direct_preview_leaving {
-                let result = if leaving && event.was_clean() && event.code() == 1000 {
+                let owned_event = !state.secure_profile || (event.is_trusted()
+                    && event.current_target().is_some_and(|target| js_sys::Object::is(state.socket.as_ref(), target.as_ref()))
+                    && event.target().is_some_and(|target| js_sys::Object::is(state.socket.as_ref(), target.as_ref())));
+                let result = if leaving && owned_event && event.was_clean() && event.code() == 1000 {
                     match &mut state.engine {
                         Engine::Direct(direct) => direct.finish_play_input().map_err(|_|
                             JsValue::from_str("incomplete local preview stream")),
@@ -4652,7 +4720,9 @@ fn start_probe(
                 } else {
                     current.settle(Err(JsValue::from_str("login fixture timed out")));
                 }
-            } else if current.direct_preview_leaving == Some(false) && current.direct_draw_mark().is_some() {
+            } else if current.direct_preview_leaving == Some(false) && current.direct_draw_mark().is_some()
+                && (!current.secure_profile || (current.secure_ready_epoch.is_some()
+                    && current.secure_ready_epoch == current.secure_draw_epoch())) {
                 let owner = Rc::downgrade(&state);
                 let expire = Closure::once_into_js(move || {
                     if let Some(state) = owner.upgrade() {
