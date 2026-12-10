@@ -3,6 +3,7 @@ const leave = document.getElementById("local-leave");
 const status = document.getElementById("local-session-status");
 const canvas = document.getElementById("game");
 const renderer = document.getElementById("status");
+const region = document.getElementById("local-secure-region");
 
 const CLEAN_LEAVE = "Direct local secure profile left";
 
@@ -21,7 +22,16 @@ function allowJoin(available) {
   status.dataset.canJoin = String(available);
 }
 
+function showRegion() {
+  const chunk = canvas.dataset.secureProfileReady === "true" ? canvas.dataset.secureProfileChunk : undefined;
+  const valid = typeof chunk === "string" && /^-?\d{1,7},-?\d{1,7}$/.test(chunk);
+  region.hidden = !valid;
+  region.textContent = valid ? "Rendered chunk: " + chunk.replace(",", ", ") : "";
+}
+
 function clearSignals() {
+  region.hidden = true;
+  region.textContent = "";
   renderer.dataset.state = "awaiting-local-frame";
   delete renderer.dataset.renderer;
   delete canvas.dataset.fixtureRenderActive;
@@ -60,7 +70,9 @@ if (!exactPage(location.href)) {
     show("connecting", "Joining the owned local profile.");
 
     const inspect = () => {
-      if (owner !== current || !current.session || current.active || current.leaving) return;
+      if (owner !== current || !current.session || current.leaving) return;
+      showRegion();
+      if (current.active) return;
       const ownedFrame = renderer.dataset.state === "ready" && renderer.dataset.renderer === "webgl2" &&
         canvas.dataset.fixtureRenderActive === "true" && Number(canvas.dataset.vertices) > 0 &&
         canvas.dataset.secureProfileReady === "true";
@@ -74,7 +86,7 @@ if (!exactPage(location.href)) {
     };
 
     const observer = new MutationObserver(inspect);
-    observer.observe(canvas, {attributes:true, attributeFilter:["data-fixture-render-active", "data-vertices", "data-secure-profile-ready"]});
+    observer.observe(canvas, {attributes:true, attributeFilter:["data-fixture-render-active", "data-vertices", "data-secure-profile-ready", "data-secure-profile-chunk"]});
     observer.observe(renderer, {attributes:true, attributeFilter:["data-state", "data-renderer"]});
     try {
       // Use the original trusted click while its enabled target and
@@ -99,6 +111,7 @@ if (!exactPage(location.href)) {
       allowJoin(false);
       clearSignals();
       delete canvas.dataset.secureProfileReady;
+      delete canvas.dataset.secureProfileChunk;
       owner = undefined;
     }
   });
