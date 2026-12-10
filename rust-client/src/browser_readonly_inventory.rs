@@ -14,10 +14,15 @@ pub(crate) struct ReadonlyInventoryPanel {
     summary: Element,
     slots: Vec<Element>,
     equipment: Vec<Element>,
+    external_style: bool,
 }
 
 impl ReadonlyInventoryPanel {
     pub(crate) fn mount(document: &Document, parent: &Element) -> Result<Self, JsValue> {
+        Self::mount_with_style(document, parent, false)
+    }
+
+    pub(crate) fn mount_with_style(document: &Document, parent: &Element, external_style: bool) -> Result<Self, JsValue> {
         if document.get_element_by_id(PANEL_ID).is_some() {
             return Err(JsValue::from_str(
                 "Read-only fixture inventory already mounted.",
@@ -26,7 +31,7 @@ impl ReadonlyInventoryPanel {
         let root = document.create_element("section")?;
         root.set_id(PANEL_ID);
         root.set_attribute("aria-label", "Read-only fixture inventory")?;
-        root.set_attribute("style", "display:block;pointer-events:none")?;
+        if !external_style { root.set_attribute("style", "display:block;pointer-events:none")?; }
         let summary = document.create_element("output")?;
         summary.set_attribute("aria-label", "Inventory summary")?;
         root.append_child(&summary)?;
@@ -35,10 +40,10 @@ impl ReadonlyInventoryPanel {
         hotbar.set_id("fixture-readonly-hotbar");
         hotbar.set_attribute("aria-label", "Hotbar slots")?;
         hotbar.set_attribute("role", "list")?;
-        hotbar.set_attribute(
+        if !external_style { hotbar.set_attribute(
             "style",
             "display:grid;grid-template-columns:repeat(auto-fit,minmax(min(9rem,100%),1fr));gap:.375rem;list-style:none;padding:0;margin:.5rem 0",
-        )?;
+        )?; }
         let mut slots = Vec::with_capacity(READONLY_HOTBAR_SIZE);
         for index in 0..READONLY_HOTBAR_SIZE {
             let slot = document.create_element("li")?;
@@ -53,7 +58,7 @@ impl ReadonlyInventoryPanel {
         gear.set_id("fixture-readonly-equipment");
         gear.set_attribute("aria-label", "Armor and offhand")?;
         gear.set_attribute("role", "list")?;
-        gear.set_attribute("style", "display:grid;grid-template-columns:repeat(auto-fit,minmax(min(9rem,100%),1fr));gap:.375rem;list-style:none;padding:0;margin:.5rem 0")?;
+        if !external_style { gear.set_attribute("style", "display:grid;grid-template-columns:repeat(auto-fit,minmax(min(9rem,100%),1fr));gap:.375rem;list-style:none;padding:0;margin:.5rem 0")?; }
         let mut equipment = Vec::with_capacity(READONLY_EQUIPMENT_SIZE);
         for _ in EQUIPMENT_LABELS {
             let slot = document.create_element("li")?;
@@ -67,6 +72,7 @@ impl ReadonlyInventoryPanel {
             summary,
             slots,
             equipment,
+            external_style,
         })
     }
 
@@ -88,10 +94,10 @@ impl ReadonlyInventoryPanel {
             set_slot_label(element, &format!("Slot {}", index + 1), slot);
             if view.selected_hotbar == Some(index as u8) {
                 let _ = element.set_attribute("aria-current", "true");
-                let _ = element.set_attribute("style", "font-weight:600");
+                if !self.external_style { let _ = element.set_attribute("style", "font-weight:600"); }
             } else {
                 let _ = element.remove_attribute("aria-current");
-                let _ = element.remove_attribute("style");
+                if !self.external_style { let _ = element.remove_attribute("style"); }
             }
         }
         for ((element, label), slot) in self

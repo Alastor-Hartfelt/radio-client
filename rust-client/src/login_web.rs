@@ -2122,7 +2122,11 @@ impl Probe {
             } else {
                 document.body().ok_or_else(|| JsValue::from_str("read-only inventory needs a body"))?.into()
             };
-            let panel = ReadonlyInventoryPanel::mount(&document, &parent)?;
+            let panel = if live.terrain.borrow().secure_profile_view {
+                ReadonlyInventoryPanel::mount_with_style(&document, &parent, true)?
+            } else {
+                ReadonlyInventoryPanel::mount(&document, &parent)?
+            };
             panel.set(next);
             live.readonly_inventory_panel = Some((panel, next));
         }
