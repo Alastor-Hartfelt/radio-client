@@ -3984,6 +3984,35 @@ pub fn probe_eagler_local_survival_sandbox(event: Option<Event>) -> Result<Objec
     Ok(output)
 }
 
+/// Reuse the existing bounded Survival state machine on its separate TLS
+/// route, not the read-only secure profile or general Direct fixture.
+#[wasm_bindgen]
+pub fn probe_eagler_local_secure_survival(event: Option<Event>) -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Secure local Survival requires its exact HTTPS loopback page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    if Reflect::get(window.as_ref(), &JsValue::from_str("isSecureContext")).ok()
+        .and_then(|value| value.as_bool()) != Some(true) {
+        return Err(invalid());
+    }
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let permit = crate::secure_profile::AdmittedSecureSurvival::admit(&href).ok_or_else(invalid)?;
+    let document = window.document().ok_or_else(invalid)?;
+    if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document, event, "local-join")) {
+        return Err(JsValue::from_str("Secure local Survival Join requires a trusted click"));
+    }
+    if USED_SURVIVAL_SANDBOX.with(|used| used.replace(true)) {
+        return Err(JsValue::from_str("Secure local Survival allows one Join per document"));
+    }
+    let owner = Object::new();
+    let done = local_direct_live(&permit.endpoint(), permit.username(), DirectFixtureOptions {
+        secure_survival: Some((permit, owner.clone())), ..Default::default()
+    })?;
+    if !Reflect::set(&owner, &JsValue::from_str("done"), &done)? { return Err(invalid()); }
+    Ok(owner)
+}
+
 thread_local! { static USED_SECURE_PROFILE: Cell<bool> = const { Cell::new(false) }; }
 
 /// Open the one sealed profile; no caller-provided host, identity or options.
@@ -4052,6 +4081,7 @@ fn start_admitted_secure_profile(profile: crate::secure_profile::AdmittedSecureP
 #[derive(Default)]
 struct DirectFixtureOptions {
     secure_profile: Option<crate::secure_profile::AdmittedSecureProfile>,
+    secure_survival: Option<(crate::secure_profile::AdmittedSecureSurvival, Object)>,
     survival_sandbox_operator: Option<Object>,
     sandbox_operator: Option<(Object, SandboxTicket)>,
     creative_roundtrip: bool,
@@ -4102,7 +4132,15 @@ fn local_direct_live_impl(
     observation: Option<(Object, i32)>,
     preview: Option<Object>,
 ) -> Result<Promise, JsValue> {
-    let (options, secure_profile) = if let Some(profile) = options.secure_profile {
+    let (options, secure_profile) = if let Some((permit, owner)) = options.secure_survival {
+        if url != permit.endpoint() || username != permit.username() || preview.is_some()
+            || observation.is_some() || options.secure_profile.is_some() {
+            return Err(JsValue::from_str("Secure local Survival admission failed"));
+        }
+        // Use only the same Survival scope as the existing local sandbox.
+        (DirectFixtureOptions { survival_sandbox_operator: Some(owner), jump_probe: true,
+            ..Default::default() }, false)
+    } else if let Some(profile) = options.secure_profile {
         if url != profile.endpoint() || username != "RadioFixture" || preview.is_none()
             || observation.is_some() {
             return Err(JsValue::from_str("Secure local profile admission failed"));
@@ -4272,12 +4310,12 @@ fn local_direct_live_impl(
             .ok_or_else(|| JsValue::from_str("Local sandbox requires a monotonic clock"))?;
         live.terrain.borrow_mut().sandbox = Some(SandboxSurface::new(now.floor() as u64));
     }
-    let socket = WebSocket::new(url)?;
-    socket.set_binary_type(BinaryType::Arraybuffer);
     if options.survival_sandbox_operator.is_some() {
         let now = sandbox_clock(&window).ok_or_else(||JsValue::from_str("Missing sandbox clock"))?;
         live.terrain.borrow_mut().survival_sandbox = Some(SurvivalSandbox::new(now));
     }
+    let socket = WebSocket::new(url)?;
+    socket.set_binary_type(BinaryType::Arraybuffer);
     start_probe(
         socket,
         window,
