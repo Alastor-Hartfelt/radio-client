@@ -5,6 +5,9 @@ import {test} from 'node:test';
 import {chromium} from 'playwright';
 
 const surfaces = [
+  {page:'/local-secure-craft.html',script:'/local-secure-craft.js',style:'/local-secure-craft.css',
+    exported:'probe_eagler_local_secure_craft',
+    error:'Secure crafting requires its exact HTTPS loopback page'},
   {page:'/local-secure-profile.html',script:'/local-secure-profile.js',
     exported:'probe_eagler_local_secure_profile',
     error:'Secure local profile requires its exact HTTPS loopback page'},
@@ -20,7 +23,7 @@ test(`packaged ${surface.page} and its Rust binder both reject HTTP loopback`, {
   const assets = new Map([
     [surface.page, 'text/html; charset=utf-8'],
     [surface.script, 'text/javascript; charset=utf-8'],
-    ['/local-creative-roundtrip.css', 'text/css; charset=utf-8'],
+    [surface.style ?? '/local-creative-roundtrip.css', 'text/css; charset=utf-8'],
     ['/pkg/radio_rust_web.js', 'text/javascript; charset=utf-8'],
     ['/pkg/radio_rust_web_bg.wasm', 'application/wasm'],
   ]);
