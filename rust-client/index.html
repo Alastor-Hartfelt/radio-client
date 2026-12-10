@@ -228,19 +228,47 @@
         }
         const canvas = document.getElementById("game");
         let backend;
+        let fellBack = false;
+        function autoRecover(reason) {
+          if (fellBack || !canvas.isConnected) return;
+          fellBack = true;
+          const focused = document.activeElement === canvas;
+          status.dataset.fallback = message(reason);
+          status.dataset.state = "loading";
+          delete status.dataset.renderer;
+          status.textContent = "Switching to WebGL2…";
+          document.getElementById("radio-fps-hud").hidden = true;
+          wasm.stop_demo();
+          backend?.dispose();
+          const fresh = canvas.cloneNode(true);
+          for (const name of fresh.getAttributeNames()) {
+            if (name.startsWith("data-") || name === "width" || name === "height") fresh.removeAttribute(name);
+          }
+          canvas.replaceWith(fresh);
+          wasm.start_webgl();
+          if (focused) fresh.focus({preventScroll:true});
+        }
         try {
           const { makeWebGpuRenderer } = await import("./webgpu.js");
           backend = await makeWebGpuRenderer(canvas, wasm.terrain_vertices, reason => {
-            fail(reason + " Reload with ?renderer=webgl2 to use the fallback.");
+            // Never reenter the Rust draw call while its frame still owns the
+            // canvas. A queued stale failure cannot replace the new canvas.
+            queueMicrotask(() => {
+              if (!canvas.isConnected) return;
+              try {
+                if (renderer === "webgpu") {
+                  wasm.stop_demo();
+                  fail(reason + " Reload with ?renderer=webgl2 to use the fallback.");
+                } else autoRecover(reason);
+              } catch (error) { fail(error); }
+            });
           });
           wasm.start_webgpu(backend.draw, backend.count);
           return;
         } catch (error) {
-          backend?.dispose();
-          if (renderer === "webgpu") throw error;
-          status.dataset.fallback = message(error);
-          // A canvas remembers its first context type, even after setup fails.
-          canvas.replaceWith(canvas.cloneNode(true));
+          if (renderer === "webgpu") { backend?.dispose(); throw error; }
+          autoRecover(error);
+          return;
         }
       }
       wasm.start_webgl();
