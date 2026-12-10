@@ -34,3 +34,28 @@ test('fails the integrated stage while letting the other shard report',async()=>
   assert.ok(!run.includes(plan[0][1].command));
   assert.ok(run.includes(plan[1].at(-1).command));
 });
+
+test('hosted mode runs the same complete suites without overlapping children',async()=>{
+  const plan=parseBrowserSuite(serial),started=[];
+  let active=0,peak=0;
+  const result=await runBrowserShards(plan,async(entry)=>{
+    started.push(entry.command);
+    peak=Math.max(peak,++active);
+    await Promise.resolve();
+    --active;
+  },()=>{},{sequential:true});
+  assert.equal(peak,1);
+  assert.equal(active,0);
+  assert.deepEqual(started,serial.split(' && '));
+  assert.deepEqual(result.flatMap(part=>part.commands),started);
+});
+
+test('hosted mode preserves failures and reports the second shard',async()=>{
+  const plan=parseBrowserSuite(serial),started=[];
+  await assert.rejects(runBrowserShards(plan,async entry=>{
+    started.push(entry);
+    if(entry===plan[0][0])throw Error('first shard must remain red');
+  },()=>{},{sequential:true}),AggregateError);
+  assert.equal(started.includes(plan[0][1]),false);
+  assert.ok(started.includes(plan[1].at(-1)));
+});

@@ -29,9 +29,11 @@ export function parseBrowserSuite(script){
   return [checked.slice(0,cut),checked.slice(cut)];
 }
 
-export async function runBrowserShards(plan,execute,log=()=>{}){
-  if(plan.length!==2||plan.some(part=>part.length===0))throw Error('Expected two nonempty browser shards.');
-  const results=await Promise.allSettled(plan.map(async(part,index)=>{
+export async function runBrowserShards(plan,execute,log=()=>{},{sequential=false}={}){
+  if(plan.length!==2||plan.some(part=>part.length===0)||typeof sequential!=='boolean'){
+    throw Error('Expected two nonempty browser shards and a defined execution mode.');
+  }
+  const runOne=async(part,index)=>{
     const label=`browser ${index+1}/${plan.length}`;
     const started=performance.now();
     const records=[];
@@ -42,7 +44,21 @@ export async function runBrowserShards(plan,execute,log=()=>{}){
       log(`[${label}] PASSED ${test.command}`);
     }
     return {commands:records,milliseconds:Math.round(performance.now()-started)};
-  }));
+  };
+  let results;
+  if(sequential){
+    // The hosted runner uses software WebGL. Do not have two independent
+    // Chromium processes compete for its CPU while exact draw/input gates
+    // are proving newly rendered world state. Still report each shard.
+    log('Exact Chromium scheduler: one hosted runner slot.');
+    results=[];
+    for(const [index,part] of plan.entries()){
+      const [record]=await Promise.allSettled([runOne(part,index)]);
+      results.push(record);
+    }
+  }else{
+    results=await Promise.allSettled(plan.map(runOne));
+  }
   const failed=results.filter(result=>result.status==='rejected');
   if(failed.length)throw new AggregateError(failed.map(result=>result.reason),'At least one exact browser shard failed.');
   return results.map(result=>result.value);
@@ -68,7 +84,8 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
     const pkg=JSON.parse(await readFile(new URL('package.json',root),'utf8'));
     const suite=parseBrowserSuite(pkg.scripts?.['test:browser:serial']);
     const cwd=fileURLToPath(root);
-    const results=await runBrowserShards(suite,test=>execNode(test,cwd),console.log);
+    const results=await runBrowserShards(suite,test=>execNode(test,cwd),console.log,
+      {sequential:process.env.GITHUB_ACTIONS==='true'});
     console.log('Exact Chromium shards complete: '+results.map(r=>`${r.commands.length} commands in ${r.milliseconds} ms`).join('; '));
   }catch(err){console.error(err);process.exitCode=1;}
 }
