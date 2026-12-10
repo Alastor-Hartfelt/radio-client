@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 
 pub const CLIENTBOUND_PLAY: i32 = 0x85;
 pub const RECIPE_BOOK_ADD_ID: i32 = 0x4a;
+pub const RECIPE_BOOK_REMOVE_ID: i32 = 0x4b;
 // Local resource limits, not protocol claims.
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_ITEM_SETS: usize = 64;
@@ -149,6 +150,35 @@ pub fn discard_recipe_book_add(payload: &[u8]) -> Result<(), RecipeSyncError> {
         return Err(TrailingBytes);
     }
     Ok(())
+}
+
+fn parse_recipe_book_remove(payload: &[u8], tracked: Option<i32>) -> Result<bool, RecipeSyncError> {
+    use RecipeSyncError::*;
+    if payload.len() > MAX_BYTES {
+        return Err(PacketTooLarge);
+    }
+    let mut reader = Reader {
+        bytes: payload,
+        nodes: 0,
+    };
+    let mut seen = BTreeSet::new();
+    for _ in 0..reader.count(MAX_RECIPES)? {
+        let id = reader.varint()?;
+        if id < 0 {
+            return Err(InvalidRecipeId);
+        }
+        if !seen.insert(id) {
+            return Err(DuplicateRecipeId);
+        }
+    }
+    if !reader.bytes.is_empty() {
+        return Err(TrailingBytes);
+    }
+    Ok(tracked.is_some_and(|id| seen.contains(&id)))
+}
+
+pub fn discard_recipe_book_remove(payload: &[u8]) -> Result<(), RecipeSyncError> {
+    parse_recipe_book_remove(payload, None).map(|_| ())
 }
 
 struct Reader<'a> {
@@ -798,5 +828,21 @@ mod recipe_book_add_tests {
         duplicate.extend_from_slice(&SIMPLE[1..]);
         assert_eq!(discard_recipe_book_add(&duplicate), Err(DuplicateRecipeId));
         assert_eq!(discard_recipe_book_add(&[0x81, 0x20]), Err(InvalidLength)); // 4097 entries
+    }
+}
+
+
+#[cfg(test)]
+mod owned_removal_wire_preview_tests {
+    use super::*;
+    #[test]
+    fn accepts_pinned_native_two_id_recipe_removal() {
+        let native = [0x02, 0x67, 0xb4, 0x02];
+        assert_eq!(RECIPE_BOOK_REMOVE_ID, 0x4b);
+        assert_eq!(discard_recipe_book_remove(&native), Ok(()));
+        assert_eq!(parse_recipe_book_remove(&native, Some(308)), Ok(true));
+        assert_eq!(parse_recipe_book_remove(&native, Some(309)), Ok(false));
+        assert_eq!(discard_recipe_book_remove(&[2, 7, 7]), Err(RecipeSyncError::DuplicateRecipeId));
+        assert_eq!(discard_recipe_book_remove(&[0, 7]), Err(RecipeSyncError::TrailingBytes));
     }
 }
