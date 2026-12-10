@@ -3,6 +3,7 @@ const status = document.getElementById("local-session-status");
 const renderer = document.getElementById("status");
 const canvas = document.getElementById("game");
 const store = document.getElementById("local-store");
+const close = document.getElementById("local-close-crafting");
 const storageStatus = document.getElementById("local-store-status");
 
 function exactPage(href) {
@@ -19,7 +20,7 @@ function show(state, message) {
 if (!exactPage(location.href)) {
   show("blocked", "Open the secure numeric loopback page provided by the Radio test harness.");
 } else {
-  let binding, used = false, owner, stored = false;
+  let binding, used = false, owner, stored = false, closing = false;
   const updateStorage = () => {
     const stage=storageStatus.dataset.nativeState;
     const labels={
@@ -27,15 +28,19 @@ if (!exactPage(location.href)) {
       ready:"Four planks are confirmed on the cursor. The owned empty slot is ready.",
       pending:"Storage requested. Waiting for the server.",
       confirmed:"The server confirmed four planks in inventory and an empty cursor.",
+      closing:"Close requested. Waiting for the server.",
+      closed:"The server closed the crafting menu. Focus the world to move again.",
       unavailable:"The storage request is unavailable or no longer owned.",
     };
     store.disabled = !owner || stored || stage !== "ready" || !exactPage(location.href);
     storageStatus.textContent = labels[stage] ?? labels.waiting;
+    close.disabled = !owner || closing || stage !== "confirmed" ||
+        storageStatus.dataset.nativeClose !== "ready" || !exactPage(location.href);
     const craftPanel = document.getElementById("fixture-craft");
     if (craftPanel && (stored || stage === "pending" || stage === "confirmed")) craftPanel.hidden = true;
   };
   const storageObserver=new MutationObserver(updateStorage);
-  storageObserver.observe(storageStatus,{attributes:true,attributeFilter:["data-native-state"]});
+  storageObserver.observe(storageStatus,{attributes:true,attributeFilter:["data-native-state","data-native-close"]});
   store.addEventListener("click", event=>{
     if (!event.isTrusted || !owner || store.disabled || stored || !exactPage(location.href)) return;
     if (owner.store(event) === true) {
@@ -43,6 +48,14 @@ if (!exactPage(location.href)) {
       store.disabled = true;
       updateStorage();
       storageStatus.textContent = "Storage requested. Waiting for the server.";
+    }
+  });
+  close.addEventListener("click",event=>{
+    if (!event.isTrusted || !owner || close.disabled || closing || !exactPage(location.href)) return;
+    if (owner.closeMenu(event) === true) {
+      closing = true;
+      close.disabled = true;
+      storageStatus.textContent = "Close requested. Waiting for the server.";
     }
   });
   join.addEventListener("click", async event => {
@@ -65,7 +78,7 @@ if (!exactPage(location.href)) {
       // The Rust gate receives the actual enabled Join event before any await.
       const session = binding(event);
       join.disabled = true;
-      if (typeof session?.done?.then !== "function" || typeof session?.store !== "function") {
+      if (typeof session?.done?.then !== "function" || typeof session?.store !== "function" || typeof session?.closeMenu !== "function") {
         throw new Error("The crafting storage owner did not attach.");
       }
       owner = session;
