@@ -267,6 +267,7 @@ struct LiveProbe {
     observation_started: Option<f64>,
     readonly_inventory_probe: bool,
     local_preview_inventory: bool,
+    craft_storage_view: bool,
     readonly_inventory_panel: Option<(ReadonlyInventoryPanel, ReadonlyInventoryView)>,
     sidebar_observed: bool,
     sidebar_panel: Option<ScoreboardPanel>,
@@ -333,6 +334,7 @@ impl LiveProbe {
             observation_started: None,
             readonly_inventory_probe: false,
             local_preview_inventory: false,
+            craft_storage_view: false,
             readonly_inventory_panel: None,
             sidebar_observed: false,
             sidebar_panel: None,
@@ -544,6 +546,7 @@ impl Probe {
             }
         }
         self.engine.session_mut().disconnect_fixture_craft();
+        self.sync_craft_storage_view();
         self.engine.session_mut().disconnect_fixture_sidebar();
         self.engine.session_mut().disconnect_fixture_system_chat();
         self.engine.session_mut().disconnect_fixture_pickup();
@@ -2038,6 +2041,38 @@ impl Probe {
         true
     }
 
+    fn send_fixture_craft_storage(&mut self, event: Event) -> bool {
+        if self.done || self.craft_epoch(true).is_none()
+            || !matches!(&self.transport, Transport::Direct)
+            || !self.live.as_ref().is_some_and(|live| live.craft_storage_view)
+            || !self.window.document().is_some_and(|doc| trusted_sandbox_button(&doc, &event, "local-store")) {
+            return false;
+        }
+        let Ok(bytes) = self.engine.session_mut().store_fixture_craft_output() else { return false; };
+        if let Err(error) = self.send_session_frames(&bytes) {
+            self.settle(Err(error));
+            return false;
+        }
+        true
+    }
+
+    fn sync_craft_storage_view(&self) {
+        let Some(live) = &self.live else { return; };
+        if !live.craft_storage_view { return; }
+        let Some(node) = self.window.document().and_then(|doc| doc.get_element_by_id("local-store-status")) else { return; };
+        let session = self.engine.session();
+        let state = match session.fixture_craft().status() {
+            FixtureCraftStatus::StoragePending => "pending",
+            FixtureCraftStatus::StorageConfirmed => "confirmed",
+            FixtureCraftStatus::NotConfirmed | FixtureCraftStatus::Closed | FixtureCraftStatus::Disconnected => "unavailable",
+            _ if session.check_fixture_craft_storage().is_ok() && self.craft_epoch(true).is_some() && !self.done => "ready",
+            _ => "waiting",
+        };
+        if node.get_attribute("data-native-state").as_deref() != Some(state) {
+            let _ = node.set_attribute("data-native-state", state);
+        }
+    }
+
     fn sync_sidebar(
         window: &Window,
         session: &OfflineSession,
@@ -3053,6 +3088,7 @@ impl Probe {
                     send_bounded(&self.socket, &outgoing)?;
                 }
                 self.update_live(probe)?;
+                self.sync_craft_storage_view();
                 if self.secure_profile {
                     let epoch = self.secure_draw_epoch();
                     if self.direct_preview_leaving != Some(false) || epoch != self.secure_ready_epoch {
@@ -3690,6 +3726,34 @@ pub fn probe_eagler_local_secure_craft(event: Option<Event>) -> Result<Promise, 
     })
 }
 
+thread_local! { static USED_SECURE_CRAFT_STORAGE: Cell<bool> = const { Cell::new(false) }; }
+
+/// Explicitly separate from secure pickup and its read-only result custody.
+#[wasm_bindgen]
+pub fn probe_eagler_local_secure_craft_storage(event: Option<Event>) -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Secure crafting storage requires its exact HTTPS loopback page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    if Reflect::get(window.as_ref(), &JsValue::from_str("isSecureContext")).ok()
+        .and_then(|value| value.as_bool()) != Some(true) { return Err(invalid()); }
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href")).ok()
+        .and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let permit = crate::secure_profile::AdmittedSecureCraftStorage::admit(&href).ok_or_else(invalid)?;
+    let document = window.document().ok_or_else(invalid)?;
+    if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document, event, "local-join")) {
+        return Err(JsValue::from_str("Secure crafting storage Join requires a trusted current click"));
+    }
+    if USED_SECURE_CRAFT_STORAGE.with(|used| used.replace(true)) {
+        return Err(JsValue::from_str("Secure crafting storage allows one Join per document"));
+    }
+    let output = Object::new();
+    let done = local_direct_live(&permit.endpoint(), permit.username(), DirectFixtureOptions {
+        secure_craft_storage: Some((permit, output.clone())), ..Default::default()
+    })?;
+    if !Reflect::set(&output, &JsValue::from_str("done"), &done)? { return Err(invalid()); }
+    Ok(output)
+}
+
 /// Exercise one authoritative oak-door passage on the exact loopback page.
 #[wasm_bindgen]
 pub fn probe_eagler_local_door() -> Result<Promise, JsValue> {
@@ -4183,6 +4247,8 @@ struct DirectFixtureOptions {
     sealed_profile_ticket: Option<SandboxTicket>,
     secure_passive_readbacks: bool,
     secure_craft: Option<crate::secure_profile::AdmittedSecureCraft>,
+    secure_craft_storage: Option<(crate::secure_profile::AdmittedSecureCraftStorage, Object)>,
+    craft_storage_operator: Option<Object>,
     secure_survival: Option<(crate::secure_profile::AdmittedSecureSurvival, Object)>,
     secure_creative: Option<(crate::secure_profile::AdmittedSecureCreative, Object, SandboxTicket)>,
     secure_creative_page: bool,
@@ -4236,7 +4302,16 @@ fn local_direct_live_impl(
     observation: Option<(Object, i32)>,
     preview: Option<Object>,
 ) -> Result<Promise, JsValue> {
-    let (options, secure_profile) = if let Some(permit) = options.secure_craft {
+    let (options, secure_profile) = if let Some((permit, owner)) = options.secure_craft_storage {
+        if url != permit.endpoint() || username != permit.username() || preview.is_some()
+            || observation.is_some() || options.secure_profile.is_some() || options.secure_craft.is_some()
+            || options.secure_survival.is_some() || options.secure_creative.is_some()
+            || options.abort_signal.is_some() || options.gpu.is_some() {
+            return Err(JsValue::from_str("Secure crafting storage admission failed"));
+        }
+        (DirectFixtureOptions { craft_probe: true, craft_pickup_probe: true, craft_table_probe: true,
+            craft_storage_operator: Some(owner), ..Default::default() }, false)
+    } else if let Some(permit) = options.secure_craft {
         if url != permit.endpoint() || username != permit.username() || preview.is_some()
             || observation.is_some() || options.secure_profile.is_some()
             || options.secure_survival.is_some() || options.secure_creative.is_some()
@@ -4286,7 +4361,10 @@ fn local_direct_live_impl(
         session.session_mut().arm_fixture_door_use_readonly_chat()
             .map_err(|_| JsValue::from_str("could not arm fixture oak-door use"))?;
     }
-    if options.craft_table_probe {
+    if options.craft_storage_operator.is_some() {
+        session.session_mut().arm_fixture_table_with_storage()
+            .map_err(|_| JsValue::from_str("could not arm scoped table storage"))?;
+    } else if options.craft_table_probe {
         session.session_mut().arm_fixture_table_acquisition()
             .map_err(|_| JsValue::from_str("could not arm fixture crafting table acquisition"))?;
     } else if options.craft_pickup_probe {
@@ -4415,6 +4493,7 @@ fn local_direct_live_impl(
     live.player_input_probe = options.player_input_probe;
     live.readonly_inventory_probe = options.readonly_inventory_probe;
     live.local_preview_inventory = passive_readbacks;
+    live.craft_storage_view = options.craft_storage_operator.is_some();
     live.terrain.borrow_mut().pickup_probe = options.pickup_probe;
     // This admission belongs only to the distinct read-only Direct routes.
     live.scoped_entity_motion = observation.is_some() || preview.is_some();
@@ -4461,6 +4540,7 @@ fn local_direct_live_impl(
         options.survival_sandbox_operator,
         secure_profile,
         options.sealed_profile_ticket,
+        options.craft_storage_operator,
     )
 }
 
@@ -4535,6 +4615,7 @@ fn local_login_impl(
         None,
         false,
         None,
+        None,
     )
 }
 
@@ -4559,6 +4640,7 @@ fn start_probe(
     survival_operator: Option<Object>,
     secure_profile: bool,
     sealed_profile_ticket: Option<SandboxTicket>,
+    craft_storage_operator: Option<Object>,
 ) -> Result<Promise, JsValue> {
     let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
@@ -4658,6 +4740,17 @@ fn start_probe(
             }).into_js_value();
             if !matches!(Reflect::set(output, &JsValue::from_str("stop"), &stop), Ok(true)) {
                 probe.borrow_mut().settle(Err(JsValue::from_str("could not mount the observation stop control")));
+                return;
+            }
+        }
+        if let Some(output) = craft_storage_operator.as_ref() {
+            let weak = Rc::downgrade(&probe);
+            let store = Closure::<dyn FnMut(Event) -> bool>::new(move |event| {
+                weak.upgrade().is_some_and(|state| state.try_borrow_mut().is_ok_and(|mut state|
+                    state.send_fixture_craft_storage(event)))
+            }).into_js_value();
+            if Reflect::set(output, &JsValue::from_str("store"), &store).ok() != Some(true) {
+                probe.borrow_mut().settle(Err(JsValue::from_str("Cannot bind owned crafting storage control")));
                 return;
             }
         }
