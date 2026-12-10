@@ -842,6 +842,9 @@ impl Probe {
         self.secure_ready_epoch = epoch;
         if let Some(live) = &self.live {
             live.terrain.borrow_mut().secure_profile_epoch = epoch;
+            if epoch.is_none() {
+                if let Some(renderer) = &live.renderer { renderer.revoke_secure_touch(); }
+            }
         }
         if let Some(canvas) = self.window.document().and_then(|doc| doc.get_element_by_id("game")) {
             if epoch.is_some() {
