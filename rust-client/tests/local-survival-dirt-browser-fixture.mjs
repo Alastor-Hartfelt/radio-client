@@ -274,7 +274,10 @@ try {
       allowWalk = true;
       await page.keyboard.down('w');
       try { await stage('gameplay-verified'); } finally { await page.keyboard.up('w'); }
-      assert.ok(peer.movement.some(m => m.onGround && m.z < 7.76));
+      // The browser's rendered stage can precede delivery to the peer.
+      // Require the same grounded crossing in the peer's own observations.
+      await until(() => peer.movement.some(m => m.onGround && m.z < 7.76),
+        'peer receives the grounded passage movement');
       const observing = status.locator('xpath=self::*[@data-state="observing"]');
       await observing.waitFor({timeout:4000});
       const heartbeat = async () => {
