@@ -336,6 +336,35 @@ mod tests {
     }
 
     #[test]
+    fn deferred_column_requires_its_full_load_and_survives_old_view_forget() {
+        let mut cache = TerrainCache::new(4).unwrap();
+        for z in 0..3 {
+            assert_eq!(cache.insert(decoded([0, z], 1)), Ok(None));
+        }
+        let late = [0, 3];
+        let cell = [8, -16, 48];
+        assert_eq!(cache.column(late), None);
+        assert_eq!(cache.apply_blocks(&[(cell, 9)]), Ok(BlockBatchReport {
+            changed: 0, ignored_unloaded: 1,
+        }));
+        assert_eq!(cache.world().block(cell[0], cell[1], cell[2]), AIR);
+
+        assert_eq!(cache.insert(decoded(late, 10)), Ok(None));
+        assert_eq!(cache.columns().len(), 4);
+        assert_eq!(cache.world().block(cell[0], cell[1], cell[2]), PreviewMaterial::Soil as u32);
+        assert_eq!(mesh_section(cache.world(), [0, -1, 2]).len(), 4 * 256);
+        assert!(cache.unload([0, 0]));
+        assert!(cache.column([0, 0]).is_none());
+        assert!(cache.column(late).is_some());
+        assert_eq!(mesh_section(cache.world(), [0, -1, 1]).len(), 5 * 256);
+
+        // A stock server may legitimately send the dropped column on return.
+        assert_eq!(cache.insert(decoded([0, 0], 1)), Ok(None));
+        assert_eq!(mesh_section(cache.world(), [0, -1, 1]).len(), 4 * 256);
+        assert_eq!(cache.world().block(cell[0], cell[1], cell[2]), PreviewMaterial::Soil as u32);
+    }
+
+    #[test]
     fn bad_chunk_or_capacity_cannot_mutate_cache() {
         for cap in [0, MAX_RESIDENT_COLUMNS + 1] {
             assert!(
