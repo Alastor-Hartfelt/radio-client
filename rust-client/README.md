@@ -449,3 +449,7 @@ The standalone preview can read Radio's previous render scale and HiDPI
 choice, and change them in a session-only Video Settings dialog. Opt-in Dynamic Resolution uses drawn foreground movement instead of idle frame ticks. The
 [video settings note](docs/legacy-video-settings.md) explains pixel bounds
 and distinguishes actual WebGL2 results from unverified hardware WebGPU.
+
+The secure local Creative test page can now move and look using trusted
+coarse touchscreen input. The owned native rejoin test passed in Android
+emulation. Touch controls do not edit blocks.

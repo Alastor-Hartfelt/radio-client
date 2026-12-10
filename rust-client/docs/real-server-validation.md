@@ -1378,12 +1378,24 @@ The Rust-only static package does not include this fixture. This is not
 production deployment, general server compatibility, disk persistence, an
 upstream normal-close assertion, or a physical-device test.
 
-The exact same Wasm package also repeated the secure Survival experiment
-for a further 300.753 seconds after the two verified edits. Five fresh,
-trusted movement intervals one minute apart produced grounded displacement
-and independent draws; the browser matched 122 signed native heartbeat
-challenges over the full session. The only optional actions were the two
-previously scoped Dirt sequences. The unchanged non-target census and
-actor retirement passed again. This tests intermittent active input over
-five minutes, not continuous combat, general world writes, or Survival
-rejoin through this page.
+### Coarse-pointer movement and look in secure Creative
+
+Only the sealed secure Creative page can add four movement buttons when
+the browser reports both touch contacts and a coarse pointer. The buttons
+become usable only on a visible, focused, grounded current frame. A
+trusted cancellation, release, focus loss or retired session clears the
+held contact. Keyboard movement still works without either capability.
+The separate visual drag changes only the rendered heading. A drag itself
+does not send aim, position, edge-jump, inventory or edit commands.
+Touch editing remains unavailable.
+
+The exact package used real trusted touchscreen events in Android-emulated
+Chromium while joined through the owned native EaglerX/Velocity/Minestom
+26.2 route. It verified grounded touch movement in both writable TLS
+lifetimes, no writes during touch input, real rotated pixels and return
+to the prior view with no wire movement during the drag. Ordinary
+desktop controls separately performed the scoped edits before and after
+the same-page rejoin. The server verified both actors' retirement and
+the retained edit census. Synthetic Chromium also verified cancellation,
+release, focus loss and one-sided device detection. This is emulation,
+not physical-device support or public multiplayer readiness.
