@@ -1407,6 +1407,15 @@ impl OfflineSession {
         Ok(())
     }
 
+    /// Separate owned crafting experiment; the ordinary one-pickup profile
+    /// never inherits permission to change an additional storage slot.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_table_with_storage(&mut self) -> Result<(), SessionError> {
+        self.arm_craft(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithStorage)?;
+        self.fixture_table = FixtureTableAcquisition::Available;
+        Ok(())
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn fixture_table_can_request(&self) -> bool {
         self.phase == Phase::Play
@@ -1623,6 +1632,30 @@ impl OfflineSession {
             .fixture_craft
             .prepare_pickup()
             .map_err(SessionError::FixtureCraft)?;
+        match self.framing.encode(id, &payload) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                self.fixture_craft.invalidate();
+                Err(SessionError::Framing(error))
+            }
+        }
+    }
+
+    /// Only the fixed empty slot in the separately armed, current table.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn check_fixture_craft_storage(&self) -> Result<(), SessionError> {
+        self.require_editable_inventory()?;
+        if self.phase != Phase::Play || self.bundle_open() {
+            return Err(SessionError::WrongPhase);
+        }
+        self.fixture_craft.storage_preflight(11).map(|_| ())
+            .ok_or(SessionError::FixtureCraft(FixtureCraftError::NotReady))
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn store_fixture_craft_output(&mut self) -> Result<Vec<u8>, SessionError> {
+        self.check_fixture_craft_storage()?;
+        let (id, payload) = self.fixture_craft.prepare_storage(11).map_err(SessionError::FixtureCraft)?;
         match self.framing.encode(id, &payload) {
             Ok(bytes) => Ok(bytes),
             Err(error) => {
