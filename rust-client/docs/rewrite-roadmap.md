@@ -92,3 +92,17 @@ their expected values. Signed keepalives continued after storage, and the
 backend verified the result again on disconnection. The fixture still
 supplies its own single recipe; this does not generalize all inventory
 interactions or imply public authentication or production readiness.
+
+### Owned crafting on coarse touch
+
+On the secure storage profile, a coarse touch device can open the aimed
+table with one dedicated 44-pixel-or-larger button. The control becomes
+available only for the current owned rendered world. Synthetic, cancelled
+and dragged contacts do not authorize a table request. This control does
+not add any movement or other touch gameplay action.
+
+Android-emulated Chromium used an actual captured tap and the same native
+26.2 main-hand table action, recipe fill, pickup and inventory storage.
+Desktop Chromium retained the right-click path and did not mount the
+touch-only table button. These are controlled browser/stock fixtures, not
+physical Android testing or broad touch and server compatibility.
