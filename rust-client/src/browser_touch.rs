@@ -4,7 +4,9 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
-use web_sys::{Document, Element, Event, EventTarget, KeyboardEvent, PointerEvent};
+use web_sys::{
+    Document, Element, Event, EventTarget, HtmlCanvasElement, KeyboardEvent, PointerEvent,
+};
 
 const PANEL_ID: &str = "fixture-touch-controls";
 const MAX_POINTERS: usize = 10;
@@ -230,6 +232,8 @@ fn hit_button(doc: &Document, button: &Element, event: &PointerEvent) -> bool {
 
 struct State {
     enabled: bool,
+    /// Present only for the sealed Secure Profile, initially unarmed.
+    secure_ready: Option<bool>,
     pointers: BTreeMap<i32, Action>,
     keys: [u8; BUTTONS.len()],
     door_press: Option<DoorPress>,
@@ -237,11 +241,15 @@ struct State {
 }
 
 impl State {
+    fn accepts_contacts(&self) -> bool {
+        self.enabled && self.secure_ready.unwrap_or(true)
+    }
+
     fn held(&self, action: Action) -> bool {
         if action == Action::DoorUse {
             return self.enabled && self.door_press.is_some();
         }
-        self.enabled
+        self.accepts_contacts()
             && (self.keys[action as usize] != 0 || self.pointers.values().any(|a| *a == action))
     }
 }
@@ -251,9 +259,40 @@ struct Contents {
     panel: Element,
     buttons: [Option<Element>; BUTTONS.len()],
     preview_jump: Option<PreviewJumpButton>,
+    secure_canvas: Option<Element>,
 }
 
 impl Contents {
+    fn set_secure_ready(&self, ready: bool) -> bool {
+        let (enabled, changed) = {
+            let mut state = self.state.borrow_mut();
+            let enabled = state.enabled;
+            let Some(current) = state.secure_ready.as_mut() else {
+                return false;
+            };
+            let next = enabled && ready;
+            let changed = *current != next;
+            *current = next;
+            (next, changed)
+        };
+        if changed {
+            if !enabled {
+                self.clear();
+            }
+            let _ = self
+                .panel
+                .set_attribute("data-state", if enabled { "enabled" } else { "waiting" });
+            for button in self.buttons.iter().flatten() {
+                if enabled {
+                    let _ = button.remove_attribute("disabled");
+                } else {
+                    let _ = button.set_attribute("disabled", "");
+                }
+            }
+        }
+        enabled
+    }
+
     fn refresh(&self) {
         let state = self.state.borrow();
         for (action, ..) in BUTTONS {
@@ -297,7 +336,13 @@ pub(crate) struct TouchInput(Rc<Contents>);
 
 impl TouchInput {
     pub(crate) fn enabled(&self) -> bool {
-        self.0.state.borrow().enabled
+        self.0.state.borrow().accepts_contacts()
+    }
+
+    /// Called only for an exact Secure Profile mount from its Rust-owned
+    /// scene gate. False synchronously retires all held direction contacts.
+    pub(crate) fn set_secure_ready(&self, ready: bool) -> bool {
+        self.0.set_secure_ready(ready)
     }
 
     pub(crate) fn sample(&self) -> TouchSample {
@@ -309,7 +354,7 @@ impl TouchInput {
         TouchSample {
             movement: [side as f32 / scale, forward as f32 / scale],
             jump: state.held(Action::Jump),
-            active: state.enabled
+            active: state.accepts_contacts()
                 && (!state.pointers.is_empty() || state.keys.iter().any(|&key| key != 0)),
         }
     }
@@ -355,7 +400,11 @@ impl TouchInput {
     }
 
     pub(crate) fn clear(&self) {
-        self.0.clear();
+        if self.0.secure_canvas.is_some() {
+            self.set_secure_ready(false);
+        } else {
+            self.0.clear();
+        }
     }
 
     pub(crate) fn disconnect(&self) {
@@ -430,6 +479,7 @@ enum MountMode {
     Standard,
     Door,
     ReadonlyPreview,
+    SecureReadonlyProfile,
 }
 
 impl MountMode {
@@ -444,33 +494,67 @@ impl MountMode {
 
 impl TouchControls {
     pub(crate) fn mount(parent: &Element) -> Result<Self, JsValue> {
-        Self::mount_mode(parent, MountMode::Standard)
+        Self::mount_mode(parent, MountMode::Standard, None)
     }
 
     pub(crate) fn mount_door(parent: &Element) -> Result<Self, JsValue> {
-        Self::mount_mode(parent, MountMode::Door)
+        Self::mount_mode(parent, MountMode::Door, None)
     }
 
     /// Read-only Local Preview has four held directions and an isolated jump tap.
     pub(crate) fn mount_readonly_preview(parent: &Element) -> Result<Self, JsValue> {
-        Self::mount_mode(parent, MountMode::ReadonlyPreview)
+        Self::mount_mode(parent, MountMode::ReadonlyPreview, None)
     }
 
-    fn mount_mode(parent: &Element, mode: MountMode) -> Result<Self, JsValue> {
-        let touch_only = mode == MountMode::ReadonlyPreview;
+    /// Secure Profile reuses held directions only. The strict page CSP
+    /// permits the already-served external stylesheet, not injected CSS.
+    pub(crate) fn mount_secure_readonly_profile(
+        parent: &Element,
+        canvas: &HtmlCanvasElement,
+    ) -> Result<Self, JsValue> {
+        Self::mount_mode(
+            parent,
+            MountMode::SecureReadonlyProfile,
+            Some(canvas.as_ref()),
+        )
+    }
+
+    fn mount_mode(
+        parent: &Element,
+        mode: MountMode,
+        secure_canvas: Option<&Element>,
+    ) -> Result<Self, JsValue> {
+        let preview = mode == MountMode::ReadonlyPreview;
+        let secure = mode == MountMode::SecureReadonlyProfile;
+        let touch_only = preview || secure;
         let document = parent
             .owner_document()
             .ok_or_else(|| JsValue::from_str("touch controls require a document"))?;
         let window = document
             .default_view()
             .ok_or_else(|| JsValue::from_str("touch controls require a window"))?;
-        if touch_only
+        if preview
             && !document
                 .get_element_by_id("local-preview-touch")
                 .is_some_and(|mount| mount.is_same_node(Some(parent.as_ref())))
         {
             return Err(JsValue::from_str(
                 "read-only touch controls require the Local Preview mount",
+            ));
+        }
+        if secure
+            && (!document
+                .get_element_by_id("local-secure-profile-touch")
+                .is_some_and(|mount| mount.is_same_node(Some(parent.as_ref())))
+                || !secure_canvas.is_some_and(|canvas| {
+                    canvas.is_connected()
+                        && document
+                            .get_element_by_id("game")
+                            .is_some_and(|owned| owned.is_same_node(Some(canvas.as_ref())))
+                }))
+        {
+            return Err(JsValue::from_str(
+                "Secure read-only touch requires its exact mount and canvas",
             ));
         }
         if document.get_element_by_id(PANEL_ID).is_some() {
@@ -480,14 +564,25 @@ impl TouchControls {
         }
         let panel = document.create_element("section")?;
         panel.set_id(PANEL_ID);
-        panel.set_attribute("data-state", "enabled")?;
-        panel.set_attribute("aria-label", "Fixture movement controls")?;
-        if touch_only {
+        panel.set_attribute("data-state", if secure { "waiting" } else { "enabled" })?;
+        panel.set_attribute(
+            "aria-label",
+            if secure {
+                "Touch movement controls"
+            } else {
+                "Fixture movement controls"
+            },
+        )?;
+        if preview {
             panel.set_attribute("data-mode", "readonly-preview")?;
+        } else if secure {
+            panel.set_attribute("data-mode", "secure-readonly-profile")?;
         }
-        let css = document.create_element("style")?;
-        css.set_text_content(Some(CSS));
-        panel.append_child(&css)?;
+        if !secure {
+            let css = document.create_element("style")?;
+            css.set_text_content(Some(CSS));
+            panel.append_child(&css)?;
+        }
 
         let dpad = document.create_element("div")?;
         dpad.set_class_name("fixture-dpad");
@@ -510,6 +605,9 @@ impl TouchControls {
                 // only for genuine held touch contacts.
                 button.set_attribute("tabindex", "-1")?;
             }
+            if secure {
+                button.set_attribute("disabled", "")?;
+            }
             button.set_text_content(Some(text));
             let container = if matches!(action, Action::Jump | Action::DoorUse) {
                 &panel
@@ -520,7 +618,7 @@ impl TouchControls {
             buttons[action as usize] = Some(button);
         }
 
-        let preview_jump = if touch_only {
+        let preview_jump = if preview {
             let button = document.create_element("button")?;
             button.set_id("fixture-touch-jump");
             button.set_attribute("type", "button")?;
@@ -542,6 +640,7 @@ impl TouchControls {
         let contents = Rc::new(Contents {
             state: RefCell::new(State {
                 enabled: true,
+                secure_ready: secure.then_some(false),
                 pointers: BTreeMap::new(),
                 keys: [0; BUTTONS.len()],
                 door_press: None,
@@ -550,6 +649,7 @@ impl TouchControls {
             panel,
             buttons,
             preview_jump,
+            secure_canvas: secure_canvas.cloned(),
         });
         contents.refresh();
         let mut control = Self {
@@ -565,7 +665,19 @@ impl TouchControls {
                 }
             }
         }
-        if touch_only {
+        if let Some(canvas) = secure_canvas {
+            let input = control.handle();
+            control.listeners.push(Listener::install(
+                canvas.as_ref(),
+                "blur",
+                move |event: Event| {
+                    if event.is_trusted() {
+                        input.clear();
+                    }
+                },
+            )?);
+        }
+        if preview {
             let canvas = document
                 .get_element_by_id("game")
                 .ok_or_else(|| JsValue::from_str("touch jump requires the Local Preview canvas"))?;
@@ -576,7 +688,11 @@ impl TouchControls {
             control.listeners.push(Listener::install(
                 window.as_ref(),
                 event,
-                move |_: Event| input.clear(),
+                move |event: Event| {
+                    if !secure || event.is_trusted() {
+                        input.clear();
+                    }
+                },
             )?);
         }
         let input = control.handle();
@@ -584,8 +700,8 @@ impl TouchControls {
         control.listeners.push(Listener::install(
             document.as_ref(),
             "visibilitychange",
-            move |_: Event| {
-                if visibility.hidden() {
+            move |event: Event| {
+                if visibility.hidden() && (!secure || event.is_trusted()) {
                     input.clear();
                 }
             },
@@ -872,10 +988,18 @@ impl TouchControls {
                 {
                     return;
                 }
+                if let Some(canvas) = &input.0.secure_canvas {
+                    let valid = target.owner_document().is_some_and(|doc| {
+                        preview_focus(&doc, canvas) && hit_button(&doc, &target, &event)
+                    });
+                    if !valid {
+                        return;
+                    }
+                }
                 let pointer = event.pointer_id();
                 {
                     let state = input.0.state.borrow();
-                    if !state.enabled
+                    if !state.accepts_contacts()
                         || state.pointers.len() + usize::from(state.door_press.is_some())
                             >= MAX_POINTERS
                         || state.pointers.contains_key(&pointer)
