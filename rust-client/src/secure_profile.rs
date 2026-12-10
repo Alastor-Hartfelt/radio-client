@@ -24,6 +24,16 @@ impl AdmittedSecureProfile {
     }
 }
 
+/// A rendered camera labels the horizontal region it occupies, never a
+/// guessed server position. Euclidean division matches chunk addressing.
+pub(crate) fn view_column([x, _, z]: [f32; 3]) -> Option<[i32; 2]> {
+    let cell = |coordinate: f32| {
+        (coordinate.is_finite() && coordinate.abs() <= 30_000_000.0)
+            .then(|| (coordinate.floor() as i32).div_euclid(16))
+    };
+    Some([cell(x)?, cell(z)?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34,6 +44,20 @@ mod tests {
             let href = format!("https://127.0.0.1:{port}/local-secure-profile.html");
             assert_eq!(AdmittedSecureProfile::admit(&href).unwrap().endpoint(),
                 format!("wss://127.0.0.1:{port}/local-direct-secure-profile"));
+        }
+    }
+
+    #[test]
+    fn horizontal_chunk_labels_cross_positive_and_negative_seams() {
+        for ([x, z], expected) in [
+            ([15.999, -0.001], Some([0, -1])),
+            ([16.0, -16.0], Some([1, -1])),
+            ([-16.001, 32.0], Some([-2, 2])),
+            ([f32::NAN, 0.0], None),
+            ([f32::INFINITY, 0.0], None),
+            ([30_000_010.0, 0.0], None),
+        ] {
+            assert_eq!(view_column([x, 1.0, z]), expected);
         }
     }
 
