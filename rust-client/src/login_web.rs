@@ -27,7 +27,7 @@ use crate::{
     entity_combat_wire::CombatPacket,
     entity_hurt_visual::{EntityHurtFlash, EntityLifetime},
     entity_visual::EntityVisual,
-    fixture_craft::{FixtureCraft, FixtureCraftCloseProof, FixtureCraftStatus, FIXTURE_RECIPE_DISPLAY_ID},
+    fixture_craft::{FixtureCraft, FixtureCraftCloseProof, FixtureCraftStatus},
     interactions::{BlockFace, BlockHit, BlockPosition, DigAction},
     inventory_swap::InventorySwapError,
     inventory_wire::ReadonlyInventoryView,
@@ -56,9 +56,9 @@ const DEADLINE_MS: i32 = 5_000;
 const SWAP_SOURCE_SLOT: i16 = 9;
 const SWAP_HOTBAR_INDEX: u8 = 0;
 fn fixture_craft_choice(fixture: &FixtureCraft) -> Option<CraftChoice> {
-    fixture.bound_container_id().map(|menu_id| CraftChoice {
-        menu_id,
-        recipe_id: FIXTURE_RECIPE_DISPLAY_ID,
+    Some(CraftChoice {
+        menu_id: fixture.bound_container_id()?,
+        recipe_id: fixture.choice_display_id()?,
     })
 }
 const MESSAGE_LIMIT: usize = MAX_FRAME_BYTES + 3;
@@ -2932,7 +2932,7 @@ impl Probe {
             let fixture = self.engine.session().fixture_craft();
             view.set(match fixture.status() {
                 FixtureCraftStatus::Ready => fixture_craft_choice(fixture)
-                    .map_or(CraftPanelState::Unavailable, CraftPanelState::Ready),
+                    .map_or(CraftPanelState::Waiting, CraftPanelState::Ready),
                 FixtureCraftStatus::FillPending => CraftPanelState::Pending,
                 FixtureCraftStatus::OutputAvailable => CraftPanelState::Confirmed(fixture.output()),
                 FixtureCraftStatus::NotConfirmed => CraftPanelState::Unavailable,
@@ -3000,7 +3000,7 @@ impl Probe {
                     let fixture = session.fixture_craft();
                     view.set(match fixture.status() {
                         FixtureCraftStatus::Ready => fixture_craft_choice(fixture)
-                            .map_or(CraftPanelState::Unavailable, CraftPanelState::Ready),
+                            .map_or(CraftPanelState::Waiting, CraftPanelState::Ready),
                         FixtureCraftStatus::FillPending => CraftPanelState::Pending,
                         FixtureCraftStatus::OutputAvailable if session.check_fixture_craft_pickup().is_ok() => {
                             fixture_craft_choice(fixture).zip(fixture.output()).map_or(
@@ -3764,7 +3764,9 @@ pub fn probe_eagler_local_secure_craft_storage(event: Option<Event>) -> Result<O
     let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
     let href = Reflect::get(&location, &JsValue::from_str("href")).ok()
         .and_then(|value| value.as_string()).ok_or_else(invalid)?;
-    let permit = crate::secure_profile::AdmittedSecureCraftStorage::admit(&href).ok_or_else(invalid)?;
+    let permit = crate::secure_profile::AdmittedSecureCraftStorage::admit(&href)
+        .or_else(|| crate::secure_profile::AdmittedSecureCraftStorage::admit_advertised(&href))
+        .ok_or_else(invalid)?;
     let document = window.document().ok_or_else(invalid)?;
     if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document, event, "local-join")) {
         return Err(JsValue::from_str("Secure crafting storage Join requires a trusted current click"));
@@ -4275,6 +4277,7 @@ struct DirectFixtureOptions {
     secure_craft: Option<crate::secure_profile::AdmittedSecureCraft>,
     secure_craft_storage: Option<(crate::secure_profile::AdmittedSecureCraftStorage, Object)>,
     craft_storage_operator: Option<Object>,
+    craft_advertised_recipe: bool,
     secure_survival: Option<(crate::secure_profile::AdmittedSecureSurvival, Object)>,
     secure_creative: Option<(crate::secure_profile::AdmittedSecureCreative, Object, SandboxTicket)>,
     secure_creative_page: bool,
@@ -4336,7 +4339,8 @@ fn local_direct_live_impl(
             return Err(JsValue::from_str("Secure crafting storage admission failed"));
         }
         (DirectFixtureOptions { craft_probe: true, craft_pickup_probe: true, craft_table_probe: true,
-            craft_storage_operator: Some(owner), ..Default::default() }, false)
+            craft_storage_operator: Some(owner), craft_advertised_recipe: permit.uses_advertised_recipe(),
+            ..Default::default() }, false)
     } else if let Some(permit) = options.secure_craft {
         if url != permit.endpoint() || username != permit.username() || preview.is_some()
             || observation.is_some() || options.secure_profile.is_some()
@@ -4388,7 +4392,11 @@ fn local_direct_live_impl(
             .map_err(|_| JsValue::from_str("could not arm fixture oak-door use"))?;
     }
     if options.craft_storage_operator.is_some() {
-        session.session_mut().arm_fixture_table_with_storage_and_close()
+        (if options.craft_advertised_recipe {
+            session.session_mut().arm_fixture_table_with_advertised_recipe()
+        } else {
+            session.session_mut().arm_fixture_table_with_storage_and_close()
+        })
             .map_err(|_| JsValue::from_str("could not arm scoped table storage"))?;
     } else if options.craft_table_probe {
         session.session_mut().arm_fixture_table_acquisition()
