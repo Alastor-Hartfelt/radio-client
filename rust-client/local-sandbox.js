@@ -13,10 +13,21 @@ const instructions = new Map([
   ["retired", "The sandbox is no longer accepting edits."],
 ]);
 
-function exactPage(href) {
-  const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/local-sandbox\.html$/.exec(href);
-  return match !== null && Number(match[1]) <= 65535;
+function ownedRoute(href) {
+  const local = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/local-sandbox\.html$/.exec(href);
+  if (local && Number(local[1]) <= 65535 && Number(local[1]) !== 80) {
+    return { exportName: "probe_eagler_local_sandbox", readiness: "/local-sandbox-rejoin" };
+  }
+  const secure = /^https:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/local-secure-sandbox\.html$/.exec(href);
+  if (globalThis.isSecureContext === true && secure && Number(secure[1]) <= 65535 && Number(secure[1]) !== 443) {
+    return { exportName: "probe_eagler_local_secure_sandbox", readiness: "/local-secure-sandbox-rejoin" };
+  }
+  return null;
 }
+
+const initialHref = location.href;
+const route = ownedRoute(initialHref);
+function exactPage() { return route !== null && location.href === initialHref; }
 
 function show(state, text) {
   status.dataset.state = state;
@@ -28,7 +39,6 @@ const REJOIN_COOLDOWN_MS = 1000;
 const REJOIN_QUERIES = 5;
 const REJOIN_QUERY_MS = 300;
 const REJOIN_SPACING_MS = 100;
-const REJOIN_PATH = "/local-sandbox-rejoin";
 
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
@@ -57,16 +67,16 @@ async function waitForRejoin() {
   // old upstream socket retired. Only this exact, read-only adapter route
   // can release the second button; it never opens a socket.
   for (let attempt = 0; attempt < REJOIN_QUERIES; ++attempt) {
-    if (!exactPage(location.href)) return false;
+    if (!exactPage()) return false;
     const remaining = earliest - performance.now();
     if (remaining > 0) await wait(Math.ceil(remaining));
-    if (performance.now() < earliest || !exactPage(location.href)) return false;
+    if (performance.now() < earliest || !exactPage()) return false;
     try {
-      const response = await fetch(REJOIN_PATH, {method:"GET", mode:"same-origin",
+      const response = await fetch(route.readiness, {method:"GET", mode:"same-origin",
         cache:"no-store", credentials:"omit", redirect:"error",
         referrer:location.href, referrerPolicy:"same-origin",
         signal:AbortSignal.timeout(REJOIN_QUERY_MS)});
-      if (response.status === 204) return exactPage(location.href);
+      if (response.status === 204) return exactPage();
       if (response.status !== 425) return false;
     } catch {
       return false;
@@ -76,7 +86,7 @@ async function waitForRejoin() {
   return false;
 }
 
-if (!exactPage(location.href)) {
+if (!exactPage()) {
   show("blocked", "Open the exact 127.0.0.1 page from the local test harness.");
 } else {
   let owner;
@@ -91,7 +101,7 @@ if (!exactPage(location.href)) {
   show("idle", "Preparing the local sandbox controls.");
 
   leave.addEventListener("click", event => {
-    if (!event.isTrusted || !owner?.session || !owner.active || owner.leaving || !exactPage(location.href)) return;
+    if (!event.isTrusted || !owner?.session || !owner.active || owner.leaving || !exactPage()) return;
     try {
       if (owner.session.leave(event) !== true) return;
       owner.leaving = true;
@@ -106,7 +116,7 @@ if (!exactPage(location.href)) {
 
   join.addEventListener("click", async event => {
     if (!event.isTrusted || !bindings || !joinAllowed || owner || attempts >= MAX_SESSIONS
-        || !exactPage(location.href)) return;
+        || !exactPage()) return;
     ++attempts;
     joinAllowed = false; // block DOM reentry without disabling the native Event target yet
     status.dataset.canJoin = "false";
@@ -149,7 +159,7 @@ if (!exactPage(location.href)) {
     try {
       // Keep the original trusted Event currentTarget: the native binder is
       // called synchronously during dispatch, before any suspension.
-      const session = bindings.probe_eagler_local_sandbox(event);
+      const session = bindings[route.exportName](event);
       setJoinAvailable(false);
       if (typeof session?.done?.then !== "function" || typeof session?.leave !== "function") {
         throw new Error("Local sandbox owner unavailable.");
@@ -189,7 +199,7 @@ if (!exactPage(location.href)) {
     try {
       const module = await import("./pkg/radio_rust_web.js");
       await module.default();
-      if (!exactPage(location.href) || typeof module.probe_eagler_local_sandbox !== "function") {
+      if (!exactPage() || typeof module[route.exportName] !== "function") {
         throw new Error("Local sandbox controls unavailable.");
       }
       bindings = module;
