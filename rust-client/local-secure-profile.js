@@ -63,9 +63,26 @@ if (!exactPage(location.href)) {
 } else {
   let bindings;
   let owner;
-  let used = false;
+  let attempts = 0;
+  let rejoinGeneration = 0;
   allowJoin(false);
   show("idle", "Preparing the local profile controls.");
+
+  function offerRejoin() {
+    const generation = ++rejoinGeneration;
+    let remaining = 30;
+    const inspect = () => {
+      if (rejoinGeneration !== generation || attempts !== 1 || owner || !exactPage(location.href)) return;
+      if (bindings.can_rejoin_local_secure_profile() === true) {
+        join.textContent = "Rejoin owned local profile";
+        show("closed", "Your browser left. The upstream close was not verified. You can rejoin once.");
+        allowJoin(true);
+      } else if (--remaining > 0) {
+        setTimeout(inspect, 100);
+      }
+    };
+    inspect();
+  }
 
   leave.addEventListener("click", event => {
     if (!event.isTrusted || !owner?.session || !owner.active || owner.leaving || !exactPage(location.href)) return;
@@ -85,10 +102,14 @@ if (!exactPage(location.href)) {
   });
 
   join.addEventListener("click", async event => {
-    if (!event.isTrusted || !bindings || used || !exactPage(location.href)) return;
-    used = true;
+    if (!event.isTrusted || !bindings || owner || join.disabled ||
+        attempts >= 2 || !exactPage(location.href) ||
+        (attempts === 1 && bindings.can_rejoin_local_secure_profile() !== true)) return;
+    ++attempts;
+    ++rejoinGeneration;
     status.dataset.canJoin = "false";
     const current = {session:null, active:false, leaving:false};
+    let cleanLeave = false;
     owner = current;
     clearSignals();
     show("connecting", "Joining the owned local profile.");
@@ -127,6 +148,7 @@ if (!exactPage(location.href)) {
       inspect();
       const result = await session.done;
       if (!current.leaving || result !== CLEAN_LEAVE) throw new Error("Local Leave not confirmed.");
+      cleanLeave = true;
       show("closed", "Your browser left the local profile. The upstream close was not verified.");
     } catch {
       show("error", current.leaving
@@ -140,6 +162,7 @@ if (!exactPage(location.href)) {
       delete canvas.dataset.secureProfileReady;
       delete canvas.dataset.secureProfileChunk;
       owner = undefined;
+      if (cleanLeave && attempts === 1) offerRejoin();
     }
   });
 
@@ -149,7 +172,8 @@ if (!exactPage(location.href)) {
       // socket solely on an explicit trusted Join.
       const module = await import("./pkg/radio_rust_web.js");
       await module.default();
-      if (!exactPage(location.href) || typeof module.probe_eagler_local_secure_profile !== "function") {
+      if (!exactPage(location.href) || typeof module.probe_eagler_local_secure_profile !== "function" ||
+          typeof module.can_rejoin_local_secure_profile !== "function") {
         throw new Error("Secure local profile controls unavailable.");
       }
       bindings = module;
