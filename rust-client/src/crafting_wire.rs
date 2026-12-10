@@ -228,6 +228,16 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn close_codec_is_exact_for_owned_positive_menu_ids() {
+        for id in [1, 2, 100] {
+            assert_eq!(super::encode_close_owned_craft_menu(id), Ok((0x13, vec![id as u8])));
+        }
+        for id in [i32::MIN, -1, 0, 101, i32::MAX] {
+            assert_eq!(super::encode_close_owned_craft_menu(id), Err(super::CraftingWireError::InvalidContainerId(id)));
+        }
+    }
+
     use super::*;
 
     const OPEN: &[u8] = b"\x02\x0c\x08\0\x08Crafting";
