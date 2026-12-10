@@ -745,6 +745,38 @@ impl ReadonlyInventory {
                 menu.slots.len() == PLAYER_MENU_SLOTS && menu.slots.iter().all(Option::is_none))
     }
 
+    /// Verify native canonical all-empty 26.2 receipts before feeding the
+    /// separately armed Survival sandbox's read-only inventory reducer.
+    /// No equivalent noncanonical VarInt, cursor item or foreign menu qualifies.
+    pub(crate) fn sandbox_survival_receipt(id: i32, fields: &[u8]) -> bool {
+        fn exact_varint(input: &mut &[u8]) -> Option<i32> {
+            let (value, width) = crate::protocol::decode_varint(input).ok()?;
+            if value < 0 { return None; }
+            let mut canonical = Vec::new();
+            crate::protocol::encode_varint(value, &mut canonical);
+            if input.get(..width)? != canonical { return None; }
+            *input = input.get(width..)?;
+            Some(value)
+        }
+        fn menu_revision(rest: &mut &[u8]) -> bool {
+            exact_varint(rest) == Some(0)
+                && exact_varint(rest).is_some_and(|revision| (0..=MAX_REVISION).contains(&revision))
+        }
+        let mut rest = fields;
+        match id {
+            CLIENTBOUND_CONTAINER_CONTENT => menu_revision(&mut rest)
+                && exact_varint(&mut rest) == Some(PLAYER_MENU_SLOTS as i32)
+                && rest == [0; PLAYER_MENU_SLOTS + 1],
+            CLIENTBOUND_CONTAINER_SLOT => menu_revision(&mut rest)
+                && rest.len() == 3 && rest[0] == 0
+                && usize::from(rest[1]) < PLAYER_MENU_SLOTS && rest[2] == 0,
+            CLIENTBOUND_CURSOR_ITEM | CLIENTBOUND_HELD_SLOT => fields == [0],
+            CLIENTBOUND_PLAYER_INVENTORY => exact_varint(&mut rest)
+                .is_some_and(|slot| player_inventory_menu_slot(slot).is_ok()) && rest == [0],
+            _ => false,
+        }
+    }
+
     /// Current exact stock one-stone hand for the separately armed sandbox.
     /// The wire bytes are canonical 26.2: count 1, stone ID 1, no patch.
     pub(crate) fn sandbox_creative_stone(&self) -> bool {
