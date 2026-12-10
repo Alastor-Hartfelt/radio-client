@@ -4066,7 +4066,7 @@ pub fn probe_eagler_local_secure_profile(event: Option<Event>) -> Result<Object,
     if USED_SECURE_PROFILE.with(|used| used.replace(true)) {
         return Err(JsValue::from_str("Secure local profile allows one Join per document"));
     }
-    start_admitted_secure_profile(profile)
+    start_admitted_secure_profile(profile, true)
 }
 
 /// Read a current owned selection only during its original trusted Join event.
@@ -4095,13 +4095,13 @@ pub fn probe_eagler_local_profile_select(event: Option<Event>) -> Result<Object,
     if USED_SECURE_PROFILE.with(|used| used.replace(true)) {
         return Err(JsValue::from_str("Local profile selection allows one Join per document"));
     }
-    start_admitted_secure_profile(profile)
+    start_admitted_secure_profile(profile, false)
 }
 
-fn start_admitted_secure_profile(profile: crate::secure_profile::AdmittedSecureProfile) -> Result<Object, JsValue> {
+fn start_admitted_secure_profile(profile: crate::secure_profile::AdmittedSecureProfile, passive_readbacks: bool) -> Result<Object, JsValue> {
     let output = Object::new();
     let done = local_direct_live_impl(&profile.endpoint(), profile.username(),
-        DirectFixtureOptions { secure_profile: Some(profile), jump_probe: true, ..Default::default() },
+        DirectFixtureOptions { secure_profile: Some(profile), secure_passive_readbacks: passive_readbacks, jump_probe: true, ..Default::default() },
         None, Some(output.clone()))?;
     if !Reflect::set(&output, &JsValue::from_str("done"), &done)? {
         return Err(JsValue::from_str("Could not mount the owned secure profile result"));
@@ -4112,6 +4112,7 @@ fn start_admitted_secure_profile(profile: crate::secure_profile::AdmittedSecureP
 #[derive(Default)]
 struct DirectFixtureOptions {
     secure_profile: Option<crate::secure_profile::AdmittedSecureProfile>,
+    secure_passive_readbacks: bool,
     secure_survival: Option<(crate::secure_profile::AdmittedSecureSurvival, Object)>,
     secure_creative: Option<(crate::secure_profile::AdmittedSecureCreative, Object, SandboxTicket)>,
     secure_creative_page: bool,
@@ -4187,7 +4188,8 @@ fn local_direct_live_impl(
         }
         // Reconstruct the fixed read-only options, rather than inheriting
         // any capability from other direct fixture callers.
-        (DirectFixtureOptions { jump_probe: true, ..Default::default() }, true)
+        (DirectFixtureOptions { jump_probe: true, secure_passive_readbacks: options.secure_passive_readbacks,
+            ..Default::default() }, true)
     } else {
         fixture_port(url)
             .ok_or_else(|| JsValue::from_str("direct fixture requires ws://127.0.0.1:<port>"))?;
@@ -4243,16 +4245,19 @@ fn local_direct_live_impl(
         session.session_mut().arm_sandbox_creative()
             .map_err(|_| JsValue::from_str("Could not arm the disposable Creative sandbox"))?;
     }
-    if local_preview_inventory {
+    let passive_readbacks = local_preview_inventory || (secure_profile && options.secure_passive_readbacks);
+    if passive_readbacks {
         session.session_mut().arm_local_preview_inventory()
             .map_err(|_| JsValue::from_str("could not arm optional read-only preview inventory"))?;
-        session.session_mut().arm_local_preview_presence()
-            .map_err(|_| JsValue::from_str("could not arm optional read-only preview presence"))?;
         session.session_mut().arm_local_preview_vitals()
             .map_err(|_| JsValue::from_str("could not arm optional read-only preview vitals"))?;
     } else if options.readonly_inventory_probe && !options.door_probe {
         session.session_mut().arm_fixture_readonly_inventory()
             .map_err(|_| JsValue::from_str("could not arm the read-only fixture inventory"))?;
+    }
+    if local_preview_inventory {
+        session.session_mut().arm_local_preview_presence()
+            .map_err(|_| JsValue::from_str("could not arm optional read-only preview presence"))?;
     }
     if options.head_yaw_probe {
         session.session_mut().arm_fixture_head_yaw()
@@ -4328,7 +4333,7 @@ fn local_direct_live_impl(
     live.head_yaw_probe = options.head_yaw_probe;
     live.player_input_probe = options.player_input_probe;
     live.readonly_inventory_probe = options.readonly_inventory_probe;
-    live.local_preview_inventory = local_preview_inventory;
+    live.local_preview_inventory = passive_readbacks;
     live.terrain.borrow_mut().pickup_probe = options.pickup_probe;
     // This admission belongs only to the distinct read-only Direct routes.
     live.scoped_entity_motion = observation.is_some() || preview.is_some();
