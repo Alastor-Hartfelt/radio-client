@@ -481,10 +481,12 @@ enum MountMode {
     ReadonlyPreview,
     SecureReadonlyProfile,
     SecureCreativeMovement,
+    SecureCraftUse,
 }
 
 impl MountMode {
     fn includes(self, action: Action) -> bool {
+        if self == Self::SecureCraftUse { return action == Action::DoorUse; }
         match action {
             Action::Jump => self == Self::Standard,
             Action::DoorUse => self == Self::Door,
@@ -529,6 +531,12 @@ impl TouchControls {
         Self::mount_mode(parent, MountMode::SecureCreativeMovement, Some(canvas.as_ref()))
     }
 
+    /// One captured, released touch over the verified aimed table. No
+    /// movement, Jump, or action on any other secure profile.
+    pub(crate) fn mount_secure_craft_use(parent: &Element, canvas: &HtmlCanvasElement) -> Result<Self, JsValue> {
+        Self::mount_mode(parent, MountMode::SecureCraftUse, Some(canvas.as_ref()))
+    }
+
     fn mount_mode(
         parent: &Element,
         mode: MountMode,
@@ -538,6 +546,7 @@ impl TouchControls {
         let secure_mount = match mode {
             MountMode::SecureReadonlyProfile => Some(("local-secure-profile-touch", "secure-readonly-profile")),
             MountMode::SecureCreativeMovement => Some(("local-secure-sandbox-touch", "secure-creative-movement")),
+            MountMode::SecureCraftUse => Some(("local-secure-craft-touch", "secure-craft-use")),
             _ => None,
         };
         let secure = secure_mount.is_some();
@@ -578,7 +587,9 @@ impl TouchControls {
         panel.set_attribute("data-state", if secure { "waiting" } else { "enabled" })?;
         panel.set_attribute(
             "aria-label",
-            if secure {
+            if mode == MountMode::SecureCraftUse {
+                "Crafting table touch control"
+            } else if secure {
                 "Touch movement controls"
             } else {
                 "Fixture movement controls"
@@ -599,13 +610,14 @@ impl TouchControls {
         dpad.set_class_name("fixture-dpad");
         dpad.set_attribute("role", "group")?;
         dpad.set_attribute("aria-label", "Movement directions")?;
-        panel.append_child(&dpad)?;
+        if mode != MountMode::SecureCraftUse { panel.append_child(&dpad)?; }
 
         let mut buttons = std::array::from_fn(|_| None);
         for (action, name, label, text) in BUTTONS {
             if !mode.includes(action) {
                 continue;
             }
+            let (name,label,text) = if mode == MountMode::SecureCraftUse { ("use-table", "Open crafting table", "Open crafting table") } else { (name,label,text) };
             let button = document.create_element("button")?;
             button.set_id(&format!("fixture-touch-{name}"));
             button.set_attribute("type", "button")?;
