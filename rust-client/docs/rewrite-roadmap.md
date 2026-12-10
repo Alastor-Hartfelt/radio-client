@@ -29,3 +29,14 @@ rewrite. Work and build artifacts stay on the Rust branch.
 
 Local fixtures and CI do not establish a stable release. A test-only
 deployment must not silently fall back to the original Java engine.
+
+### Sealed local readbacks
+
+The direct read-only HTTPS profile can show its current world label, fresh
+health/food/experience, and a passive player inventory. The latter requires
+both a complete player-menu snapshot and a server-selected slot. Neither the
+inventory disclosure nor its rows authorize editing or slot selection. A
+foreign menu removes player inventory authority, without clearing the
+independent current-world vitals. Readbacks disappear on Leave or loss of
+the owning rendered state. The separate profile picker does not gain these
+controls, and no server address or identity is added.
