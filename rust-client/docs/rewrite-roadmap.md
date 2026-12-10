@@ -40,3 +40,20 @@ foreign menu removes player inventory authority, without clearing the
 independent current-world vitals. Readbacks disappear on Leave or loss of
 the owning rendered state. The separate profile picker does not gain these
 controls, and no server address or identity is added.
+
+### Deliberate secure rejoin
+
+On the sealed read-only test page, a trusted Leave followed by a complete
+browser-local normal close can earn one manual Rejoin on that document.
+Rejoin waits for the Rust-owned cooldown and never opens a socket on its
+own. An unsolicited or incomplete close cannot earn another attempt.
+Both lifetimes have independent movement, current draw and inventory
+authority; an old callback cannot retire a new owner. The profile picker
+remains one-shot.
+
+The owned 26.2 test checks two distinct actors in one retained world, with
+grounded travel across both native columns and back, signed liveness, and
+native actor retirement after each browser Leave. Actual HTTPS/WSS
+Chromium sockets and rendered pixels are verified separately. This does
+not establish authentication or compatibility with an unapproved server,
+nor does local close code 1000 prove an upstream normal close.
