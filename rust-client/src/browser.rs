@@ -2063,11 +2063,12 @@ fn start(
         _ => None,
     });
     let readonly_preview_touch = preview_look_kind == Some(PreviewLookKind::Touch);
+    let secure_preview_touch = secure_navigation && readonly_preview_touch;
     let media = |query| window.match_media(query).ok().flatten().is_some_and(|value| value.matches());
-    let desktop_preview_jump = jump_enabled && preview_look_kind == Some(PreviewLookKind::Mouse)
+    let desktop_preview_jump = jump_enabled && !secure_navigation && preview_look_kind == Some(PreviewLookKind::Mouse)
         && window.navigator().max_touch_points() == 0
         && media("(hover: hover) and (pointer: fine)") && !media("(any-pointer: coarse)");
-    let touch_preview_jump = jump_enabled && readonly_preview_touch;
+    let touch_preview_jump = jump_enabled && readonly_preview_touch && !secure_navigation;
     let preview_jump_diagnostics = if desktop_preview_jump {
         Some(("data-desktop-jump-enabled", "data-desktop-jump-active"))
     } else if touch_preview_jump {
@@ -2121,7 +2122,11 @@ fn start(
         None
     };
 
-    let touch_controls = if readonly_preview_touch {
+    let touch_controls = if secure_preview_touch {
+        let parent = document.get_element_by_id("local-secure-profile-touch")
+            .ok_or_else(|| err("Missing Secure Profile touch controls container."))?;
+        Some(TouchControls::mount_secure_readonly_profile(&parent, &canvas)?)
+    } else if readonly_preview_touch {
         let parent = document.get_element_by_id("local-preview-touch")
             .ok_or_else(|| err("Missing Local Preview touch controls container."))?;
         Some(TouchControls::mount_readonly_preview(&parent)?)
@@ -2319,7 +2324,7 @@ fn start(
         controls: Rc::clone(&controls),
         sandbox: sandbox.clone(),
         mouse_look: preview_look.as_ref().filter(|look| look.kind() == PreviewLookKind::Mouse).cloned(),
-        secure_touch_look: None,
+        secure_touch_look: preview_look.as_ref().filter(|_| secure_preview_touch).cloned(),
         preview_jump_diagnostics,
         audio: audio.clone(),
     });
@@ -2477,22 +2482,37 @@ fn start(
             let width = browser.inner_width().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
             let height = browser.inner_height().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
             let controls_visible = look.kind() != PreviewLookKind::Touch
-                || document.get_element_by_id("local-preview-touch")
-                    .is_some_and(|panel| panel.client_width() > 0 && panel.client_height() > 0);
+                || document.get_element_by_id(if secure_preview_touch { "local-secure-profile-touch" } else { "local-preview-touch" })
+                    .is_some_and(|panel| {
+                        if !secure_preview_touch { return panel.client_width() > 0 && panel.client_height() > 0; }
+                        let Some(owner) = panel.query_selector("[data-mode='secure-readonly-profile']").ok().flatten() else { return false; };
+                        let bounds = owner.get_bounding_client_rect();
+                        bounds.width() >= 44.0 && bounds.height() >= 44.0
+                            && bounds.right() > 0.0 && bounds.bottom() > 0.0
+                            && bounds.left() < width && bounds.top() < height
+                    });
             let visible = controls_visible && canvas.client_width() >= 120 && canvas.client_height() >= 67
                 && bounds.right() > 0.0 && bounds.bottom() > 0.0
                 && bounds.left() < width && bounds.top() < height;
             observer_focused && motion_ready && visible && matches!(&terrain,
                 Some(TerrainPreview::Live { state, .. }) if {
                     let live = state.borrow();
-                    !live.bundle_open &&
-                        live.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == live.motion_epoch)
+                    !live.bundle_open
+                        && live.readonly_observer_drawn_at.is_some_and(|(epoch, _)| epoch == live.motion_epoch)
+                        && (!secure_preview_touch || (live.correction.is_none()
+                            && live.preview_loaded_epoch == Some(live.motion_epoch)
+                            && live.secure_profile_epoch == Some(live.motion_epoch)))
                 })
         } else {
             false
         };
-        // Desktop look readiness never changes the existing trusted WASD gate.
+        // Layout/readiness of the secure touch panel must not suppress the
+        // separately gated trusted keyboard controls on a hybrid device.
         let touch_ready = !readonly_preview_touch || look_ready;
+        let keyboard_ready = touch_ready || secure_navigation;
+        if secure_preview_touch {
+            if let Some(input) = &touch_input { input.set_secure_ready(look_ready); }
+        }
         // A Local Preview drag is visual only. The existing trusted
         // directional-motion gate remains the sole optional wire path.
         let [look_dx, look_dy] = if let Some(look) = &preview_look {
@@ -2504,7 +2524,7 @@ fn start(
         } else {
             [0.0, 0.0]
         };
-        if readonly_direct_observer && (!observer_focused || !touch_ready) {
+        if readonly_direct_observer && (!observer_focused || !keyboard_ready) {
             clear_fixture_controls(&controls);
             if let Some(input) = &touch_input {
                 input.clear();
@@ -2721,7 +2741,7 @@ fn start(
         let trusted_directional_attempt = if sandbox.is_some() {
             sandbox_motion_ready && ((dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0)
         } else {
-            scoped_directional_focus && touch_ready && motion_ready && dt > 0.0 && motion_held
+            scoped_directional_focus && keyboard_ready && motion_ready && dt > 0.0 && motion_held
         };
         let mut stepped_up = false;
         if moved {
