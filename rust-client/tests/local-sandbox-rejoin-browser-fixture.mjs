@@ -4,6 +4,8 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
+import {createServer as createTlsServer} from 'node:https';
+import {ephemeralLoopbackTls} from './ephemeral-loopback-tls.mjs';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -16,10 +18,16 @@ const {WebSocketServer}=require('ws');
 const {chromium}=require('playwright');
 const {PNG}=require('pngjs');
 const {createDirectInteractivePeer}=await import(pathToFileURL(resolve(root,'tests/direct-interactive-peer.mjs')));
-const mode=process.argv[2]??'--rejoin';
-assert.ok(process.argv.length<=3&&['--rejoin','--abnormal','--unsolicited-clean'].includes(mode));
+const tls=process.argv.includes('--tls');
+const modes=process.argv.slice(2).filter(arg=>arg!=='--tls');
+const mode=modes[0]??'--rejoin';
+assert.ok(process.argv.length<=4&&modes.length<=1&&['--rejoin','--abnormal','--unsolicited-clean'].includes(mode));
+const tlsFixture=tls?await ephemeralLoopbackTls():null;
+const wsHref=href=>href.replace(/^http/,'ws');
 let round=1,openCount=0;
-const host='127.0.0.1', pagePath='/local-sandbox.html', route='/local-direct-sandbox';
+const host='127.0.0.1';
+const pagePath=tls?'/local-secure-sandbox.html':'/local-sandbox.html';
+const route=tls?'/local-direct-secure-sandbox':'/local-direct-sandbox';
 const quiet=Buffer.from('RadioFixture'), ordinary=Buffer.from('Radio');
 const at=(x,y,z)=>{const p=Buffer.alloc(8);p.writeBigUInt64BE(BigInt(x)<<38n|BigInt(z)<<12n|BigInt(y));return p;};
 const A=at(8,1,8), B=at(10,1,8), supportA=at(8,0,8), supportB=at(10,0,8);
@@ -28,7 +36,7 @@ const properties=Buffer.from([0x12,0,1,46,...Array(36).fill(0),1,1,0,0,...Array(
 const near=(a,b,epsilon=.004)=>Number.isFinite(a)&&Math.abs(a-b)<=epsilon;
 const degrees=n=>n*180/Math.PI;
 const radians=n=>n*Math.PI/180;
-const syntheticReadyPath='/local-sandbox-rejoin';
+const syntheticReadyPath=tls?'/local-secure-sandbox-rejoin':'/local-sandbox-rejoin';
 let firstCleanAt;
 const permits=[];
 const assets=new Map([
@@ -51,7 +59,7 @@ const writes=[],samples=[];
 let loaded=0;
 const last=()=>samples.at(-1);
 const relay=new WebSocketServer({noServer:true,maxPayload:4096,perMessageDeflate:false});
-const server=createServer(async(req,res)=>{
+const serveAsset=async(req,res)=>{
   if(req.socket.remoteAddress!==host||req.method!=='GET'||req.headers.host!==new URL(origin).host)
     return res.writeHead(403).end();
   if(req.url===syntheticReadyPath){
@@ -64,7 +72,7 @@ const server=createServer(async(req,res)=>{
     return res.writeHead(code,{'cache-control':'no-store'}).end();
   }
   if(!assets.has(req.url))return res.writeHead(404).end();
-  const connect=origin.replace('http:','ws:')+(req.url==='/local-preview.html'?'/local-direct-preview':route);
+  const connect=wsHref(origin)+(req.url==='/local-preview.html'?'/local-direct-preview':route);
   const readiness=syntheticReadyPath?origin+syntheticReadyPath:'';
   const styles=req.url==='/local-preview.html'?"'unsafe-inline'":"'self'";
   const csp=`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src ${styles}; connect-src ${origin}/pkg/radio_rust_web_bg.wasm ${connect} ${readiness}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
@@ -72,10 +80,11 @@ const server=createServer(async(req,res)=>{
     const bytes=await readFile(resolve(root,'site'+req.url));
     res.writeHead(200,{'content-type':assets.get(req.url),'content-security-policy':csp}).end(bytes);
   }catch{res.writeHead(404).end();}
-});
+};
+const server=tls?createTlsServer(tlsFixture.config,serveAsset):createServer(serveAsset);
 server.on('upgrade',(req,connection,head)=>{
   if(req.url!==route||req.headers.origin!==origin||req.socket.remoteAddress!==host||
-     req.headers.cookie!==undefined||req.headers.authorization!==undefined||wire?.readyState===1||++connections!==round){
+     req.headers.cookie!==undefined||req.headers.authorization!==undefined||(tls&&req.socket.getProtocol()!=='TLSv1.3')||wire?.readyState===1||++connections!==round){
     fault='out-of-scope socket';connection.destroy();return;
   }
   relay.handleUpgrade(req,connection,head,socket=>{
@@ -157,8 +166,9 @@ const watchdog=setTimeout(()=>{console.error('Sandbox Chromium witness timed out
 
 try{
   server.listen(0,host);await once(server,'listening');
-  origin=`http://${host}:${server.address().port}`;
+  origin=`${tls?'https':'http'}://${host}:${server.address().port}`;
   browser=await chromium.launch({timeout:6500,args:[
+    ...(tls?[tlsFixture.chromeFlag]:[]),
     '--disable-background-networking','--disable-component-update','--disable-quic','--disable-sync',
     `--proxy-server=${origin}`,'--proxy-bypass-list=<-loopback>;127.0.0.1',
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
@@ -171,30 +181,31 @@ try{
       return request.continue();
     fault='out-of-scope browser request';return request.abort();
   });
-  await context.addInitScript(()=>{
+  await context.addInitScript(expectedRoute=>{
     const Old=globalThis.WebSocket,sockets=[],events=[];
     globalThis.sandboxTestSockets=sockets;globalThis.sandboxTestEvents=events;
     globalThis.sandboxTestDocumentId=crypto.randomUUID();
     globalThis.WebSocket=new Proxy(Old,{construct(C,args,target){
       const socket=Reflect.construct(C,args,target);
-      if(String(args[0]).endsWith('/local-direct-sandbox')){
+      if(String(args[0]).endsWith(expectedRoute)){
         sockets.push(socket);events.push(['constructed',performance.now()]);
         socket.addEventListener('close',e=>{if(e.isTrusted)events.push(['closed',performance.now(),e.code,e.wasClean]);});
       }
       return socket;
     }});
-  });
+  },route);
   const page=await context.newPage();
   page.on('pageerror',e=>fault=e.message);
   const seenSockets=[];
   page.on('websocket',ws=>seenSockets.push(ws.url()));
   await page.goto(origin+'/local-preview.html');
-  const boundary=await page.evaluate(async()=>{
+  const boundary=await page.evaluate(async secure=>{
     const pkg=await import('/pkg/radio_rust_web.js');await pkg.default();
-    try{pkg.probe_eagler_local_sandbox(new MouseEvent('click'));return 'unexpected admission';}
+    try{const start=secure?pkg.probe_eagler_local_secure_sandbox:pkg.probe_eagler_local_sandbox;
+      start(new MouseEvent('click'));return 'unexpected admission';}
     catch(error){return String(error);}
-  });
-  assert.match(boundary,/exact numeric loopback page/);
+  },tls);
+  assert.match(boundary,tls?/exact HTTPS loopback page/:/exact numeric loopback page/);
   assert.equal(connections,0);
 
   await page.goto(origin+pagePath);
@@ -309,7 +320,7 @@ try{
   await walk('w',q=>q.z<=afterZ-.55);
   peer.keepAlive();await until(()=>peer.keepAliveReplies===2,'signed heartbeat after both edits');
   assert.deepEqual(writes,['break','swing','place','swing']);
-  assert.deepEqual(seenSockets,[origin.replace('http:','ws:')+route]);
+  assert.deepEqual(seenSockets,[wsHref(origin)+route]);
   await leave.dispatchEvent('click');await delay(100);
   assert.equal(closedCode,undefined);assert.equal(await status.getAttribute('data-state'),'active');
   await leave.click();
@@ -320,11 +331,12 @@ try{
   await until(async()=>await join.isEnabled()&&await status.getAttribute('data-state')==='closed','trusted second Join rearmed');
   assert.equal(openCount,1,'rearming is not automatically opening a socket');
   assert.ok(permits.includes(204));assert.ok(permits.includes(425),'pending adapter retirement observed before permission');assert.ok(permits.every(code=>code===425||code===204));
-  const denied=await page.evaluate(async()=>{
+  const denied=await page.evaluate(async secure=>{
     const pkg=await import('/pkg/radio_rust_web.js');
-    try{pkg.probe_eagler_local_sandbox(new MouseEvent('click',{bubbles:true}));return false;}
+    try{const start=secure?pkg.probe_eagler_local_secure_sandbox:pkg.probe_eagler_local_sandbox;
+      start(new MouseEvent('click',{bubbles:true}));return false;}
     catch{return true;}
-  });
+  },tls);
   assert.equal(denied,true,'direct synthetic binding calls cannot join');
   await join.dispatchEvent('click');await delay(120);assert.equal(openCount,1);
   const newWires=()=>page.evaluate(()=>sandboxTestEvents);
@@ -369,7 +381,7 @@ try{
   await join.dispatchEvent('click');await delay(100);
   assert.equal(connections,2);assert.equal(openCount,2);assert.equal(fault,undefined);
   assert.deepEqual(writes,['place','swing']);
-  assert.deepEqual(seenSockets,Array(2).fill(origin.replace('http:','ws:')+route));
+  assert.deepEqual(seenSockets,Array(2).fill(wsHref(origin)+route));
   assert.equal(await page.evaluate(()=>sandboxTestDocumentId),docId);
   console.log('Packaged Chromium: same-document trusted serial owners; stale/synthetic/overlap/third Join inert');
   }
