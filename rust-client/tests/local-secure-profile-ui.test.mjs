@@ -9,7 +9,7 @@ const exact = 'https://127.0.0.1:22000/local-secure-profile.html';
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture({href = exact, secure = true, holdWarm = false} = {}) {
-  const ids = ['local-join', 'local-leave', 'local-session-status', 'game', 'status'];
+  const ids = ['local-join', 'local-leave', 'local-session-status', 'game', 'status', 'local-secure-region'];
   const observers = new Set(), sessions = [];
   let imports = 0, releaseWarm, focus;
   const body = {};
@@ -29,7 +29,7 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
     };
     return [id, button];
   }));
-  const [join, leave, status, canvas, renderer] = ids.map(id => nodes[id]);
+  const [join, leave, status, canvas, renderer, region] = ids.map(id => nodes[id]);
   vm.runInNewContext(source, {
     location: {href}, isSecureContext: secure,
     document: {body, get activeElement() { return focus; }, getElementById: id => nodes[id]},
@@ -53,12 +53,14 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
       }};
     },
   });
-  return {join, leave, status, canvas, sessions, releaseWarm, get imports() { return imports; },
-    frame({owned = true, rendererKind = 'webgl2', vertices = '36'} = {}) {
+  return {join, leave, status, canvas, region, sessions, releaseWarm, get imports() { return imports; },
+    frame({owned = true, rendererKind = 'webgl2', vertices = '36', chunk} = {}) {
       Object.assign(renderer.dataset, {state: 'ready', renderer: rendererKind});
       Object.assign(canvas.dataset, {fixtureRenderActive: 'true', vertices});
       if (owned) canvas.dataset.secureProfileReady = 'true';
       else delete canvas.dataset.secureProfileReady;
+      if (chunk !== undefined) canvas.dataset.secureProfileChunk = chunk;
+      else delete canvas.dataset.secureProfileChunk;
       for (const observer of observers) observer.callback();
     },
   };
@@ -132,4 +134,27 @@ test('an unsolicited or wrong session result stays a failure', async () => {
     assert.equal(app.status.dataset.canJoin, 'false');
     assert.equal(app.leave.disabled, true);
   }
+});
+
+test('only labels a bounded renderer-owned chunk and clears it on lost readiness or Leave', async () => {
+  const app = fixture();
+  await tick();
+  app.join.click(true);
+  app.frame({owned:false,chunk:'0,0'});
+  assert.equal(app.region.hidden, true);
+  app.frame({chunk:'0,0'});
+  assert.equal(app.region.hidden, false);
+  assert.equal(app.region.textContent, 'Rendered chunk: 0, 0');
+  app.frame({chunk:'0,1'});
+  assert.equal(app.region.textContent, 'Rendered chunk: 0, 1');
+  app.frame({chunk:'arbitrary'});
+  assert.equal(app.region.hidden, true);
+  app.frame({owned:false,chunk:'0,1'});
+  assert.equal(app.region.hidden, true);
+  app.frame({chunk:'0,0'});
+  app.leave.click(true);
+  app.sessions[0].resolve('Direct local secure profile left');
+  await tick();
+  assert.equal(app.region.hidden, true);
+  assert.equal(app.region.textContent, '');
 });
