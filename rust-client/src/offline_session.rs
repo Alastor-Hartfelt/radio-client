@@ -42,6 +42,7 @@ use crate::{
         self, ExperienceStatus, GameMode, HealthStatus, PlayerStatusError, PlayerStatusUpdate,
     },
     protocol::{decode_uncompressed_frame, decode_varint, encode_login_handshake, StatusError},
+    recipe_sync_wire,
     registry_catalog::{CatalogError, RegistryCatalog},
     scoreboard_wire::{self, SidebarScoreboard},
     sound_preview::{self, PreviewCue},
@@ -1417,6 +1418,13 @@ impl OfflineSession {
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn arm_fixture_table_with_advertised_recipe(&mut self) -> Result<(), SessionError> {
+        self.arm_craft(FixtureCraftAuthorization::AimedLoopbackOakPlanksWithAdvertisedRecipe)?;
+        self.fixture_table = FixtureTableAcquisition::Available;
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn fixture_table_can_request(&self) -> bool {
         self.phase == Phase::Play
             && self.fixture_table == FixtureTableAcquisition::Available
@@ -1598,7 +1606,7 @@ impl OfflineSession {
 
     pub fn fill_fixture_recipe(&mut self) -> Result<Vec<u8>, SessionError> {
         self.require_editable_inventory()?;
-        if self.phase != Phase::Play {
+        if self.phase != Phase::Play || self.bundle_open() {
             return Err(SessionError::WrongPhase);
         }
         let (id, payload) = self
@@ -2807,6 +2815,23 @@ impl OfflineSession {
                 if self.phase == Phase::Play =>
             {
                 self.apply_inventory_packet(packet.id, &packet.payload, direct)?;
+                return Ok(Vec::new());
+            }
+            recipe_sync_wire::RECIPE_BOOK_ADD_ID | recipe_sync_wire::RECIPE_BOOK_REMOVE_ID
+                if self.phase == Phase::Play =>
+            {
+                // step_play sees bundle packets only at the closing delimiter.
+                let consumed = direct && self.fixture_craft
+                    .observe_fixture_recipe_book(packet.id, &packet.payload)
+                    .map_err(|error| SessionError::Play(PlayError::RecipeSync(error)))?;
+                if !consumed {
+                    let result = if packet.id == recipe_sync_wire::RECIPE_BOOK_ADD_ID {
+                        recipe_sync_wire::discard_recipe_book_add(&packet.payload)
+                    } else {
+                        recipe_sync_wire::discard_recipe_book_remove(&packet.payload)
+                    };
+                    result.map_err(|error| SessionError::Play(PlayError::RecipeSync(error)))?;
+                }
                 return Ok(Vec::new());
             }
             play_metadata::CLEAR_TITLES_ID if self.phase == Phase::Play => {
@@ -6376,4 +6401,46 @@ mod tests {
             assert!(state.take_scene_updates().is_empty());
         }
     }
+
+    #[test]
+    fn advertised_recipe_reduction_is_bundle_atomic_and_direct_only() {
+        fn state() -> OfflineSession {
+            let mut state = OfflineSession::default();
+            state.arm_fixture_table_with_advertised_recipe().unwrap();
+            state.phase = Phase::Play;
+            let open = crafting_wire::decode_open_screen(&[2, 0x0c, 8, 0, 1, b'X']).unwrap();
+            state.fixture_craft.observe_aimed_open(&open).unwrap();
+            let mut slots = vec![None; crate::fixture_craft::CRAFTING_TABLE_SLOTS];
+            slots[10] = Some(ItemStack { item_id: crate::fixture_craft::OAK_LOG_ID, count: 2 });
+            state.fixture_craft.observe_inventory(&InventoryPacket::Content {
+                container_id: 2, state_id: 1, slots, carried: None,
+            }).unwrap();
+            state
+        }
+        let emit = |s: &mut OfflineSession, id, payload: &[u8], direct|
+            s.handle_packet(Packet { id, payload: payload.to_vec() }, direct).unwrap();
+        let add = [
+            1, 0xb4, 2, 0, 1, 4, 0xa1, 1, 5, 63, 4, 0, 0, 4, 0xe8, 2, 0, 0, 0, 0, 1,
+        ];
+        let remove = [1, 0xb4, 2];
+        let bundle = crate::play_bundle::BUNDLE_DELIMITER_ID;
+        let mut raw = state();
+        assert!(emit(&mut raw, recipe_sync_wire::RECIPE_BOOK_ADD_ID, &add, false).is_empty());
+        assert_eq!(raw.fill_fixture_recipe(), Err(SessionError::FixtureCraft(FixtureCraftError::NotReady)));
+
+        let mut direct = state();
+        assert!(emit(&mut direct, recipe_sync_wire::RECIPE_BOOK_ADD_ID, &add, true).is_empty());
+        assert!(emit(&mut direct, bundle, &[], true).is_empty());
+        assert!(emit(&mut direct, recipe_sync_wire::RECIPE_BOOK_REMOVE_ID, &remove, true).is_empty());
+        assert_eq!(direct.fill_fixture_recipe(), Err(SessionError::WrongPhase));
+        assert!(emit(&mut direct, bundle, &[], true).is_empty());
+        assert_eq!(direct.fill_fixture_recipe(), Err(SessionError::FixtureCraft(FixtureCraftError::NotReady)));
+
+        assert!(emit(&mut direct, bundle, &[], true).is_empty());
+        assert!(emit(&mut direct, recipe_sync_wire::RECIPE_BOOK_ADD_ID, &add, true).is_empty());
+        assert_eq!(direct.fill_fixture_recipe(), Err(SessionError::WrongPhase));
+        assert!(emit(&mut direct, bundle, &[], true).is_empty());
+        assert_eq!(direct.fill_fixture_recipe(), Ok(vec![5, 0x27, 2, 0xb4, 2, 0]));
+    }
+
 }
