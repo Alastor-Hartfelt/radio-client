@@ -2149,6 +2149,7 @@ fn start(
     let mut live_mesh_cache = preview.as_mut().and_then(|p| p.mesh_cache.take());
     let mut terrain_mesh_builds = u64::from(live_mesh_cache.is_some());
     let mut last_reported_remesh = None;
+    let preview_demo = preview.is_none();
     let (mut terrain, mut camera) = match preview {
         Some(preview) => (Some(preview.source), preview.camera),
         None => (
@@ -2296,6 +2297,9 @@ fn start(
     let mut last_time = None::<f64>;
     let mut mining_hold: Option<MiningHold> = None;
     let mut consumed_contact = None;
+    let mut demo_fps = if preview_demo {
+        document.get_element_by_id("radio-fps-hud").and_then(crate::browser_fps::DemoFps::mount)
+    } else { None };
     let mut frame_index = 0_u64;
     let mut last_touch_active = None;
     let mut last_preview_look_enabled = None;
@@ -3288,6 +3292,7 @@ fn start(
                 || (state.borrow().survival_sandbox.is_some()
                     && control.contact.is_some_and(|held| held.button == 0))
         });
+        let mut submitted_terrain = false;
         if width > 0 && height > 0
             && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some()
                 || creative_open_frame.is_some() || observer_draw.is_some() || craft_draw.is_some() || roundtrip_draw || sandbox_redraw)
@@ -3325,6 +3330,7 @@ fn start(
                 retire_fixture(&frame_owner);
                 return;
             }
+            submitted_terrain = renderer.count() > 0;
             if let (Some(proof), Some(TerrainPreview::Live { state, .. })) =
                 (needed_door_draw, &terrain)
             {
@@ -3598,6 +3604,11 @@ fn start(
                     }
                 }
             }
+        }
+        if let Some(fps) = demo_fps.as_mut() {
+            let ready = frame_index > 0 && !document.hidden() && width > 0 && height > 0
+                && status.get_attribute("data-state").as_deref() == Some("ready");
+            fps.observe(timestamp, ready, submitted_terrain);
         }
         if dimension_panel.is_some() || vitals_panel.is_some() {
             if let Some(TerrainPreview::Live { state, .. }) = &terrain {
