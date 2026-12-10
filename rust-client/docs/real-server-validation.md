@@ -1157,3 +1157,27 @@ grounded W crossed the retained opening, with signed heartbeat matches
 before and after and no new optional gameplay writes. The upstream close
 handshake, disk/save persistence, public account compatibility, broader
 world/gameplay coverage and physical devices are not verified by this trial.
+
+### Manual writable reconnect on the same browser page
+
+The exact numeric-loopback Sandbox now permits one second trusted Join in
+the same document. It requires the first requested browser-local Leave
+and actual old socket retirement, then an independent one-second cooldown.
+The same-origin readiness request cannot open a socket. An abnormal,
+unsolicited, errored or forced ending cannot grant another join, and the
+third attempt stays disabled. Server gameplay authority is still required.
+
+On the owned stock 26.2 native server and exact Chromium package, the first
+session broke A and placed B with ACKs 1 and 2. After trusted local 1000
+and native eviction, the same document opened its second socket after
+1.3365 seconds. The same still-running room's initial column already held
+A AIR and B STONE. A fresh native Creative actor and trusted new aim placed
+Stone at A with a new sequence 1; the server confirmed it and 15,777
+pixels changed at the same camera. Independent native checks confirmed
+grounded travel and signed liveness on both sockets, the intended edit
+census, and no non-target terrain or inventory changes. The second trusted
+local Leave retired it too; there was no automatic or third dial.
+
+This is a writable reconnect on one owned Plot, not disk persistence,
+upstream close-handshake proof, arbitrary Creative or Survival, physical
+device support, or release readiness.

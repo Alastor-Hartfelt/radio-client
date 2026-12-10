@@ -387,3 +387,8 @@ allows active, bounded movement and edits until 340 seconds from Join. The
 owned native check kept one interactive world live for more than five
 minutes, then verified read-only return to that same edited room. This is
 not general server play or a stable release.
+
+One explicit second Join is available on the same owned Sandbox page after
+trusted local Leave, complete old connection retirement and cooldown.
+The native browser check retained both prior edits and accepted a fresh
+edit after rejoin. Normal upstream closure is not assumed.
