@@ -2186,7 +2186,16 @@ fn start(
             && window.navigator().max_touch_points() > 0
             && media("(any-pointer: coarse)")
     });
-    let touch_controls = if secure_creative_touch {
+    let secure_craft_touch = craft_table_enabled && window.navigator().max_touch_points() > 0
+        && media("(any-pointer: coarse)") && preview.as_ref().is_some_and(|p|
+            matches!(&p.source, TerrainPreview::Live { state, .. } if state.borrow().secure_craft_touch_view));
+    let touch_controls = if secure_craft_touch {
+        let mount = document.get_element_by_id("local-secure-craft-touch")
+            .ok_or_else(|| err("Missing owned secure craft touch mount."))?;
+        let owned = TouchControls::mount_secure_craft_use(&mount, &canvas)?;
+        mount.remove_attribute("hidden")?;
+        Some(owned)
+    } else if secure_creative_touch {
         let mount = document.get_element_by_id("local-secure-sandbox-touch")
             .ok_or_else(|| err("Missing secure Creative movement mount."))?;
         let control = TouchControls::mount_secure_creative_movement(&mount, &canvas)?;
