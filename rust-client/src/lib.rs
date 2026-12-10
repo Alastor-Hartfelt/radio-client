@@ -181,6 +181,8 @@ mod dirt_lease;
 #[cfg(any(target_arch = "wasm32", test))]
 mod sandbox_action;
 #[cfg(any(target_arch = "wasm32", test))]
+mod survival_sandbox_action;
+#[cfg(any(target_arch = "wasm32", test))]
 mod sandbox_cycle;
 #[cfg(target_arch = "wasm32")]
 mod sandbox_surface;
