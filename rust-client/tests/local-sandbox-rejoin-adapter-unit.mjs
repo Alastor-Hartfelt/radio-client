@@ -7,7 +7,7 @@ const adapter=readFileSync(new URL('./serve-local-direct-sandbox.mjs',import.met
 const source=adapter.slice(adapter.indexOf('const HOST'),adapter.indexOf('if (process.argv[1]'))
   .replace('import.meta.url','"file:///fake/tests/adapter.mjs"');
 const settle=()=>new Promise(ok=>setImmediate(ok));
-async function make() {
+async function make(secure=false) {
   const fakeTimers=new Map(), upstream=[], downstream=[];let index=0,time=0,app,handler;
   class Socket extends EventEmitter {
     static CONNECTING=0; static OPEN=1; static CLOSING=2; static CLOSED=3;
@@ -28,6 +28,13 @@ async function make() {
     }
     close(){}
   }
+  const createServer=(_opts,callback)=>{
+    handler=callback;app=new EventEmitter();
+    app.listen=(_port,_host,callback)=>callback();
+    app.address=()=>({port:22000});
+    app.close=()=>{};
+    return app;
+  };
   const ctx=vm.createContext({
     URL,Buffer,WebSocket:Socket,WebSocketServer:Relay,
     constants:{O_RDONLY:1,O_NOFOLLOW:2},
@@ -38,31 +45,33 @@ async function make() {
     setTimeout:(callback,delay)=>{fakeTimers.set(++index,{callback,at:time+delay});return index;},
     clearTimeout:id=>fakeTimers.delete(id),
     console:{log:()=>{}},process:{once:()=>{}},
-    createServer:(_opts,callback)=>{
-      handler=callback;app=new EventEmitter();
-      app.listen=(_port,_host,callback)=>callback();
-      app.address=()=>({port:22000});
-      app.close=()=>{};
-      return app;
+    createServer,
+    createTlsServer:(opts,callback)=>{
+      assert.deepEqual([opts.minVersion,opts.key,opts.cert],['TLSv1.3','key','cert']);
+      return createServer(opts,callback);
     },
   });
   vm.runInContext(source+'\nthis.launch = serve;',ctx);
-  await ctx.launch(['--authorize-disposable-sandbox']);
-  function req(route,headers={}) {
-    return {url:route,method:'GET',socket:{remoteAddress:'127.0.0.1'},
+  await ctx.launch([secure?'--authorize-disposable-secure-sandbox':'--authorize-disposable-sandbox'],
+    secure?{key:'key',cert:'cert'}:null);
+  function req(route,headers={},protocol="TLSv1.3") {
+    return {url:route,method:'GET',socket:{remoteAddress:'127.0.0.1',getProtocol:()=>protocol},
       headers:{host:'127.0.0.1:22000',...headers}};
   }
-  const site='http://127.0.0.1:22000';
+  const site=(secure?'https':'http')+'://127.0.0.1:22000';
+  const route=secure?'/local-direct-secure-sandbox':'/local-direct-sandbox';
+  const readiness=secure?'/local-secure-sandbox-rejoin':'/local-sandbox-rejoin';
+  const page=secure?'/local-secure-sandbox.html':'/local-sandbox.html';
   return {upstream,downstream,
-    upgrade:({url='/local-direct-sandbox',headers={}}={})=>{
+    upgrade:({url=route,headers={},protocol}={})=>{
       let destroyed=false;
-      app.emit('upgrade',req(url,{origin:site,...headers}),{destroy:()=>{destroyed=true;}},Buffer.alloc(0));
+      app.emit('upgrade',req(url,{origin:site,...headers},protocol),{destroy:()=>{destroyed=true;}},Buffer.alloc(0));
       return destroyed;
     },
     readiness:(extra={})=>{
       let code;
-      handler(req('/local-sandbox-rejoin',{'sec-fetch-site':'same-origin','sec-fetch-mode':'same-origin',
-        referer:site+'/local-sandbox.html',...extra}),{writeHead:value=>{code=value;return {end:()=>{}};}});
+      handler(req(readiness,{'sec-fetch-site':'same-origin','sec-fetch-mode':'same-origin',
+        referer:site+page,...extra}),{writeHead:value=>{code=value;return {end:()=>{}};}});
       return code;
     },
     tick:ms=>{
@@ -70,6 +79,22 @@ async function make() {
       for (const [id,{callback,at}] of fakeTimers) if(at<=time){fakeTimers.delete(id);callback();}
     }};
 }
+const tls=await make(true);
+assert.equal(tls.upgrade({protocol:'TLSv1.2'}),true);
+assert.equal(tls.upgrade({url:'/local-direct-sandbox'}),true);
+assert.equal(tls.upgrade({url:'/local-direct-secure-survival'}),true);
+assert.equal(tls.readiness({referer:'https://127.0.0.1:22000/local-sandbox.html'}),403);
+assert.equal(tls.readiness(),409);
+assert.equal(tls.upgrade(),false);
+tls.upstream[0].open();
+tls.downstream[0].closeEvent(1000,true);
+assert.equal(tls.readiness(),425);
+tls.upstream[0].closeEvent(1006,false);
+tls.tick(999);assert.equal(tls.readiness(),425);
+tls.tick(1);assert.equal(tls.readiness(),204);
+assert.equal(tls.upgrade(),false);
+assert.equal(tls.upgrade(),true);
+
 const app=await make();
 assert.equal(app.readiness(),409);
 assert.equal(app.readiness({referer:'other'}),403);
