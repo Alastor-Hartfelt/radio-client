@@ -7,16 +7,7 @@ pub(crate) struct AdmittedSecureProfile {
 
 impl AdmittedSecureProfile {
     pub(crate) fn admit(href: &str) -> Option<Self> {
-        let port = href.strip_prefix("https://127.0.0.1:")?
-            .strip_suffix("/local-secure-profile.html")?;
-        if !(1..=5).contains(&port.len()) || port.starts_with('0')
-            || !port.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let port = port.parse().ok()?;
-        // The browser omits the default HTTPS port in canonical hrefs.
-        (port != 443).then_some(Self { port })
+        explicit_loopback_port(href, "/local-secure-profile.html").map(|port| Self { port })
     }
 
     /// Admit only the compiled row selected on its distinct owned picker page.
@@ -25,17 +16,7 @@ impl AdmittedSecureProfile {
         if profile_id != "owned-26-2" {
             return None;
         }
-        let port = href
-            .strip_prefix("https://127.0.0.1:")?
-            .strip_suffix("/local-profile-select.html")?;
-        if !(1..=5).contains(&port.len())
-            || port.starts_with('0')
-            || !port.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let port = port.parse().ok()?;
-        (port != 443).then_some(Self { port })
+        explicit_loopback_port(href, "/local-profile-select.html").map(|port| Self { port })
     }
 
     /// Both owned surfaces use the same established disposable identity.
@@ -46,6 +27,39 @@ impl AdmittedSecureProfile {
     pub(crate) fn endpoint(self) -> String {
         format!("wss://127.0.0.1:{}/local-direct-secure-profile", self.port)
     }
+}
+
+/// The TLS-only Survival experiment is a distinct capability. Neither
+/// secure read-only page can construct it or influence its destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmittedSecureSurvival {
+    port: u16,
+}
+
+impl AdmittedSecureSurvival {
+    pub(crate) fn admit(href: &str) -> Option<Self> {
+        explicit_loopback_port(href, "/local-secure-survival.html").map(|port| Self { port })
+    }
+
+    pub(crate) const fn username(self) -> &'static str {
+        "RadioFixture"
+    }
+
+    pub(crate) fn endpoint(self) -> String {
+        format!("wss://127.0.0.1:{}/local-direct-secure-survival", self.port)
+    }
+}
+
+fn explicit_loopback_port(href: &str, path: &str) -> Option<u16> {
+    let port = href.strip_prefix("https://127.0.0.1:")?.strip_suffix(path)?;
+    if !(1..=5).contains(&port.len()) || port.starts_with('0')
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let port = port.parse().ok()?;
+    // Canonical serialized hrefs omit the default HTTPS port.
+    (port != 443).then_some(port)
 }
 
 /// A rendered camera labels the horizontal region it occupies, never a
@@ -61,6 +75,33 @@ pub(crate) fn view_column([x, _, z]: [f32; 3]) -> Option<[i32; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secure_survival_is_a_separate_fixed_page_and_endpoint() {
+        let permit = AdmittedSecureSurvival::admit("https://127.0.0.1:30267/local-secure-survival.html").unwrap();
+        assert_eq!(permit.username(), "RadioFixture");
+        assert_eq!(permit.endpoint(), "wss://127.0.0.1:30267/local-direct-secure-survival");
+        for href in [
+            "http://127.0.0.1:30267/local-secure-survival.html",
+            "https://127.0.0.1/local-secure-survival.html",
+            "https://127.0.0.1:443/local-secure-survival.html",
+            "https://127.0.0.1:030267/local-secure-survival.html",
+            "https://127.0.0.1:65536/local-secure-survival.html",
+            "https://127.0.0.1:0/local-secure-survival.html",
+            "https://localhost:30267/local-secure-survival.html",
+            "https://127.0.0.2:30267/local-secure-survival.html",
+            "https://127.0.0.1:30267/local-secure-survival.html?x=1",
+            "https://127.0.0.1:30267/local-secure-survival.html#",
+            "https://127.0.0.1:30267/local-survival-sandbox.html",
+            "https://127.0.0.1:30267/local-secure-profile.html",
+            "https://127.0.0.1:30267/local-profile-select.html",
+        ] {
+            assert_eq!(AdmittedSecureSurvival::admit(href), None, "{href}");
+        }
+        let href = "https://127.0.0.1:30267/local-secure-survival.html";
+        assert_eq!(AdmittedSecureProfile::admit(href), None);
+        assert_eq!(AdmittedSecureProfile::admit_selected(href, "owned-26-2"), None);
+    }
 
     #[test]
     fn only_numeric_explicit_nondefault_port_maps_to_fixed_wss_route() {
