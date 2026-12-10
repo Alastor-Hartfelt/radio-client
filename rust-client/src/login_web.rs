@@ -4006,11 +4006,46 @@ pub fn probe_eagler_local_secure_profile(event: Option<Event>) -> Result<Object,
     if USED_SECURE_PROFILE.with(|used| used.replace(true)) {
         return Err(JsValue::from_str("Secure local profile allows one Join per document"));
     }
+    start_admitted_secure_profile(profile)
+}
+
+/// Read a current owned selection only during its original trusted Join event.
+/// The exported function takes no host, path, username or credentials.
+#[wasm_bindgen]
+pub fn probe_eagler_local_profile_select(event: Option<Event>) -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Local profile selection requires its exact HTTPS loopback page and an owned choice");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    if Reflect::get(window.as_ref(), &JsValue::from_str("isSecureContext")).ok()
+        .and_then(|value| value.as_bool()) != Some(true) {
+        return Err(invalid());
+    }
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let document = window.document().ok_or_else(invalid)?;
+    if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document, event, "local-join")) {
+        return Err(JsValue::from_str("Local profile selection Join requires a trusted click"));
+    }
+    let choice = document.get_element_by_id("local-profile-choice")
+        .filter(|node| node.is_connected() && node.tag_name() == "SELECT" && !node.has_attribute("disabled"))
+        .ok_or_else(invalid)?;
+    let value = Reflect::get(choice.as_ref(), &JsValue::from_str("value"))
+        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
+    let profile = crate::secure_profile::AdmittedSecureProfile::admit_selected(&href, &value).ok_or_else(invalid)?;
+    if USED_SECURE_PROFILE.with(|used| used.replace(true)) {
+        return Err(JsValue::from_str("Local profile selection allows one Join per document"));
+    }
+    start_admitted_secure_profile(profile)
+}
+
+fn start_admitted_secure_profile(profile: crate::secure_profile::AdmittedSecureProfile) -> Result<Object, JsValue> {
     let output = Object::new();
-    let done = local_direct_live_impl(&profile.endpoint(), "RadioFixture",
+    let done = local_direct_live_impl(&profile.endpoint(), profile.username(),
         DirectFixtureOptions { secure_profile: Some(profile), jump_probe: true, ..Default::default() },
         None, Some(output.clone()))?;
-    if !Reflect::set(&output, &JsValue::from_str("done"), &done)? { return Err(invalid()); }
+    if !Reflect::set(&output, &JsValue::from_str("done"), &done)? {
+        return Err(JsValue::from_str("Could not mount the owned secure profile result"));
+    }
     Ok(output)
 }
 
