@@ -14,10 +14,21 @@ const instructions = new Map([
   ["retired", "The sandbox is no longer accepting mining input."],
 ]);
 
-function exactPage(href) {
-  const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/local-survival-sandbox\.html$/.exec(href);
-  return match !== null && Number(match[1]) <= 65535;
+function ownedExport(href) {
+  const local = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/local-survival-sandbox\.html$/.exec(href);
+  if (local && Number(local[1]) <= 65535 && Number(local[1]) !== 80) {
+    return "probe_eagler_local_survival_sandbox";
+  }
+  const secure = /^https:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/local-secure-survival\.html$/.exec(href);
+  if (globalThis.isSecureContext === true && secure && Number(secure[1]) <= 65535 && Number(secure[1]) !== 443) {
+    return "probe_eagler_local_secure_survival";
+  }
+  return null;
 }
+
+const initialHref = location.href;
+const exportName = ownedExport(initialHref);
+function exactPage() { return exportName !== null && location.href === initialHref; }
 
 function show(state, text) {
   status.dataset.state = state;
@@ -41,7 +52,7 @@ function clearSignals() {
   stage.textContent = "";
 }
 
-if (!exactPage(location.href)) {
+if (!exactPage()) {
   show("blocked", "Open the exact 127.0.0.1 page from the local test harness.");
 } else {
   let owner;
@@ -51,7 +62,7 @@ if (!exactPage(location.href)) {
   show("idle", "Preparing the local Survival sandbox controls.");
 
   leave.addEventListener("click", event => {
-    if (!event.isTrusted || !owner?.session || !owner.active || owner.leaving || !exactPage(location.href)) return;
+    if (!event.isTrusted || !owner?.session || !owner.active || owner.leaving || !exactPage()) return;
     try {
       if (owner.session.leave(event) !== true) return;
       owner.leaving = true;
@@ -65,7 +76,7 @@ if (!exactPage(location.href)) {
   });
 
   join.addEventListener("click", async event => {
-    if (!event.isTrusted || !bindings || used || !exactPage(location.href)) return;
+    if (!event.isTrusted || !bindings || used || !exactPage()) return;
     used = true;
     // Native checks the original enabled button while this Event is firing.
     status.dataset.canJoin = "false";
@@ -107,7 +118,7 @@ if (!exactPage(location.href)) {
     try {
       // Invoke native synchronously on the original trusted click, before
       // disabling its target or awaiting the session result.
-      const session = bindings.probe_eagler_local_survival_sandbox(event);
+      const session = bindings[exportName](event);
       allowJoin(false);
       if (typeof session?.done?.then !== "function" || typeof session?.leave !== "function") {
         throw new Error("Local Survival sandbox owner unavailable.");
@@ -134,7 +145,7 @@ if (!exactPage(location.href)) {
     try {
       const module = await import("./pkg/radio_rust_web.js");
       await module.default();
-      if (!exactPage(location.href) || typeof module.probe_eagler_local_survival_sandbox !== "function") {
+      if (!exactPage() || typeof module[exportName] !== "function") {
         throw new Error("Local Survival sandbox controls unavailable.");
       }
       bindings = module;
