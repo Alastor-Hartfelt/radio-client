@@ -40,6 +40,7 @@ use crate::{
     protocol::MAX_FRAME_BYTES,
     sandbox_cycle::{DocumentCycle, Ticket as SandboxTicket},
     sandbox_surface::{self, SandboxSurface},
+    survival_sandbox_surface::Surface as SurvivalSandbox,
     scene_revisions::{SceneLayer, SceneRevisions},
     terrain_cache::TerrainCache,
     terrain_view::ProjectionPolicy,
@@ -385,6 +386,7 @@ impl LiveProbe {
                 craft_lifetime_drawn_scene: None,
                 creative_roundtrip: None,
                 sandbox: None,
+                survival_sandbox: None,
                 mining_hand: None,
                 mining_attempt_interrupted: false,
                 mining_continuation: false,
@@ -437,6 +439,7 @@ impl Drop for ProbeAbort {
 
 struct Probe {
     sandbox_ticket: Option<SandboxTicket>,
+    survival_sandbox: bool,
     sandbox_clean_leave: bool,
     transport: Transport,
     test_spawn: bool,
@@ -473,6 +476,8 @@ impl Probe {
             if result.is_ok() && !self.sandbox_clean_leave {
                 Err(JsValue::from_str("Local Sandbox ended without an owned clean Leave"))
             } else { result }
+        } else if self.survival_sandbox && result.is_ok() && !self.sandbox_clean_leave {
+            Err(JsValue::from_str("Local Survival sandbox ended without an owned clean Leave"))
         } else { result };
         self.abort.take();
         // Unhook only this probe's socket and timer before retiring its UI.
@@ -496,6 +501,7 @@ impl Probe {
                 display.craft_lifetime_drawn_scene = None;
                 if let Some(scope) = display.creative_roundtrip.as_mut() { scope.retire(); }
                 if let Some(scope) = display.sandbox.as_mut() { scope.invalidate(); }
+                if let Some(scope) = display.survival_sandbox.as_mut() { scope.invalidate(); }
                 display.creative_break_open_ready = false;
                 display.creative_break_open_drawn = false;
                 if let Some(hurt) = display.hurt_flash.as_mut() {
@@ -550,7 +556,9 @@ impl Probe {
             Ok(()) => {
                 let _ = self.resolve.call1(
                     &JsValue::UNDEFINED,
-                    &JsValue::from_str(if self.live.as_ref().is_some_and(|live| live.terrain.borrow().sandbox.is_some()) {
+                    &JsValue::from_str(if self.survival_sandbox {
+                        "Direct local Survival sandbox left"
+                    } else if self.live.as_ref().is_some_and(|live| live.terrain.borrow().sandbox.is_some()) {
                         "Direct local sandbox left"
                     } else if self.direct_preview_leaving.is_some() {
                         DIRECT_PREVIEW_LEFT
@@ -662,21 +670,30 @@ impl Probe {
     }
 
     fn sandbox_active(&self) -> Result<Option<bool>, JsValue> {
-        if self.sandbox_ticket.is_none() { return Ok(None); }
+        if self.sandbox_ticket.is_none() && !self.survival_sandbox { return Ok(None); }
         let live = self.live.as_ref()
             .ok_or_else(|| JsValue::from_str("Missing Local Sandbox owner"))?;
         let mut world = live.terrain.borrow_mut();
-        let scope = world.sandbox.as_mut()
-            .ok_or_else(|| JsValue::from_str("Missing Local Sandbox deadline"))?;
-        if scope.closing() { return Ok(Some(false)); }
         let now = self.sandbox_now()
             .ok_or_else(|| JsValue::from_str("Missing Sandbox monotonic clock"))?;
-        scope.active_at(now).map(Some).map_err(|error| JsValue::from_str(error.message()))
+        let result = if let Some(scope) = world.survival_sandbox.as_mut() {
+            if scope.closing() { return Ok(Some(false)); }
+            scope.active_at(now)
+        } else {
+            let scope = world.sandbox.as_mut()
+                .ok_or_else(|| JsValue::from_str("Missing Local Sandbox deadline"))?;
+            if scope.closing() { return Ok(Some(false)); }
+            scope.active_at(now)
+        };
+        result.map(Some).map_err(|error| JsValue::from_str(error.message()))
     }
 
     fn sandbox_closing(&self) -> bool {
-        self.sandbox_ticket.is_some() && self.live.as_ref().is_some_and(|live|
-            live.terrain.borrow().sandbox.as_ref().is_some_and(SandboxSurface::closing))
+        (self.sandbox_ticket.is_some() || self.survival_sandbox) && self.live.as_ref().is_some_and(|live| {
+            let world = live.terrain.borrow();
+            world.sandbox.as_ref().is_some_and(SandboxSurface::closing)
+                || world.survival_sandbox.as_ref().is_some_and(SurvivalSandbox::closing)
+        })
     }
 
     fn tick_sandbox_timer(&mut self, owner: &Weak<RefCell<Self>>) {
@@ -687,9 +704,13 @@ impl Probe {
             let live = self.live.as_ref()
                 .ok_or_else(|| JsValue::from_str("Missing Local Sandbox owner"))?;
             let mut world = live.terrain.borrow_mut();
-            let scope = world.sandbox.as_mut()
-                .ok_or_else(|| JsValue::from_str("Missing Local Sandbox deadline"))?;
-            scope.remaining(now).map_err(|error| JsValue::from_str(error.message()))
+            let remaining = if let Some(scope) = world.survival_sandbox.as_mut() {
+                scope.remaining(now)
+            } else {
+                world.sandbox.as_mut().ok_or_else(|| JsValue::from_str("Missing Local Sandbox deadline"))?
+                    .remaining(now)
+            };
+            remaining.map_err(|error| JsValue::from_str(error.message()))
         })();
         let delay = match remaining {
             Ok(delay) => delay,
@@ -711,6 +732,37 @@ impl Probe {
             }
             Err(error) => self.settle(Err(error)),
         }
+    }
+
+    fn leave_survival_sandbox(&mut self, owner: &Weak<RefCell<Self>>, event: Event) -> bool {
+        if self.done || !self.survival_sandbox || self.socket.ready_state()!=WebSocket::OPEN
+            || !self.window.document().is_some_and(|document|
+                trusted_sandbox_button(&document,&event,"local-leave"))
+        { return false; }
+        if let Err(error) = self.sandbox_active() { self.settle(Err(error)); return false; }
+        {
+            let Some(live) = self.live.as_ref() else { return false; };
+            let mut world = live.terrain.borrow_mut();
+            let Some(scope) = world.survival_sandbox.as_mut().filter(|scope| !scope.closing()) else { return false; };
+            scope.begin_close();
+        }
+        self.engine.session_mut().retire_sandbox_survival();
+        let owner = owner.clone();
+        let check = Closure::once_into_js(move || {
+            if let Some(state) = owner.upgrade() {
+                state.borrow_mut().settle(Err(JsValue::from_str("Local Survival sandbox Leave not acknowledged")));
+            }
+        });
+        match self.window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            check.unchecked_ref(), DIRECT_CLOSE_GRACE_MS
+        ) {
+            Ok(timer) => {
+                if let Some(old) = self.timer.replace(timer) { self.window.clear_timeout_with_handle(old); }
+                if let Err(e) = self.socket.close_with_code(1000) { self.settle(Err(e)); }
+            }
+            Err(error) => self.settle(Err(error)),
+        }
+        true
     }
 
     fn leave_sandbox(&mut self, owner: &Weak<RefCell<Self>>, event: Event) -> bool {
@@ -971,11 +1023,12 @@ impl Probe {
                 || !(7.45..11.55).contains(&z)
             { return Ok(()); }
         }
-        if self.sandbox_ticket.is_some() {
+        if self.sandbox_ticket.is_some() || self.survival_sandbox {
             let ready = self.live.as_ref().is_some_and(|live| {
                 let world = live.terrain.borrow();
-                world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready()
-                    && world.connected && world.motion_anchor_ready && !world.bundle_open && world.correction.is_none())
+                (world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready())
+                    || world.survival_sandbox.as_ref().is_some_and(|scope| scope.motion_ready()))
+                    && world.connected && world.motion_anchor_ready && !world.bundle_open && world.correction.is_none()
             });
             if self.sandbox_active()? != Some(true) || !ready || !trusted_directional_attempt
                 || !on_ground || !sandbox_surface::canonical_ground_camera(camera)
@@ -1071,6 +1124,7 @@ impl Probe {
             if let Some(live) = self.live.as_ref() {
                 let mut world = live.terrain.borrow_mut();
                 if let Some(scope) = world.sandbox.as_mut() { scope.last_sent = Some(camera); }
+                if let Some(scope) = world.survival_sandbox.as_mut() { scope.last_sent = Some(camera); }
                 if let Some(scope) = world.creative_roundtrip.as_mut() {
                     if let (Some(view), Some((_,serial)), Some(trial)) =
                         (scope.view, scope.input(), scope.trial.as_mut())
@@ -1648,7 +1702,57 @@ impl Probe {
         Ok(true)
     }
 
+    fn send_survival_sandbox_mining(&mut self, hit: Hit, action: DigAction) -> Result<bool, JsValue> {
+        if self.done || self.sandbox_active()? != Some(true) || !matches!(self.transport,Transport::Direct)
+            || self.socket.ready_state() != WebSocket::OPEN || !self.engine.session().sandbox_survival_ready()
+        { return Ok(false); }
+        let Some(now) = self.sandbox_now() else { return Ok(false); };
+        let Some(live) = self.live.as_ref() else { return Ok(false); };
+        if !live.started || !live.renderer.as_ref().is_some_and(LiveFixtureHandle::is_active) {
+            return Ok(false);
+        }
+        let terrain = live.terrain.clone();
+        let (command,flush) = {
+            let mut world = terrain.borrow_mut();
+            if !world.connected || !world.motion_anchor_ready || world.bundle_open || world.correction.is_some() {
+                return Ok(false);
+            }
+            let Some(scope) = world.survival_sandbox.as_mut().filter(|scope| scope.motion_ready()) else {
+                return Ok(false);
+            };
+            let Some(command) = scope.take_command() else { return Ok(false); };
+            if command.hit != hit || command.stage != action
+                || !sandbox_surface::canonical_ground_camera(command.camera)
+            { scope.invalidate(); return Ok(false); }
+            (command,!scope.last_sent.is_some_and(|sent|sandbox_surface::same_camera(sent,command.camera)))
+        };
+        if flush {
+            let camera = command.camera;
+            let movement = Movement {
+                change: MovementChange::PositionRotation([
+                    f64::from(camera.position[0]), f64::from(camera.position[1]-EYE_HEIGHT),
+                    f64::from(camera.position[2]),
+                ],Rotation { yaw:camera.yaw.to_degrees()-180.0, pitch:-camera.pitch.to_degrees() }),
+                on_ground:true, horizontal_collision:false,
+            };
+            let bytes = self.engine.session_mut().encode_and_record_movement(movement)
+                .map_err(|_|JsValue::from_str("Local Survival sandbox drawn pose could not be sent"))?;
+            self.send_local_motion_frame(bytes)?;
+            if let Some(scope) = terrain.borrow_mut().survival_sandbox.as_mut() { scope.last_sent=Some(camera); }
+        }
+        let Some((sequence,bytes)) = self.engine.session_mut()
+            .encode_sandbox_survival(Self::block_action_hit(hit),action,true)
+            .map_err(|_|JsValue::from_str("Local Survival sandbox could not encode scoped hold action"))?
+        else { return Ok(false); };
+        if !terrain.borrow_mut().survival_sandbox.as_mut().is_some_and(|s|s.bind(action,sequence,now)) {
+            return Err(JsValue::from_str("Local Survival sandbox action authority expired"));
+        }
+        self.send_session_frames(&bytes)?;
+        Ok(true)
+    }
+
     fn send_mining(&mut self, hit: Hit, action: DigAction) -> Result<bool, JsValue> {
+        if self.survival_sandbox { return self.send_survival_sandbox_mining(hit,action); }
         if self.live.as_ref().is_some_and(|live| live.survival_stone_trial.is_some()) {
             return self.send_scoped_survival_stone(hit, action);
         }
@@ -1772,6 +1876,7 @@ impl Probe {
                 let mut world = live.terrain.borrow_mut();
                 let epoch = world.motion_epoch;
                 if let Some(scope) = world.sandbox.as_mut() { scope.mark_loaded(epoch); }
+                if let Some(scope) = world.survival_sandbox.as_mut() { scope.mark_loaded(epoch); }
             }
             if let Some(live) = self.live.as_ref().filter(|live|
                 live.survival_stone_trial.as_ref().is_some_and(|trial| trial.dirt)) {
@@ -2038,6 +2143,22 @@ impl Probe {
             }).flatten().take(4097).map(|b| ([b.x, b.y, b.z], b.state_id)).collect::<Vec<_>>();
             Some((now, session.sandbox_raw_plot().cloned(), session.sandbox_creative_ready(), replacement,
                 blocks, session.sandbox_creative_ack()))
+        });
+        let survival_native = live.terrain.borrow().survival_sandbox.as_ref().and_then(|_| {
+            let now = sandbox_time?;
+            let session = self.engine.session();
+            let invalid_world = session.play_entry().is_some_and(|entry|
+                entry.dimension != "minecraft:overworld");
+            let replacement = invalid_world || updates.iter().any(|change| match change {
+                SceneUpdate::Reset | SceneUpdate::Unload([0, 0]) => true,
+                SceneUpdate::Column(column, _) => column.column == [0, 0],
+                _ => false,
+            });
+            let blocks = updates.iter().filter_map(|u| match u {
+                SceneUpdate::Blocks(changes) => Some(changes), _ => None,
+            }).flatten().take(4097).map(|b| ([b.x,b.y,b.z],b.state_id)).collect::<Vec<_>>();
+            Some((now,session.sandbox_raw_plot().cloned(),session.sandbox_survival_ready(),replacement,
+                blocks,session.sandbox_survival_ack()))
         });
         let roundtrip_mutations = live.terrain.borrow().creative_roundtrip.as_ref().and_then(|scope| {
             scope.trial.as_ref()?;
@@ -2468,6 +2589,11 @@ impl Probe {
                 {
                     scope.commit_native_view(sandbox_view, raw, hand, replacement, &blocks, ack, now);
                 }
+                if let (Some(scope), Some((now,raw,hand,replacement,blocks,ack))) =
+                    (world.survival_sandbox.as_mut(),survival_native) {
+                    scope.native(sandbox_view,raw,hand,replacement,&blocks,ack,now);
+                    if scope.retire_optional() { self.engine.session_mut().retire_sandbox_survival(); }
+                }
             }
             if world.creative_roundtrip.is_some() {
                 let view = browser::creative_roundtrip_view(&world, revision);
@@ -2518,7 +2644,7 @@ impl Probe {
                 });
                 handle
             });
-            let mining = live.mining_probe.then(|| {
+            let mining = (live.mining_probe || self.survival_sandbox).then(|| {
                 let weak = probe.clone();
                 let hook: browser::MiningHook = Box::new(move |hit, action| {
                     let Some(probe) = weak.upgrade() else {
@@ -3773,8 +3899,34 @@ pub fn probe_eagler_local_sandbox(event: Option<Event>) -> Result<Object, JsValu
     start
 }
 
+thread_local! { static USED_SURVIVAL_SANDBOX: Cell<bool> = const { Cell::new(false) }; }
+
+#[wasm_bindgen]
+pub fn probe_eagler_local_survival_sandbox(event: Option<Event>) -> Result<Object, JsValue> {
+    let invalid = || JsValue::from_str("Local Survival sandbox requires its exact numeric loopback page");
+    let window = web_sys::window().ok_or_else(invalid)?;
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
+    let href = Reflect::get(&location, &JsValue::from_str("href"))
+        .ok().and_then(|v| v.as_string()).ok_or_else(invalid)?;
+    let url = crate::loopback_fixture::survival_sandbox_target_from_href(&href).ok_or_else(invalid)?;
+    let document = window.document().ok_or_else(invalid)?;
+    if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document,event,"local-join")) {
+        return Err(JsValue::from_str("Local Survival sandbox Join requires a trusted click"));
+    }
+    if USED_SURVIVAL_SANDBOX.with(|used| used.replace(true)) {
+        return Err(JsValue::from_str("Local Survival sandbox allows one Join per document"));
+    }
+    let output = Object::new();
+    let done = local_direct_live(&url,"RadioFixture",DirectFixtureOptions {
+        survival_sandbox_operator:Some(output.clone()), jump_probe:true, ..Default::default()
+    })?;
+    if !Reflect::set(&output,&JsValue::from_str("done"),&done)? { return Err(invalid()); }
+    Ok(output)
+}
+
 #[derive(Default)]
 struct DirectFixtureOptions {
+    survival_sandbox_operator: Option<Object>,
     sandbox_operator: Option<(Object, SandboxTicket)>,
     creative_roundtrip: bool,
     creative_trial: bool,
@@ -3857,6 +4009,14 @@ fn local_direct_live_impl(
             .map_err(|_| JsValue::from_str("could not arm fixture pickup"))?;
     }
     let local_preview_inventory = preview.is_some();
+    if options.survival_sandbox_operator.is_some() {
+        if options.sandbox_operator.is_some() || preview.is_some() || observation.is_some()
+            || options.gpu.is_some() || options.creative_roundtrip || options.creative_trial
+            || options.creative_place || options.survival_stone || options.survival_dirt
+            || options.mining_probe || options.craft_probe || options.door_probe || options.touch_probe
+        { return Err(JsValue::from_str("Local Survival sandbox cannot share fixture scopes")); }
+        session.session_mut().arm_sandbox_survival().map_err(|_|JsValue::from_str("Cannot arm the owned Survival sandbox"))?;
+    }
     if options.sandbox_operator.is_some() {
         if preview.is_some() || observation.is_some() || options.gpu.is_some()
             || options.creative_roundtrip || options.creative_trial || options.creative_place
@@ -3976,6 +4136,10 @@ fn local_direct_live_impl(
     }
     let socket = WebSocket::new(url)?;
     socket.set_binary_type(BinaryType::Arraybuffer);
+    if options.survival_sandbox_operator.is_some() {
+        let now = sandbox_clock(&window).ok_or_else(||JsValue::from_str("Missing sandbox clock"))?;
+        live.terrain.borrow_mut().survival_sandbox = Some(SurvivalSandbox::new(now));
+    }
     start_probe(
         socket,
         window,
@@ -3990,6 +4154,7 @@ fn local_direct_live_impl(
         preview,
         options.dirt_operator,
         options.sandbox_operator,
+        options.survival_sandbox_operator,
     )
 }
 
@@ -4061,6 +4226,7 @@ fn local_login_impl(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -4082,6 +4248,7 @@ fn start_probe(
     preview: Option<Object>,
     dirt_operator: Option<Object>,
     sandbox_operator: Option<(Object, SandboxTicket)>,
+    survival_operator: Option<Object>,
 ) -> Result<Promise, JsValue> {
     let mut initialized = Some((engine, transport, raw_initial, live));
     Ok(Promise::new(&mut move |resolve, reject| {
@@ -4102,7 +4269,7 @@ fn start_probe(
         let observation_minimum_ms = observation.as_ref().map(|(_, ms)| *ms);
         let creative_roundtrip = live.as_ref().is_some_and(|live| live.terrain.borrow().creative_roundtrip.is_some());
         let timeout_ms = observation_minimum_ms.map_or(
-            if sandbox_operator.is_some() { crate::sandbox_action::SETUP_MS as i32 }
+            if sandbox_operator.is_some() || survival_operator.is_some() { crate::sandbox_action::SETUP_MS as i32 }
             else if creative_roundtrip { 60_000 }
             else if dirt_lease.is_some() { dirt_lease::SETUP_MS }
             else if craft_lifetime.is_some() { craft_lifetime::INITIAL_MS }
@@ -4113,6 +4280,7 @@ fn start_probe(
             .then(DirectObservationProof::default);
         let probe = Rc::new(RefCell::new(Probe {
             sandbox_ticket: sandbox_operator.as_ref().map(|(_, ticket)| *ticket),
+            survival_sandbox: survival_operator.is_some(),
             sandbox_clean_leave: false,
             transport,
             test_spawn,
@@ -4195,6 +4363,17 @@ fn start_probe(
             }
         }
 
+        if let Some(output) = survival_operator.as_ref() {
+            let weak = Rc::downgrade(&probe);
+            let leave = Closure::<dyn FnMut(Event) -> bool>::new(move |event| {
+                weak.upgrade().is_some_and(|probe| probe.try_borrow_mut().is_ok_and(|mut state|
+                    state.leave_survival_sandbox(&weak,event)))
+            }).into_js_value();
+            if !matches!(Reflect::set(output, &JsValue::from_str("leave"), &leave), Ok(true)) {
+                probe.borrow_mut().settle(Err(JsValue::from_str("Could not mount Survival sandbox Leave")));
+                return;
+            }
+        }
         if let Some((output, _)) = sandbox_operator.as_ref() {
             let weak = Rc::downgrade(&probe);
             let leave = Closure::<dyn FnMut(Event) -> bool>::new(move |event| {
@@ -4258,6 +4437,22 @@ fn start_probe(
         let closed = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
             let mut state = state.borrow_mut();
             if state.done {
+                return;
+            }
+            if state.survival_sandbox {
+                let valid = state.sandbox_closing() && event.was_clean() && event.code()==1000
+                    && event.is_trusted()
+                    && event.current_target().is_some_and(|target| js_sys::Object::is(state.socket.as_ref(),target.as_ref()))
+                    && event.target().is_some_and(|target| js_sys::Object::is(state.socket.as_ref(),target.as_ref()));
+                let result = if valid {
+                    match &mut state.engine {
+                        Engine::Direct(direct) => direct.finish_play_input().map_err(|_|
+                            JsValue::from_str("Incomplete Local Survival sandbox stream")),
+                        _ => Err(JsValue::from_str("Missing Local Survival sandbox stream")),
+                    }
+                } else { Err(JsValue::from_str("Local Survival sandbox closed without requested Leave")) };
+                state.sandbox_clean_leave = valid && result.is_ok();
+                state.settle(result);
                 return;
             }
             if let Some(ticket) = state.sandbox_ticket {
@@ -4426,7 +4621,7 @@ fn start_probe(
             if current.done {
                 return;
             }
-            if current.sandbox_ticket.is_some() {
+            if current.sandbox_ticket.is_some() || current.survival_sandbox {
                 current.tick_sandbox_timer(&Rc::downgrade(&state));
                 return;
             }

@@ -38,6 +38,10 @@ pub(crate) fn sandbox_target_from_href(href: &str) -> Option<String> {
     fixed_page_target(href, "/local-sandbox.html", "/local-direct-sandbox")
 }
 
+pub(crate) fn survival_sandbox_target_from_href(href: &str) -> Option<String> {
+    fixed_page_target(href, "/local-survival-sandbox.html", "/local-direct-survival-sandbox")
+}
+
 pub(crate) fn door_target_from_href(href: &str) -> Option<String> {
     fixed_page_target(href, "/local-door.html", "/local-direct-door")
 }

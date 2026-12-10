@@ -859,12 +859,14 @@ struct SandboxGesture {
     start: [i32; 2],
     previous: [i32; 2],
     started_ms: f64,
+    serial: u64,
     draw: SandboxDraw,
 }
 
 #[derive(Default)]
 struct SandboxControls {
     keys: Input,
+    serial: u64,
     delta: [f64; 2],
     contact: Option<SandboxGesture>,
     click: Option<(FixtureAction, SandboxDraw)>,
@@ -896,9 +898,9 @@ fn cancel_sandbox_input(
     if let Some(id) = pointer.filter(|&id| canvas.has_pointer_capture(id)) {
         let _ = canvas.release_pointer_capture(id);
     }
-    if let Some(surface) = state.borrow_mut().sandbox.as_mut() {
-        surface.clear_click();
-    }
+    let mut world = state.borrow_mut();
+    if let Some(surface) = world.sandbox.as_mut() { surface.clear_click(); }
+    if let Some(surface) = world.survival_sandbox.as_mut() { surface.release_contact(); }
 }
 
 fn sandbox_event_ready(
@@ -915,7 +917,8 @@ fn sandbox_event_ready(
     world.connected && world.motion_anchor_ready && !world.bundle_open
         && world.correction.is_none() && world.motion_epoch == draw.epoch
         && world.scene_stamp == draw.scene
-        && world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready())
+        && (world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready())
+                    || world.survival_sandbox.as_ref().is_some_and(|scope| scope.motion_ready()))
 }
 
 fn attach_sandbox_controls(
@@ -926,6 +929,7 @@ fn attach_sandbox_controls(
     listeners: &mut Vec<EventListener>,
 ) -> Result<Rc<RefCell<SandboxControls>>, JsValue> {
     let input = Rc::new(RefCell::new(SandboxControls::default()));
+    let survival = state.borrow().survival_sandbox.is_some();
     for (name, pressed) in [("keydown", true), ("keyup", false)] {
         let (window, document, target, state, input) =
             (window.clone(), document.clone(), canvas.clone(), state.clone(), input.clone());
@@ -972,6 +976,7 @@ fn attach_sandbox_controls(
             if name == "pointerdown" {
                 if !plain || !time.is_finite()
                     || !matches!((event.button(), event.buttons()), (0, 1) | (1, 4) | (2, 2))
+                    || (survival && event.button() == 2)
                     || input.borrow().contact.is_some() || !arena()
                 {
                     cancel_sandbox_input(&target, &input, &state);
@@ -981,8 +986,10 @@ fn attach_sandbox_controls(
                 if let (Some(draw), Ok(())) = (draw, target.set_pointer_capture(id)) {
                     let mut control = input.borrow_mut();
                     control.click = None;
+                    let Some(serial) = control.serial.checked_add(1) else { return; };
+                    control.serial = serial;
                     control.contact = Some(SandboxGesture {
-                        id, button: event.button(), start: point, previous: point, started_ms: time, draw,
+                        id, button: event.button(), start: point, previous: point, started_ms: time, serial, draw,
                     });
                     event.prevent_default(); // In particular, suppress middle-button autoscroll.
                     event.stop_propagation();
@@ -1000,7 +1007,7 @@ fn attach_sandbox_controls(
                 || (if name == "pointermove" { event.buttons() != mask }
                     else { event.button() != contact.button || event.buttons() != 0 })
                 || (contact.button != 1 && (!near(contact.start)
-                    || !(0.0..=500.0).contains(&(time - contact.started_ms))))
+                    || !(0.0..=(if survival { 6_000.0 } else { 500.0 })).contains(&(time - contact.started_ms))))
             {
                 cancel_sandbox_input(&target, &input, &state);
                 return;
@@ -1023,7 +1030,7 @@ fn attach_sandbox_controls(
                 control.contact = None;
                 // Middle-button movement is view only. A click must remain on
                 // the exact last pose and scene seen when its press began.
-                if contact.button != 1 && control.keys.movement() == [0.0, 0.0]
+                if !survival && contact.button != 1 && control.keys.movement() == [0.0, 0.0]
                     && control.drawn.is_some_and(|draw| draw.matches(contact.draw))
                 {
                     let action = if contact.button == 0 { FixtureAction::Break } else { FixtureAction::Use };
@@ -1031,6 +1038,9 @@ fn attach_sandbox_controls(
                 }
                 drop(control);
                 let _ = target.release_pointer_capture(id);
+                if survival && contact.button == 0 {
+                    if let Some(surface) = state.borrow_mut().survival_sandbox.as_mut() { surface.release_contact(); }
+                }
             }
             event.prevent_default();
             event.stop_propagation();
@@ -1445,6 +1455,7 @@ pub(crate) struct LiveTerrain {
     pub(crate) craft_lifetime_drawn_scene: Option<(u64, SceneRevisions)>,
     pub(crate) creative_roundtrip: Option<creative_roundtrip::Surface>,
     pub(crate) sandbox: Option<crate::sandbox_surface::SandboxSurface>,
+    pub(crate) survival_sandbox: Option<crate::survival_sandbox_surface::Surface>,
 }
 
 #[path = "browser_roundtrip.rs"]
@@ -2000,7 +2011,8 @@ fn start(
     // and verified synthetic vertical collision. Legacy probes stay unchanged.
     let crouch_enabled = intent_enabled && jump_enabled;
     let mining_enabled = preview.as_ref().is_some_and(|p|
-        matches!(&p.source, TerrainPreview::Live { mining: Some(_), .. }));
+        matches!(&p.source, TerrainPreview::Live { mining: Some(_), state, .. }
+            if state.borrow().survival_sandbox.is_none()));
     let door_use_enabled = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { oak_door_use: true, .. }));
     let craft_table_enabled = preview.as_ref().is_some_and(|p|
@@ -2051,7 +2063,10 @@ fn start(
         _ => None,
     });
     let sandbox_state = preview.as_ref().and_then(|preview| match &preview.source {
-        TerrainPreview::Live { state, .. } if state.borrow().sandbox.is_some() => Some(state.clone()),
+        TerrainPreview::Live { state, .. } if {
+            let state = state.borrow();
+            state.sandbox.is_some() || state.survival_sandbox.is_some()
+        } => Some(state.clone()),
         _ => None,
     });
     if sandbox_state.is_some() && (live_owner.is_none() || !jump_enabled || roundtrip.is_some()
@@ -2415,7 +2430,8 @@ fn start(
             let world = state.borrow();
             sandbox_focused && world.connected && world.motion_anchor_ready && !world.bundle_open
                 && world.correction.is_none()
-                && world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready())
+                && (world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready())
+                    || world.survival_sandbox.as_ref().is_some_and(|scope| scope.motion_ready()))
         });
         if let Some((state,input)) = &sandbox {
             if !sandbox_motion_ready {
@@ -3208,12 +3224,15 @@ fn start(
             (sandbox_focused && renderer.count() > 0 && world.connected && world.motion_anchor_ready
                 && !world.bundle_open && world.correction.is_none() && applied_motion_epoch == world.motion_epoch
                 && applied_scene == Some(world.scene_stamp) && grounded == Some(true)
-                && world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready()))
+                && (world.sandbox.as_ref().is_some_and(|scope| scope.motion_ready())
+                    || world.survival_sandbox.as_ref().is_some_and(|scope| scope.motion_ready())))
                 .then_some(SandboxDraw { camera: view, epoch: world.motion_epoch, scene: world.scene_stamp })
         });
-        let sandbox_redraw = sandbox.as_ref().zip(sandbox_draw).is_some_and(|((_, input), draw)| {
+        let sandbox_redraw = sandbox.as_ref().zip(sandbox_draw).is_some_and(|((state, input), draw)| {
             let control = input.borrow();
             control.click.is_some() || control.drawn.is_none_or(|last| !last.matches(draw))
+                || (state.borrow().survival_sandbox.is_some()
+                    && control.contact.is_some_and(|held| held.button == 0))
         });
         if width > 0 && height > 0
             && (frame_index == 0 || moved || resized || refreshed || needed_door_draw.is_some()
@@ -3329,6 +3348,30 @@ fn start(
                         {
                             let mut control = input.borrow_mut();
                             control.drawn = Some(draw);
+                        }
+                        let is_survival = state.borrow().survival_sandbox.is_some();
+                        if is_survival {
+                            let pressed = input.borrow().contact.filter(|contact| contact.button == 0
+                                && canvas.has_pointer_capture(contact.id) && draw.matches(contact.draw));
+                            let send = {
+                                let mut world = state.borrow_mut();
+                                let held = pressed.and_then(|press| match aim_target(&world, draw.camera) {
+                                    Some(ActionTarget::Block(hit)) => Some((press.serial, hit)),
+                                    _ => None,
+                                });
+                                world.survival_sandbox.as_mut().and_then(|scope|
+                                    scope.note_frame(draw.camera, held, now))
+                            };
+                            if let (Some(command), Some(TerrainPreview::Live { mining: Some(mining), .. })) =
+                                (send, &mut terrain)
+                            {
+                                if !mining(command.hit, command.stage) {
+                                    if let Some(scope) = state.borrow_mut().survival_sandbox.as_mut() {
+                                        scope.invalidate();
+                                    }
+                                }
+                                if !frame_is_current(&frame_owner) { return; }
+                            }
                         }
                         let draft = input.borrow_mut().click.take();
                         let claimed = {
@@ -3505,6 +3548,20 @@ fn start(
             let drawn = input.borrow().drawn;
             let ready = drawn.is_some_and(|draw| sandbox_event_ready(&browser, &document, &canvas, state, draw));
             let world = state.borrow();
+            if let Some(surface) = world.survival_sandbox.as_ref() {
+                for (name, value) in [
+                    ("data-survival-sandbox-input-ready", bool_attr(ready)),
+                    ("data-survival-sandbox-state", surface.phase().label()),
+                ] {
+                    if canvas.get_attribute(name).as_deref() != Some(value) {
+                        let _ = canvas.set_attribute(name, value);
+                    }
+                }
+                let confirmed = surface.confirmed().to_string();
+                if canvas.get_attribute("data-survival-sandbox-confirmed").as_deref() != Some(&confirmed) {
+                    let _ = canvas.set_attribute("data-survival-sandbox-confirmed", &confirmed);
+                }
+            }
             if let Some(surface) = world.sandbox.as_ref() {
                 for (name, value) in [
                     ("data-sandbox-input-ready", bool_attr(ready)),
@@ -3594,6 +3651,9 @@ fn start(
             "data-sandbox-action-state",
             "data-sandbox-input-ready",
             "data-sandbox-confirmed",
+            "data-survival-sandbox-state",
+            "data-survival-sandbox-input-ready",
+            "data-survival-sandbox-confirmed",
         ] {
             let _ = mounted_canvas.remove_attribute(attr);
         }
