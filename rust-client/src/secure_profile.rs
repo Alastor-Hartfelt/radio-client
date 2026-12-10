@@ -19,6 +19,30 @@ impl AdmittedSecureProfile {
         (port != 443).then_some(Self { port })
     }
 
+    /// Admit only the compiled row selected on its distinct owned picker page.
+    /// The caller still checks secure context and owns the actual Join event.
+    pub(crate) fn admit_selected(href: &str, profile_id: &str) -> Option<Self> {
+        if profile_id != "owned-26-2" {
+            return None;
+        }
+        let port = href
+            .strip_prefix("https://127.0.0.1:")?
+            .strip_suffix("/local-profile-select.html")?;
+        if !(1..=5).contains(&port.len())
+            || port.starts_with('0')
+            || !port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let port = port.parse().ok()?;
+        (port != 443).then_some(Self { port })
+    }
+
+    /// Both owned surfaces use the same established disposable identity.
+    pub(crate) const fn username(self) -> &'static str {
+        "RadioFixture"
+    }
+
     pub(crate) fn endpoint(self) -> String {
         format!("wss://127.0.0.1:{}/local-direct-secure-profile", self.port)
     }
@@ -44,6 +68,72 @@ mod tests {
             let href = format!("https://127.0.0.1:{port}/local-secure-profile.html");
             assert_eq!(AdmittedSecureProfile::admit(&href).unwrap().endpoint(),
                 format!("wss://127.0.0.1:{port}/local-direct-secure-profile"));
+        }
+    }
+
+    #[test]
+    fn compiled_row_admits_only_the_owned_picker_and_derives_fixed_target_and_name() {
+        for port in [1, 444, 30269, 65535] {
+            let picker = format!("https://127.0.0.1:{port}/local-profile-select.html");
+            let original = format!("https://127.0.0.1:{port}/local-secure-profile.html");
+            let permit = AdmittedSecureProfile::admit_selected(&picker, "owned-26-2").unwrap();
+            assert_eq!(permit.username(), "RadioFixture");
+            assert_eq!(
+                permit.endpoint(),
+                format!("wss://127.0.0.1:{port}/local-direct-secure-profile")
+            );
+            assert_eq!(AdmittedSecureProfile::admit(&original), Some(permit));
+            assert_eq!(AdmittedSecureProfile::admit(&picker), None);
+            assert_eq!(
+                AdmittedSecureProfile::admit_selected(&original, "owned-26-2"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn selector_rejects_unknown_alias_and_address_input_even_on_the_exact_page() {
+        let href = "https://127.0.0.1:8443/local-profile-select.html";
+        for profile_id in [
+            "",
+            "unknown",
+            "Owned-26-2",
+            "owned-26-2 ",
+            "owned-26-2\0",
+            "owned-26-2?x=1",
+            "owned%2D26%2D2",
+            "RadioFixture",
+            "wss://127.0.0.1:8443/local-direct-secure-profile",
+        ] {
+            assert_eq!(AdmittedSecureProfile::admit_selected(href, profile_id), None);
+        }
+    }
+
+    #[test]
+    fn selector_rejects_noncanonical_document_and_does_not_normalize_it() {
+        for href in [
+            "http://127.0.0.1:8443/local-profile-select.html",
+            "wss://127.0.0.1:8443/local-profile-select.html",
+            "https://localhost:8443/local-profile-select.html",
+            "https://127.1:8443/local-profile-select.html",
+            "https://user@127.0.0.1:8443/local-profile-select.html",
+            "https://127.0.0.1/local-profile-select.html",
+            "https://127.0.0.1:0/local-profile-select.html",
+            "https://127.0.0.1:443/local-profile-select.html",
+            "https://127.0.0.1:08443/local-profile-select.html",
+            "https://127.0.0.1:65536/local-profile-select.html",
+            "https://127.0.0.1:８４４３/local-profile-select.html",
+            "https://127.0.0.1:+8443/local-profile-select.html",
+            "https://127.0.0.1:8443/local-profile-select.html?profile=owned-26-2",
+            "https://127.0.0.1:8443/local-profile-select.html#owned-26-2",
+            "https://127.0.0.1:8443/local-profile-select.html/",
+            "https://127.0.0.1:8443/local-direct-secure-profile",
+        ] {
+            assert_eq!(
+                AdmittedSecureProfile::admit_selected(href, "owned-26-2"),
+                None,
+                "{href}"
+            );
         }
     }
 
