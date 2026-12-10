@@ -13,3 +13,4 @@ cp local-preview.html local-preview.js site/
 cp local-creative-roundtrip.html local-creative-roundtrip.css local-creative-roundtrip.js site/
 cp local-survival-dirt.html local-survival-dirt.js site/
 cp local-sandbox.html local-sandbox.js site/
+cp local-survival-sandbox.html local-survival-sandbox.js site/

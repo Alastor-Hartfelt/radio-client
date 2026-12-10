@@ -1,0 +1,221 @@
+// Disposable loopback-only Survival Sandbox operator adapter. Not deployed or in the normal Preview route.
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { pathToFileURL } from 'node:url';
+import WebSocket, { WebSocketServer } from 'ws';
+
+const HOST = '127.0.0.1';
+const PAGE = '/local-survival-sandbox.html';
+const ROUTE = '/local-direct-survival-sandbox';
+const FRAME_LIMIT = (2 ** 21) - 1;
+const BYTE_LIMIT = 32 * 1024 * 1024;
+const QUEUE_LIMIT = 2 * 1024 * 1024;
+const MAX_MESSAGES = 8192;
+const OPEN_TIMEOUT_MS = 3000;
+const SESSION_TIMEOUT_MS = 350_000; // Absolute relay backstop; Wasm owns 15s setup and 340s total.
+const CLOSE_GRACE_MS = 500;
+const MAX_SESSIONS = 1;
+const ASSETS = new Map([
+  [PAGE, ['text/html; charset=utf-8', 128 * 1024]],
+  ['/local-creative-roundtrip.css', ['text/css; charset=utf-8', 128 * 1024]],
+  ['/local-survival-sandbox.js', ['text/javascript; charset=utf-8', 1024 * 1024]],
+  ['/pkg/radio_rust_web.js', ['text/javascript; charset=utf-8', 1024 * 1024]],
+  ['/pkg/radio_rust_web_bg.wasm', ['application/wasm', 16 * 1024 * 1024]],
+]);
+
+function parse(args) {
+  if (args.length !== 1 || args[0] !== "--authorize-disposable-survival-sandbox") {
+    throw new Error("Pass --authorize-disposable-survival-sandbox.");
+  }
+}
+const PROXY_PORT = 30267;
+async function loadAssets() {
+  const assets = new Map();
+  for (const [path, [type, limit]] of ASSETS) {
+    const handle = await open(new URL('../site' + path, import.meta.url), constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size < 1 || stat.size > limit) throw new Error('Invalid packaged asset.');
+      const bytes = Buffer.alloc(stat.size + 1);
+      let length = 0;
+      while (length < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, length, bytes.length - length, length);
+        if (bytesRead === 0) break;
+        length += bytesRead;
+      }
+      if (length !== stat.size) throw new Error('Packaged asset changed during setup.');
+      assets.set(path, [type, bytes.subarray(0, length)]);
+    } finally { await handle.close(); }
+  }
+  return assets;
+}
+
+function bindSession(browser, onRetired) {
+  const proxy = new WebSocket(`ws://${HOST}:${PROXY_PORT}/`, {
+    followRedirects: false,
+    handshakeTimeout: OPEN_TIMEOUT_MS,
+    maxPayload: FRAME_LIMIT,
+    perMessageDeflate: false,
+  });
+  let total = 0, messages = 0;
+  let ending = false, retired = false;
+  let browserClosed = false, proxyClosed = false;
+  let preOpen = [], preOpenBytes = 0;
+  let closeTimer;
+  const deadline = setTimeout(() => finish(1011, 1001), SESSION_TIMEOUT_MS);
+  function retire() {
+    if (retired || !browserClosed || !proxyClosed) return;
+    retired = true;
+    clearTimeout(closeTimer);
+    onRetired();
+  }
+  function closeEndpoint(endpoint, code) {
+    if (endpoint.readyState === WebSocket.OPEN) endpoint.close(code);
+    else if (endpoint.readyState === WebSocket.CONNECTING) endpoint.terminate();
+  }
+  function finish(browserCode, proxyCode) {
+    if (ending) return;
+    ending = true;
+    clearTimeout(deadline);
+    preOpen = [];
+    preOpenBytes = 0;
+    closeTimer = setTimeout(() => {
+      if (!browserClosed && browser.readyState !== WebSocket.CLOSED) browser.terminate();
+      if (!proxyClosed && proxy.readyState !== WebSocket.CLOSED) proxy.terminate();
+      retire();
+    }, CLOSE_GRACE_MS);
+    closeEndpoint(browser, browserCode);
+    closeEndpoint(proxy, proxyCode);
+  }
+  function forward(target, bytes) {
+    if (target.readyState !== WebSocket.OPEN || target.bufferedAmount + bytes.length > QUEUE_LIMIT) {
+      finish(1011, 1001);
+      return;
+    }
+    target.send(bytes, { binary: true }, error => {
+      if (error) finish(1011, 1001);
+    });
+  }
+  function message(target, bytes, binary) {
+    if (ending) return;
+    if (!binary || !Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > FRAME_LIMIT
+        || ++messages > MAX_MESSAGES || (total += bytes.length) > BYTE_LIMIT) {
+      finish(1011, 1001);
+      return;
+    }
+    if (target === proxy && proxy.readyState === WebSocket.CONNECTING) {
+      if (preOpen.length >= 8 || preOpenBytes + bytes.length > 64 * 1024) {
+        finish(1011, 1001);
+        return;
+      }
+      preOpen.push(bytes);
+      preOpenBytes += bytes.length;
+    } else {
+      forward(target, bytes);
+    }
+  }
+  browser.on('message', (bytes, binary) => message(proxy, bytes, binary));
+  proxy.on('message', (bytes, binary) => message(browser, bytes, binary));
+  proxy.on('open', () => {
+    if (ending) return;
+    const queued = preOpen;
+    preOpen = [];
+    preOpenBytes = 0;
+    for (const bytes of queued) {
+      if (ending) break;
+      forward(proxy, bytes);
+    }
+  });
+  for (const end of [browser, proxy]) {
+    end.on('error', () => finish(1011, 1001));
+  }
+  browser.addEventListener('close', event => {
+    browserClosed = true;
+    if (!ending && event.code === 1000 && event.wasClean && proxy.readyState === WebSocket.OPEN) {
+      // This proves only a browser-to-adapter close. Never report any
+      // upstream reason or transform its close into browser success.
+      finish(1001, 1000);
+    } else if (!ending) {
+      finish(1011, 1001);
+    }
+    retire();
+  });
+  proxy.on('close', () => {
+    proxyClosed = true;
+    if (!ending) finish(1011, 1001);
+    retire();
+  });
+  return () => finish(1001, 1001);
+}
+
+async function serve(args) {
+  parse(args);
+  const assets = await loadAssets();
+  const relay = new WebSocketServer({ noServer: true, maxPayload: FRAME_LIMIT, perMessageDeflate: false });
+  let host, origin, active, count = 0, shuttingDown = false;
+  const admissible = req => !!host && req.socket.remoteAddress === HOST && req.headers.host === host
+    && req.headers.authorization === undefined && req.headers['proxy-authorization'] === undefined
+    && req.headers.cookie === undefined;
+  const app = createServer({ headersTimeout: 4000, requestTimeout: 4000, maxHeaderSize: 4096 }, (req, res) => {
+    const constantHeaders = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+    const originMatches = req.headers.origin === undefined || req.headers.origin === origin;
+    if (!admissible(req) || !originMatches || req.method !== 'GET') {
+      res.writeHead(403, { ...constantHeaders, Connection: 'close' }).end();
+      return;
+    }
+    const asset = assets.get(req.url);
+    if (!asset) {
+      res.writeHead(404, constantHeaders).end();
+      return;
+    }
+    const csp = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src ${origin}/pkg/radio_rust_web_bg.wasm ws://${host}${ROUTE}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+    res.writeHead(200, { ...constantHeaders, 'Content-Type': asset[0], 'Content-Security-Policy': csp }).end(asset[1]);
+  });
+  app.maxConnections = 16;
+  app.on('connect', (_req, socket) => socket.destroy());
+  app.on('clientError', (_error, socket) => socket.destroy());
+  app.on('upgrade', (req, socket, head) => {
+    if (shuttingDown || active || count >= MAX_SESSIONS || !admissible(req)
+        || req.method !== 'GET' || req.url !== ROUTE || req.headers.origin !== origin
+        || req.headers['sec-websocket-protocol'] !== undefined) {
+      socket.destroy();
+      return;
+    }
+    relay.handleUpgrade(req, socket, head, downstream => {
+      ++count;
+      try {
+        active = bindSession(downstream, () => { active = null; });
+      } catch {
+        downstream.on('error', () => {});
+        downstream.close(1011);
+      }
+    });
+  });
+  await new Promise((resolve, reject) => { app.once('error', reject); app.listen(0, HOST, resolve); });
+  const pagePort = app.address().port;
+  if (pagePort === PROXY_PORT) {
+    app.close();
+    throw new Error('Survival Sandbox page and proxy must use separate ports.');
+  }
+  host = `${HOST}:${pagePort}`;
+  origin = `http://${host}`;
+  const stop = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    active?.();
+    relay.close();
+    app.close();
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  console.log(origin + PAGE);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  serve(process.argv.slice(2)).catch(error => {
+    const known = ['Pass --authorize-disposable-survival-sandbox.', 'Survival Sandbox page and proxy must use separate ports.'];
+    console.error(known.includes(error?.message) ? error.message : 'Could not start the disposable Local Survival Sandbox.');
+    process.exitCode = 1;
+  });
+}
