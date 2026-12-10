@@ -4,7 +4,11 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
-import {readFile} from 'node:fs/promises';
+import {createServer as createTlsServer} from 'node:https';
+import {execFileSync} from 'node:child_process';
+import {createHash,X509Certificate} from 'node:crypto';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import {createRequire} from 'node:module';
 import {setTimeout as delay} from 'node:timers/promises';
 import {resolve} from 'node:path';
@@ -16,9 +20,26 @@ const {WebSocketServer}=require('ws');
 const {chromium}=require('playwright');
 const {PNG}=require('pngjs');
 const {createDirectInteractivePeer}=await import(pathToFileURL(resolve(root,'tests/direct-interactive-peer.mjs')));
-const mode=process.argv[2]??'--hold';
-assert.ok(process.argv.length<=3&&['--hold','--early-release'].includes(mode));
-const host='127.0.0.1', pagePath='/local-survival-sandbox.html', route='/local-direct-survival-sandbox';
+const tls=process.argv.includes('--tls');
+const modes=process.argv.slice(2).filter(arg=>arg!=='--tls');
+const mode=modes[0]??'--hold';
+assert.ok(process.argv.length<=4&&modes.length<=1&&['--hold','--early-release'].includes(mode));
+const host='127.0.0.1';
+const pagePath=tls?'/local-secure-survival.html':'/local-survival-sandbox.html';
+const route=tls?'/local-direct-secure-survival':'/local-direct-survival-sandbox';
+let pin, tlsConfig;
+if(tls){
+  const dir=await mkdtemp(resolve(tmpdir(),'radio-survival-'));
+  try{
+    execFileSync('openssl',['req','-new','-newkey','rsa:2048','-x509','-sha256','-days','1',
+      '-noenc','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1',
+      '-addext','basicConstraints=critical,CA:FALSE','-keyout',resolve(dir,'key.pem'),
+      '-out',resolve(dir,'cert.pem')],{stdio:'ignore'});
+    tlsConfig={key:await readFile(resolve(dir,'key.pem')),cert:await readFile(resolve(dir,'cert.pem')),minVersion:'TLSv1.3'};
+    pin=createHash('sha256').update(new X509Certificate(tlsConfig.cert).publicKey.export({format:'der',type:'spki'})).digest('base64');
+  }finally{await rm(dir,{recursive:true});}
+}
+const wsHref=href=>href.replace(/^http/,'ws');
 const quiet=Buffer.from('RadioFixture'), ordinary=Buffer.from('Radio');
 const at=(x,y,z)=>{const p=Buffer.alloc(8);p.writeBigUInt64BE(BigInt(x)<<38n|BigInt(z)<<12n|BigInt(y));return p;};
 const A=at(8,1,8), B=at(10,1,8);
@@ -48,21 +69,22 @@ let stroke=null;
 let loaded=0;
 const last=()=>samples.at(-1);
 const relay=new WebSocketServer({noServer:true,maxPayload:4096,perMessageDeflate:false});
-const server=createServer(async(req,res)=>{
+const serveAsset=async(req,res)=>{
   if(req.socket.remoteAddress!==host||req.method!=='GET'||req.headers.host!==new URL(origin).host)
     return res.writeHead(403).end();
   if(!assets.has(req.url))return res.writeHead(404).end();
-  const connect=origin.replace('http:','ws:')+(req.url==='/local-preview.html'?'/local-direct-preview':route);
+  const connect=wsHref(origin)+(req.url==='/local-preview.html'?'/local-direct-preview':route);
   const styles=req.url==='/local-preview.html'?"'unsafe-inline'":"'self'";
   const csp=`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src ${styles}; connect-src ${origin}/pkg/radio_rust_web_bg.wasm ${connect}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   try{
     const bytes=await readFile(resolve(root,'site'+req.url));
     res.writeHead(200,{'content-type':assets.get(req.url),'content-security-policy':csp}).end(bytes);
   }catch{res.writeHead(404).end();}
-});
+};
+const server=tls?createTlsServer(tlsConfig,serveAsset):createServer(serveAsset);
 server.on('upgrade',(req,connection,head)=>{
   if(req.url!==route||req.headers.origin!==origin||req.socket.remoteAddress!==host||
-     req.headers.cookie!==undefined||req.headers.authorization!==undefined||++connections!==1){
+     req.headers.cookie!==undefined||req.headers.authorization!==undefined||(tls&&req.socket.getProtocol()!=='TLSv1.3')||++connections!==1){
     fault='out-of-scope socket';connection.destroy();return;
   }
   relay.handleUpgrade(req,connection,head,socket=>{
@@ -146,9 +168,10 @@ const watchdog=setTimeout(()=>{console.error('Sandbox Chromium witness timed out
 
 try{
   server.listen(0,host);await once(server,'listening');
-  origin=`http://${host}:${server.address().port}`;
+  origin=`${tls?'https':'http'}://${host}:${server.address().port}`;
   browser=await chromium.launch({timeout:6500,args:[
     '--disable-background-networking','--disable-component-update','--disable-quic','--disable-sync',
+    ...(tls?['--ignore-certificate-errors-spki-list='+pin]:[]),
     `--proxy-server=${origin}`,'--proxy-bypass-list=<-loopback>;127.0.0.1',
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
     '--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist',
@@ -165,12 +188,15 @@ try{
   const seenSockets=[];
   page.on('websocket',ws=>seenSockets.push(ws.url()));
   await page.goto(origin+'/local-preview.html');
-  const boundary=await page.evaluate(async()=>{
+  const boundary=await page.evaluate(async secure=>{
     const pkg=await import('/pkg/radio_rust_web.js');await pkg.default();
-    try{pkg.probe_eagler_local_survival_sandbox(new MouseEvent('click'));return 'unexpected admission';}
+    try{
+      const start=secure?pkg.probe_eagler_local_secure_survival:pkg.probe_eagler_local_survival_sandbox;
+      start(new MouseEvent('click'));return 'unexpected admission';
+    }
     catch(error){return String(error);}
-  });
-  assert.match(boundary,/exact numeric loopback page/);
+  },tls);
+  assert.match(boundary,tls?/exact HTTPS loopback page/:/exact numeric loopback page/);
   assert.equal(connections,0);
 
   await page.goto(origin+pagePath);
@@ -306,7 +332,7 @@ try{
     assert.equal(ackElapsed.length,2);
   }else assert.deepEqual(writes,['start1','swing']);
   peer.keepAlive();await until(()=>peer.keepAliveReplies===2,'fresh signed heartbeat after scoped operation');
-  assert.deepEqual(seenSockets,[origin.replace('http:','ws:')+route]);
+  assert.deepEqual(seenSockets,[wsHref(origin)+route]);
   await leave.dispatchEvent('click');await delay(100);
   assert.equal(closedCode,undefined);assert.equal(await status.getAttribute('data-state'),'active');
   await leave.click();
