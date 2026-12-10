@@ -5,6 +5,9 @@ import {test} from 'node:test';
 import {chromium} from 'playwright';
 
 const surfaces = [
+  {page:'/local-secure-craft-storage.html',script:'/local-secure-craft-storage.js',style:'/local-secure-craft.css',
+    exported:'probe_eagler_local_secure_craft_storage',
+    error:'Secure crafting storage requires its exact HTTPS loopback page'},
   {page:'/local-secure-craft.html',script:'/local-secure-craft.js',style:'/local-secure-craft.css',
     exported:'probe_eagler_local_secure_craft',
     error:'Secure crafting requires its exact HTTPS loopback page'},
