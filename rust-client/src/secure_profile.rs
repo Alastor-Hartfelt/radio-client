@@ -115,6 +115,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn secure_craft_capability_is_not_interchangeable() {
+        let href = "https://127.0.0.1:30290/local-secure-craft.html";
+        let craft = AdmittedSecureCraft::admit(href).unwrap();
+        assert_eq!(craft.endpoint(), "wss://127.0.0.1:30290/local-direct-secure-craft");
+        assert_eq!(craft.username(), "Radio");
+        assert_eq!(AdmittedSecureProfile::admit(href), None);
+        assert_eq!(AdmittedSecureProfile::admit_selected(href, "owned-26-2"), None);
+        assert_eq!(AdmittedSecureSurvival::admit(href), None);
+        assert_eq!(AdmittedSecureCreative::admit(href), None);
+        for bad_href in [
+            "http://127.0.0.1:30290/local-secure-craft.html",
+            "https://example.test:30290/local-secure-craft.html",
+            "https://127.0.0.1:443/local-secure-craft.html",
+            "https://127.0.0.1:030290/local-secure-craft.html",
+            "https://127.0.0.1:30290/local-secure-craft.html?scope=other",
+            "https://127.0.0.1:30290/local-secure-craft.html#other",
+            "https://127.0.0.1:30290/local-craft.html",
+            "https://127.0.0.1:30290/local-secure-profile.html",
+            "https://127.0.0.1:30290/local-secure-survival.html",
+            "https://127.0.0.1:30290/local-secure-sandbox.html",
+            "https://127.0.0.1:30290/local-profile-select.html",
+        ] {
+            assert!(AdmittedSecureCraft::admit(bad_href).is_none(), "{bad_href}");
+        }
+    }
+
+
+    #[test]
     fn separate_secure_creative_scope_cannot_admit_other_exact_pages() {
         let good = "https://127.0.0.1:30290/local-secure-sandbox.html";
         let permit = AdmittedSecureCreative::admit(good).unwrap();
