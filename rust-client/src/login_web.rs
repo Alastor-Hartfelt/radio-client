@@ -384,6 +384,8 @@ impl LiveProbe {
                 creative_break_open_ready: false,
                 creative_break_open_drawn: false,
                 readonly_observer_drawn_at: None,
+                secure_profile_view: false,
+                secure_profile_epoch: None,
                 craft_lifetime_drawn_scene: None,
                 creative_roundtrip: None,
                 sandbox: None,
@@ -838,6 +840,9 @@ impl Probe {
     fn set_secure_ready(&mut self, epoch: Option<u64>) {
         if !self.secure_profile || self.secure_ready_epoch == epoch { return; }
         self.secure_ready_epoch = epoch;
+        if let Some(live) = &self.live {
+            live.terrain.borrow_mut().secure_profile_epoch = epoch;
+        }
         if let Some(canvas) = self.window.document().and_then(|doc| doc.get_element_by_id("game")) {
             if epoch.is_some() {
                 let _ = canvas.set_attribute("data-secure-profile-ready", "true");
@@ -4211,6 +4216,7 @@ fn local_direct_live_impl(
     live.terrain.borrow_mut().pickup_probe = options.pickup_probe;
     // This admission belongs only to the distinct read-only Direct routes.
     live.scoped_entity_motion = observation.is_some() || preview.is_some();
+    live.terrain.borrow_mut().secure_profile_view = secure_profile;
     if live.entity_visual_probe || live.scoped_entity_motion {
         live.terrain.borrow_mut().visual_entities = Some(EntityVisual::default());
     }

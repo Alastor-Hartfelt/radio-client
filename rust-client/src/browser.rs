@@ -1373,6 +1373,7 @@ fn retire_fixture(owner: &Rc<()>) {
     if let Some(diagnostics) = fixture.preview_jump_diagnostics {
         retire_scoped_preview_jump(&fixture.canvas, &fixture.controls, diagnostics);
     }
+    let _ = fixture.canvas.remove_attribute("data-secure-profile-chunk");
     let controls = std::mem::take(&mut *fixture.controls.borrow_mut());
     let _ = fixture
         .canvas
@@ -1452,6 +1453,8 @@ pub(crate) struct LiveTerrain {
     pub creative_break_open_ready: bool,
     pub creative_break_open_drawn: bool,
     pub(crate) readonly_observer_drawn_at: Option<(u64, f64)>,
+    pub(crate) secure_profile_view: bool,
+    pub(crate) secure_profile_epoch: Option<u64>,
     pub(crate) craft_lifetime_drawn_scene: Option<(u64, SceneRevisions)>,
     pub(crate) creative_roundtrip: Option<creative_roundtrip::Surface>,
     pub(crate) sandbox: Option<crate::sandbox_surface::SandboxSurface>,
@@ -2274,6 +2277,8 @@ fn start(
     let mut last_diagnostic_entity_count = None;
     let mut last_diagnostic_vertex_count = None;
     let mut last_diagnostic_collision = None;
+    let mut secure_drawn_column = None;
+    let mut last_secure_column = None;
     let mounted_canvas = canvas.clone();
     let fixture = live_owner.as_ref().map(|_| FixtureResources {
         system_chat: None,
@@ -3318,6 +3323,18 @@ fn start(
                     live.craft_lifetime_drawn_scene = Some((epoch, stamp));
                 }
             }
+            if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+                let world = state.borrow();
+                secure_drawn_column = if world.secure_profile_view && world.connected
+                    && world.motion_anchor_ready && !world.bundle_open && world.correction.is_none()
+                    && applied_motion_epoch == world.motion_epoch && applied_scene == Some(world.scene_stamp)
+                    && !document.hidden() && renderer.count() > 0
+                {
+                    crate::secure_profile::view_column(camera.position)
+                        .filter(|column| world.cache.column(*column).is_some())
+                        .map(|column| (world.motion_epoch, world.scene_stamp, column))
+                } else { None };
+            }
             if presence.is_some() {
                 if let Some(TerrainPreview::Live { state, .. }) = &terrain {
                     let world = state.borrow();
@@ -3510,6 +3527,27 @@ fn start(
                 }
                 publish_changed(&canvas, "data-survival-dirt-stage", &mut last_survival_dirt_stage,
                     world.survival_dirt_stage, |stage| stage.map_or("", Stage::label).to_owned());
+            }
+        }
+        if let Some(TerrainPreview::Live { state, .. }) = &terrain {
+            let world = state.borrow();
+            if world.secure_profile_view {
+                let column = secure_drawn_column.filter(|(epoch, stamp, _)| {
+                    width > 0 && height > 0 && !document.hidden() && world.connected
+                        && !world.bundle_open && world.correction.is_none() && world.motion_anchor_ready
+                        && world.secure_profile_epoch == Some(*epoch)
+                        && world.motion_epoch == *epoch && world.scene_stamp == *stamp
+                        && world.preview_loaded_epoch == Some(*epoch)
+                }).map(|(_, _, column)| column);
+                // Avoid allocating strings or mutating the DOM on each RAF.
+                if column != last_secure_column {
+                    last_secure_column = column;
+                    if let Some([x, z]) = column {
+                        let _ = canvas.set_attribute("data-secure-profile-chunk", &format!("{x},{z}"));
+                    } else {
+                        let _ = canvas.remove_attribute("data-secure-profile-chunk");
+                    }
+                }
             }
         }
         if dimension_panel.is_some() || vitals_panel.is_some() {
