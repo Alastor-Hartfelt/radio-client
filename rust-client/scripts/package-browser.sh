@@ -8,6 +8,7 @@ wasm-bindgen --target web --out-dir site/pkg target/wasm32-unknown-unknown/relea
 cp index.html webgpu.js site/
 cp local-play.html local-play.js site/
 cp local-craft.html local-craft.js site/
+cp local-secure-craft.html local-secure-craft.css local-secure-craft.js site/
 cp local-door.html local-door.js site/
 cp local-preview.html local-preview.js site/
 cp local-creative-roundtrip.html local-creative-roundtrip.css local-creative-roundtrip.js site/
