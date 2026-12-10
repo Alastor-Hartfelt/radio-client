@@ -1238,3 +1238,25 @@ public trust or authentication, arbitrary server selection, devices,
 production hosting, or release readiness. Chromium also checks that the
 packaged page and its raw Wasm binding cannot open an HTTP loopback socket,
 even though Chromium treats that origin as potentially trustworthy.
+
+### Grounded secure traversal across two native columns
+
+A second owned HTTPS/WSS run loaded two adjacent, independently decoded
+stock-height columns in one native 26.2 session. The first floor was Stone
+(raw state 1); the second was Red Sandstone (raw state 13247) with a wall.
+Both were resident before movement. The browser's renderer and chunk
+label followed trusted grounded W to the second region and fresh S back
+to the first, showing `0,0 → 0,1 → 0,0`. The near-screen WebGL2 crop
+showed Stone, then Red Sandstone, then Stone coming back into view.
+
+The native witness independently accepted the forward crossing, solid
+wall collision, and return. Three signed replies were seen in the
+browser, with stock handler readback matched before and after the
+traversal. The witness checked all 196,608 cells and all 46 slots plus
+cursor; no optional gameplay writes occurred. Stock forget notifications
+outside the two resident columns did not evict either. Trusted browser
+Leave confirmed local 1000, and the native witness verified actor eviction.
+
+This test proves movement between existing resident columns, not lazy
+initial streaming, arbitrary world sizes, general player interactions,
+public TLS trust or normal upstream close.

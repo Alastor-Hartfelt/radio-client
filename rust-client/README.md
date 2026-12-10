@@ -404,3 +404,9 @@ The [owned secure local profile](docs/real-server-validation.md#owned-read-only-
 verified a read-only world through HTTPS and same-origin WSS, with native
 grounded travel and stock keepalives. It is restricted to the disposable
 loopback fixture: no public server picker, account login, or deployment.
+
+A [separate static demo artifact](docs/static-preview.md) contains only the
+generated terrain entry point and its three runtime assets. It excludes
+the local multiplayer/operator pages and runs without a socket. The
+private secure profile now also verifies an out-and-back traversal across
+two resident native chunks; it is not part of that public-shaped demo.
