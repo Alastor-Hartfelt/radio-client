@@ -2617,6 +2617,24 @@ fn start(
         if secure_preview_touch {
             if let Some(input) = &touch_input { input.set_secure_ready(look_ready); }
         }
+        if secure_craft_touch {
+            let visible = document.get_element_by_id("fixture-touch-use-table").is_some_and(|button| {
+                let bounds = button.get_bounding_client_rect();
+                let width = browser.inner_width().ok().and_then(|n| n.as_f64()).unwrap_or(0.0);
+                let height = browser.inner_height().ok().and_then(|n| n.as_f64()).unwrap_or(0.0);
+                button.is_connected() && bounds.width() >= 44.0 && bounds.height() >= 44.0
+                    && bounds.left() < width && bounds.top() < height && bounds.right() > 0.0 && bounds.bottom() > 0.0
+            });
+            let current = matches!(&terrain, Some(TerrainPreview::Live { state, .. }) if {
+                let world = state.borrow();
+                world.connected && world.motion_anchor_ready && !world.bundle_open && world.correction.is_none()
+                    && world.craft_lifetime_drawn_scene == Some((world.motion_epoch, world.scene_stamp))
+                    && applied_scene == Some(world.scene_stamp)
+            });
+            if let Some(input) = &touch_input {
+                input.set_secure_ready(visible && current && !document.hidden() && document.has_focus().unwrap_or(false));
+            }
+        }
         // A Local Preview drag is visual only. The existing trusted
         // directional-motion gate remains the sole optional wire path.
         let [look_dx, look_dy] = if let Some(look) = &preview_look {
@@ -3163,7 +3181,7 @@ fn start(
                     }
                 }
             } else if *craft_table_use || *oak_door_use {
-                let touch_use = *oak_door_use && door_touch_enabled
+                let touch_use = ((*oak_door_use && door_touch_enabled) || (*craft_table_use && secure_craft_touch))
                     && touch_input.as_ref().is_some_and(TouchInput::take_door_use);
                 let mouse_use = matches!(requested_action, Some(FixtureAction::Use))
                     && document.active_element().is_some_and(|element|
