@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::{Rc, Weak}};
+use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use web_sys::{
     Element, Event, EventTarget, HtmlCanvasElement, KeyboardEvent, MouseEvent, PointerEvent,
@@ -317,6 +317,27 @@ impl Renderer {
         Ok(())
     }
 }
+
+thread_local! {
+    static DEMO_RESOLUTION: Cell<crate::legacy_resolution::LegacyResolution> =
+        Cell::new(crate::legacy_resolution::LegacyResolution::default());
+}
+
+/// Set only the offline demo's drawing-buffer options before its renderer starts.
+#[wasm_bindgen]
+pub fn configure_demo_resolution(scale: Option<f64>, high_dpi: Option<bool>) {
+    DEMO_RESOLUTION.with(|value| value.set(crate::legacy_resolution::LegacyResolution::read(scale, high_dpi)));
+}
+
+#[wasm_bindgen]
+pub fn current_demo_resolution() -> js_sys::Array {
+    let current = DEMO_RESOLUTION.with(Cell::get);
+    let values = js_sys::Array::new();
+    values.push(&JsValue::from_f64(current.scale()));
+    values.push(&JsValue::from_bool(current.high_dpi()));
+    values
+}
+
 
 #[wasm_bindgen]
 pub fn terrain_vertices() -> Vec<f32> {
@@ -3234,9 +3255,17 @@ fn start(
                 }
             }
         }
-        let ratio = browser.device_pixel_ratio().clamp(1.0, 2.0);
-        let width = (f64::from(canvas.client_width()) * ratio).min(2048.0) as u32;
-        let height = (f64::from(canvas.client_height()) * ratio).min(1536.0) as u32;
+        let ratio = browser.device_pixel_ratio();
+        let [width, height] = if preview_demo {
+            let profile = DEMO_RESOLUTION.with(Cell::get);
+            profile.drawing_buffer([canvas.client_width(), canvas.client_height()], ratio)
+        } else {
+            let ratio = ratio.clamp(1.0, 2.0);
+            [
+                (f64::from(canvas.client_width()) * ratio).min(2048.0) as u32,
+                (f64::from(canvas.client_height()) * ratio).min(1536.0) as u32,
+            ]
+        };
         let resized = width != canvas.width() || height != canvas.height();
         let observer_draw = if (readonly_direct_observer || creative_place_fixture || scoped_survival_stone) && renderer.count() > 0 {
             match &terrain {
