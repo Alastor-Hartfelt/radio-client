@@ -381,3 +381,9 @@ disposable owned Direct plot. It keeps movement available while awaiting
 the server, and the edit status advances only after an exact ACK, an
 authoritative block update and a current draw. It is not a general server
 client; ordinary Local Preview remains read-only.
+
+The scoped Sandbox now requires a verified setup draw within 15 seconds and
+allows active, bounded movement and edits until 340 seconds from Join. The
+owned native check kept one interactive world live for more than five
+minutes, then verified read-only return to that same edited room. This is
+not general server play or a stable release.
