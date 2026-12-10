@@ -4051,19 +4051,21 @@ pub fn probe_eagler_local_secure_survival(event: Option<Event>) -> Result<Object
 
 thread_local! { static USED_SECURE_PROFILE: Cell<bool> = const { Cell::new(false) }; }
 
+fn current_sealed_profile(window: &Window) -> Option<crate::secure_profile::AdmittedSecureProfile> {
+    if !Reflect::get(window.as_ref(), &JsValue::from_str("isSecureContext")).ok()?.as_bool()? {
+        return None;
+    }
+    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).ok()?;
+    let href = Reflect::get(&location, &JsValue::from_str("href")).ok()?.as_string()?;
+    crate::secure_profile::AdmittedSecureProfile::admit(&href)
+}
+
 /// Open the one sealed profile; no caller-provided host, identity or options.
 #[wasm_bindgen]
 pub fn probe_eagler_local_secure_profile(event: Option<Event>) -> Result<Object, JsValue> {
     let invalid = || JsValue::from_str("Secure local profile requires its exact HTTPS loopback page");
     let window = web_sys::window().ok_or_else(invalid)?;
-    if Reflect::get(window.as_ref(), &JsValue::from_str("isSecureContext")).ok()
-        .and_then(|value| value.as_bool()) != Some(true) {
-        return Err(invalid());
-    }
-    let location = Reflect::get(window.as_ref(), &JsValue::from_str("location")).map_err(|_| invalid())?;
-    let href = Reflect::get(&location, &JsValue::from_str("href"))
-        .ok().and_then(|value| value.as_string()).ok_or_else(invalid)?;
-    let profile = crate::secure_profile::AdmittedSecureProfile::admit(&href).ok_or_else(invalid)?;
+    let profile = current_sealed_profile(&window).ok_or_else(invalid)?;
     let document = window.document().ok_or_else(invalid)?;
     if !event.as_ref().is_some_and(|event| trusted_sandbox_button(&document, event, "local-join")) {
         return Err(JsValue::from_str("Secure local profile Join requires a trusted click"));
