@@ -8,10 +8,95 @@ use crate::{
 };
 
 pub(crate) const MAX_ACTIONS: u8 = 8;
-pub(crate) const SESSION_MS: u64 = 120_000;
+/// Both deadlines are measured from the one original local attempt.
+pub(crate) const SETUP_MS: u64 = 15_000;
+pub(crate) const SESSION_MS: u64 = 340_000;
 pub(crate) const ACTION_MS: u64 = 6_000;
 const MAX_MUTATIONS: usize = 4096;
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LifetimeError {
+    Clock,
+    Setup,
+    Absolute,
+}
+
+impl LifetimeError {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Clock => "Local Sandbox monotonic clock failed",
+            Self::Setup => "Local Sandbox did not reach a verified draw before the setup deadline",
+            Self::Absolute => "Local Sandbox time limit reached",
+        }
+    }
+}
+
+/// Independent of the action quota and pending-action deadline: exhausting
+/// writes must not turn normal movement into a post-game observation mode.
+pub(crate) struct SandboxLifetime {
+    setup_until: u64,
+    absolute_until: u64,
+    last_ms: u64,
+    active: bool,
+    expired: Option<LifetimeError>,
+}
+
+impl SandboxLifetime {
+    pub(crate) fn new(now_ms: u64) -> Self {
+        Self {
+            setup_until: now_ms.saturating_add(SETUP_MS),
+            absolute_until: now_ms.saturating_add(SESSION_MS),
+            last_ms: now_ms,
+            active: false,
+            expired: None,
+        }
+    }
+
+    /// Setup traffic may continue without permission for player intent.
+    pub(crate) fn active_at(&mut self, now_ms: u64) -> Result<bool, LifetimeError> {
+        if let Some(error) = self.expired {
+            return Err(error);
+        }
+        let error = if now_ms < self.last_ms {
+            Some(LifetimeError::Clock)
+        } else if !self.active && now_ms >= self.setup_until {
+            Some(LifetimeError::Setup)
+        } else if now_ms >= self.absolute_until {
+            Some(LifetimeError::Absolute)
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.expired = Some(error);
+            return Err(error);
+        }
+        self.last_ms = now_ms;
+        Ok(self.active)
+    }
+
+    /// The caller must supply the first current, healthy physical render of
+    /// the scoped plot. No readiness/timeout traffic calls this function.
+    pub(crate) fn ready_draw(&mut self, now_ms: u64) -> Result<(), LifetimeError> {
+        self.active_at(now_ms)?;
+        self.active = true;
+        Ok(())
+    }
+
+    pub(crate) fn admitted(&self) -> bool {
+        self.active && self.expired.is_none()
+    }
+
+    pub(crate) fn remaining(&mut self, now_ms: u64) -> Result<i32, LifetimeError> {
+        let boundary = if self.active_at(now_ms)? {
+            self.absolute_until
+        } else {
+            self.setup_until
+        };
+        // active_at requires now < boundary; caps fit in a JS timeout.
+        Ok((boundary - now_ms) as i32)
+    }
+}
 
 /// Canonical authored plot. The y=0 floor is outside the editable bounds
 /// and can be verified as placement support.
@@ -396,6 +481,64 @@ mod tests {
             .check(request, view, now)
             .expect("one authoritative current draw");
         assert!(scope.commit(permit, sequence, now));
+    }
+
+    #[test]
+    fn lifetime_requires_real_setup_admission_before_fifteen_seconds() {
+        let mut lifetime = SandboxLifetime::new(1_000);
+        assert_eq!(lifetime.active_at(1_000), Ok(false));
+        assert_eq!(lifetime.remaining(1_000), Ok(SETUP_MS as i32));
+        assert_eq!(lifetime.active_at(15_999), Ok(false));
+        assert_eq!(lifetime.ready_draw(16_000), Err(LifetimeError::Setup));
+        assert_eq!(lifetime.active_at(20_000), Err(LifetimeError::Setup));
+    }
+
+    #[test]
+    fn healthy_draw_earns_active_movement_but_never_moves_absolute_deadline() {
+        let start = 1_000;
+        let draw = start + SETUP_MS - 1;
+        let mut lifetime = SandboxLifetime::new(start);
+        assert_eq!(lifetime.remaining(draw), Ok(1));
+        assert_eq!(lifetime.ready_draw(draw), Ok(()));
+        assert_eq!(lifetime.remaining(start + SETUP_MS), Ok(325_000));
+        assert_eq!(lifetime.active_at(draw + 305_000), Ok(true));
+        assert_eq!(lifetime.ready_draw(draw + 305_001), Ok(()));
+        assert_eq!(lifetime.remaining(start + SESSION_MS - 1), Ok(1));
+        assert_eq!(
+            lifetime.active_at(start + SESSION_MS),
+            Err(LifetimeError::Absolute)
+        );
+        assert_eq!(
+            lifetime.ready_draw(start + SESSION_MS + 50),
+            Err(LifetimeError::Absolute)
+        );
+    }
+
+    #[test]
+    fn lifetime_cannot_resume_after_clock_reversal() {
+        let mut lifetime = SandboxLifetime::new(1_000);
+        assert_eq!(lifetime.ready_draw(1_100), Ok(()));
+        assert_eq!(lifetime.active_at(1_099), Err(LifetimeError::Clock));
+        assert_eq!(lifetime.remaining(1_101), Err(LifetimeError::Clock));
+    }
+
+    #[test]
+    fn late_active_actions_keep_original_ack_draw_and_per_action_deadline() {
+        let mut scope = ready();
+        let mut lifetime = SandboxLifetime::new(1_000);
+        assert_eq!(lifetime.ready_draw(1_002), Ok(()));
+        let late = 306_000;
+        assert_eq!(lifetime.active_at(late), Ok(true));
+        issue(&mut scope, break_at(A), VIEW, 1, late);
+        scope.ack(1, late + 100);
+        let next = next(VIEW);
+        scope.observe_mutations(next, &[(A, AIR)], late + 110);
+        scope.drawn(next, late + 120);
+        assert_eq!(scope.confirmed(), 1);
+        issue(&mut scope, place_at(B), next, 2, late + 125);
+        assert!(!scope.tick(late + 125 + ACTION_MS));
+        assert_eq!(scope.phase(), Phase::Retired);
+        assert_eq!(lifetime.active_at(late + 125 + ACTION_MS), Ok(true));
     }
 
     #[test]
