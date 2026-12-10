@@ -2,6 +2,7 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as createTlsServer } from 'node:https';
 import { pathToFileURL } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 
@@ -32,9 +33,10 @@ function parse(args) {
   }
 }
 const PROXY_PORT = 30267;
-async function loadAssets() {
+async function loadAssets(page = PAGE) {
   const assets = new Map();
-  for (const [path, [type, limit]] of ASSETS) {
+  for (const [assetPath, [type, limit]] of ASSETS) {
+    const path = assetPath === PAGE ? page : assetPath;
     const handle = await open(new URL('../site' + path, import.meta.url), constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
       const stat = await handle.stat();
@@ -168,9 +170,18 @@ function bindSession(browser, onRetired) {
   return () => finish(1001, 1001);
 }
 
-async function serve(args) {
-  parse(args);
-  const assets = await loadAssets();
+async function serve(args, tls = null) {
+  if (tls) {
+    if (args.length !== 1 || args[0] !== "--authorize-disposable-secure-sandbox") {
+      throw new Error("Pass --authorize-disposable-secure-sandbox.");
+    }
+  } else {
+    parse(args);
+  }
+  const page = tls ? '/local-secure-sandbox.html' : PAGE;
+  const route = tls ? '/local-direct-secure-sandbox' : ROUTE;
+  const rejoin = tls ? '/local-secure-sandbox-rejoin' : REJOIN;
+  const assets = await loadAssets(page);
   const relay = new WebSocketServer({ noServer: true, maxPayload: FRAME_LIMIT, perMessageDeflate: false });
   let host, origin, active, count = 0, shuttingDown = false;
   let firstRejoinAt = null;
@@ -178,17 +189,18 @@ async function serve(args) {
     && firstRejoinAt !== null && performance.now() >= firstRejoinAt;
   const admissible = req => !!host && req.socket.remoteAddress === HOST && req.headers.host === host
     && req.headers.authorization === undefined && req.headers['proxy-authorization'] === undefined
-    && req.headers.cookie === undefined;
-  const app = createServer({ headersTimeout: 4000, requestTimeout: 4000, maxHeaderSize: 4096 }, (req, res) => {
+    && req.headers.cookie === undefined && (!tls || req.socket.getProtocol() === 'TLSv1.3');
+  const transport = { headersTimeout: 4000, requestTimeout: 4000, maxHeaderSize: 4096 };
+  const serveRequest = (req, res) => {
     const constantHeaders = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
     const originMatches = req.headers.origin === undefined || req.headers.origin === origin;
     if (!admissible(req) || !originMatches || req.method !== 'GET') {
       res.writeHead(403, { ...constantHeaders, Connection: 'close' }).end();
       return;
     }
-    if (req.url === REJOIN) {
+    if (req.url === rejoin) {
       if (req.headers['sec-fetch-site'] !== 'same-origin' || req.headers['sec-fetch-mode'] !== 'same-origin'
-          || req.headers.referer !== origin + PAGE) {
+          || req.headers.referer !== origin + page) {
         res.writeHead(403, { ...constantHeaders, Connection: 'close' }).end();
         return;
       }
@@ -201,15 +213,19 @@ async function serve(args) {
       res.writeHead(404, constantHeaders).end();
       return;
     }
-    const csp = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src ${origin}/pkg/radio_rust_web_bg.wasm ${origin}${REJOIN} ws://${host}${ROUTE}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+    const csp = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src ${origin}/pkg/radio_rust_web_bg.wasm ${origin}${rejoin} ${tls ? 'wss' : 'ws'}://${host}${route}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
     res.writeHead(200, { ...constantHeaders, 'Content-Type': asset[0], 'Content-Security-Policy': csp }).end(asset[1]);
-  });
+  };
+  const app = tls
+    ? createTlsServer({ ...transport, key: tls.key, cert: tls.cert, minVersion: 'TLSv1.3' }, serveRequest)
+    : createServer(transport, serveRequest);
   app.maxConnections = 16;
+  app.on('tlsClientError', (_error, socket) => socket.destroy());
   app.on('connect', (_req, socket) => socket.destroy());
   app.on('clientError', (_error, socket) => socket.destroy());
   app.on('upgrade', (req, socket, head) => {
     if (shuttingDown || active || count >= MAX_SESSIONS || (count === 1 && !canRejoin()) || !admissible(req)
-        || req.method !== 'GET' || req.url !== ROUTE || req.headers.origin !== origin
+        || req.method !== 'GET' || req.url !== route || req.headers.origin !== origin
         || req.headers['sec-websocket-protocol'] !== undefined) {
       socket.destroy();
       return;
@@ -234,7 +250,7 @@ async function serve(args) {
     throw new Error('Sandbox page and proxy must use separate ports.');
   }
   host = `${HOST}:${pagePort}`;
-  origin = `http://${host}`;
+  origin = `${tls ? 'https' : 'http'}://${host}`;
   const stop = () => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -244,7 +260,8 @@ async function serve(args) {
   };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
-  console.log(origin + PAGE);
+  if (!tls) console.log(origin + page);
+  return { page: origin + page, socket: `${tls ? 'wss' : 'ws'}://${host}${route}`, stop };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -253,4 +270,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error(known.includes(error?.message) ? error.message : 'Could not start the disposable Local Sandbox.');
     process.exitCode = 1;
   });
+}
+
+// Used by the disposable TLS witness with an ephemeral loopback leaf.
+export function serveOwnedTlsCreative(key, cert) {
+  return serve(['--authorize-disposable-secure-sandbox'], { key, cert });
 }
