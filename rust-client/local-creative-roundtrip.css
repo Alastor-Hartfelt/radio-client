@@ -15,3 +15,28 @@ button:focus-visible, canvas:focus-visible { outline:3px solid #fbd788; outline-
 #local-creative-stage[hidden] { display:none; }
 #game { display:block; width:100%; aspect-ratio:16/9; background:#0e1726; border:1px solid #344668; border-radius:.6rem; }
 kbd { color:#f8e7bf; font:inherit; font-weight:700; }
+
+/* The secure read-only profile uses a separate, static touch surface. */
+#local-secure-profile-touch[hidden], #local-secure-profile-touch-hint[hidden] { display:none; }
+#local-secure-profile-touch > #fixture-touch-controls[data-mode="secure-readonly-profile"] { margin:.7rem 0 .4rem; }
+#local-secure-profile-touch > #fixture-touch-controls[data-mode="secure-readonly-profile"] .fixture-dpad {
+  display:grid; grid-template-columns:repeat(3,minmax(44px,3.25rem));
+  gap:.35rem; inline-size:max-content; max-inline-size:100%;
+}
+#local-secure-profile-touch > #fixture-touch-controls[data-mode="secure-readonly-profile"] button:is(
+  [data-action="forward"], [data-action="back"], [data-action="left"], [data-action="right"]) {
+  min-inline-size:44px; min-block-size:44px; padding:.25rem; touch-action:none;
+}
+#local-secure-profile-touch > #fixture-touch-controls[data-mode="secure-readonly-profile"] button[data-held="true"] {
+  background:#334f72; color:#eef5ff;
+}
+#local-secure-profile-touch > #fixture-touch-controls[data-mode="secure-readonly-profile"] button:focus-visible {
+  outline:3px solid #fbd788; outline-offset:2px;
+}
+#local-secure-profile-touch > #fixture-touch-controls[data-mode="secure-readonly-profile"] [data-action="forward"] { grid-area:1 / 2; }
+#local-secure-profile-touch > #fixture-touch-controls[data-mode="secure-readonly-profile"] [data-action="back"] { grid-area:2 / 2; }
+#local-secure-profile-touch > #fixture-touch-controls[data-mode="secure-readonly-profile"] [data-action="left"] { grid-area:2 / 1; }
+#local-secure-profile-touch > #fixture-touch-controls[data-mode="secure-readonly-profile"] [data-action="right"] { grid-area:2 / 3; }
+#game[data-secure-profile-canvas][data-fixture-render-active="true"][data-secure-profile-ready="true"][data-touch-look-enabled="true"] {
+  touch-action:none;
+}
