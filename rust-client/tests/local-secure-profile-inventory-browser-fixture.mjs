@@ -14,6 +14,8 @@ import {createDirectInteractivePeer} from './direct-interactive-peer.mjs';
 
 const host = '127.0.0.1';
 const verifyRejoin = process.argv.includes('--rejoin');
+const verifyUnsolicited = process.argv.includes('--unsolicited-close');
+assert.ok(!verifyRejoin || !verifyUnsolicited);
 const tmp = mkdtempSync(pathJoin(tmpdir(), 'radio-secure-passive-'));
 const keyPath = pathJoin(tmp, 'key.pem'), certPath = pathJoin(tmp, 'cert.pem');
 execFileSync('openssl', ['req','-new','-x509','-newkey','rsa:2048','-nodes','-keyout',keyPath,
@@ -223,6 +225,23 @@ try {
   assert.match(await panel.textContent(),/Offhand: 1 item/);
   assert.ok(record.outgoing.slice(noWritesAfter).every(id=>id===0x1c));
   assert.deepEqual(await page.evaluate(()=>fixtureCspViolations.filter(([directive])=>directive==='style-src-attr')),[]);
+  if (verifyUnsolicited) {
+    record.ws.close(1000);
+    await status.and(page.locator('[data-state=error]')).waitFor({state:'attached'});
+    await until(()=>record.closed,1000);
+    await inventory.waitFor({state:'hidden'});
+    await vitals.waitFor({state:'hidden'});
+    await delay(1100);
+    assert.equal(await join.isDisabled(),true);
+    assert.equal(await panel.count(),0);
+    assert.equal(await page.evaluate(async()=>{
+      const bindings=await import('/pkg/radio_rust_web.js');
+      return bindings.can_rejoin_local_secure_profile();
+    }),false);
+    assert.equal(sessions.length,1);
+    assert.equal(faults,0);
+    console.log('An unsolicited normal WebSocket close does not earn another Join or preserve readbacks.');
+  } else {
   await page.locator('#local-leave').click();
   await status.and(page.locator('[data-state=closed]')).waitFor({state:'attached'});
   await until(()=>record.closed,1000);
@@ -269,6 +288,7 @@ try {
     console.log('Same document manually rejoined: two serial native-shaped authorities, stale rows retired, no third owner.');
   }
   console.log('Pinned HTTPS Chromium: signed frame gates independent vitals and current authoritative passive inventory; no optional writes, both retire on Leave.');
+  }
 } finally {
   clearTimeout(watchdog);
   await browser?.close();
