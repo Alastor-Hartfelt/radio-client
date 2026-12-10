@@ -11,8 +11,8 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function fixture({href = exact, secure = true, holdWarm = false} = {}) {
   const ids = ['local-join', 'local-leave', 'local-session-status', 'game', 'status', 'local-secure-region',
     'local-secure-profile-touch', 'local-secure-profile-touch-hint', 'local-preview-inventory'];
-  const observers = new Set(), sessions = [];
-  let imports = 0, releaseWarm, focus;
+  const observers = new Set(), sessions = [], scheduled = [];
+  let imports = 0, releaseWarm, focus, rejoinReady = false;
   const body = {};
   focus = body;
   const warm = holdWarm ? new Promise(resolve => { releaseWarm = resolve; }) : Promise.resolve();
@@ -40,6 +40,7 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
   const notify = () => { for (const observer of observers) observer.callback(); };
   vm.runInNewContext(source, {
     location: {href}, isSecureContext: secure,
+    setTimeout(callback, ms) { assert.equal(ms, 100); scheduled.push(callback); },
     document: {body, get activeElement() { return focus; }, getElementById: id => nodes[id]},
     MutationObserver: class {
       constructor(callback) { this.callback = callback; }
@@ -48,7 +49,7 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
     },
     fixtureImport: async () => {
       ++imports;
-      return {default: () => warm, probe_eagler_local_secure_profile(event) {
+      return {default: () => warm, can_rejoin_local_secure_profile: () => rejoinReady, probe_eagler_local_secure_profile(event) {
         assert.ok(event.isTrusted && event.target === join && event.currentTarget === join && !join.disabled);
         let resolve, reject, leaves = 0;
         const done = new Promise((ok, fail) => { resolve = ok; reject = fail; });
@@ -62,6 +63,8 @@ function fixture({href = exact, secure = true, holdWarm = false} = {}) {
     },
   });
   return {join, leave, status, canvas, region, touch, touchHint, inventory, sessions, releaseWarm, get imports() { return imports; },
+    allowRejoin(value) { rejoinReady = value; },
+    nextTimer() { scheduled.shift()?.(); },
     frame({owned = true, rendererKind = 'webgl2', frameActive = true, vertices = '36', chunk} = {}) {
       Object.assign(renderer.dataset, {state: 'ready', renderer: rendererKind});
       Object.assign(canvas.dataset, {fixtureRenderActive: String(frameActive), vertices});
@@ -99,6 +102,39 @@ test('rejects noncanonical or nonsecure pages before loading Wasm', async () => 
     assert.equal(app.status.dataset.state, 'blocked');
     assert.equal(app.imports, 0);
   }
+});
+
+test('only a Rust-earned second trusted Join can start, never a third', async () => {
+  const app = fixture();
+  await tick();
+  app.join.click(true);
+  app.frame();
+  app.inventory.open = true;
+  app.leave.click(true);
+  app.sessions[0].resolve('Direct local secure profile left');
+  await tick();
+  app.nextTimer();
+  assert.equal(app.join.disabled, true);
+  app.allowRejoin(true);
+  app.nextTimer();
+  assert.equal(app.join.disabled, false);
+  assert.match(app.join.textContent, /Rejoin/);
+  app.join.click(false);
+  assert.equal(app.sessions.length, 1);
+  app.join.click(true);
+  assert.equal(app.sessions.length, 2);
+  assert.equal(app.canvas.dataset.secureProfileReady, undefined);
+  assert.equal(app.inventory.open, false);
+  assert.equal(app.inventory.hidden, true);
+  assert.equal(app.leave.disabled, true);
+  app.frame();
+  app.leave.click(true);
+  app.sessions[1].resolve('Direct local secure profile left');
+  await tick();
+  app.nextTimer();
+  assert.equal(app.join.disabled, true);
+  app.join.click(true);
+  assert.equal(app.sessions.length, 2);
 });
 
 test('secure inventory cannot outlive a signed visible frame or Leave', async () => {
