@@ -444,3 +444,8 @@ in the four-file offline static preview.
 An additional opt-in secure local Creative page exercised a manually
 rejoined still-running test room, including fresh server-confirmed edits
 after reconnect. This remains an owned fixture, not a public server client.
+
+The standalone preview can read Radio's previous render scale and HiDPI
+choice, and change them in a session-only Video Settings dialog. Opt-in Dynamic Resolution uses drawn foreground movement instead of idle frame ticks. The
+[video settings note](docs/legacy-video-settings.md) explains pixel bounds
+and distinguishes actual WebGL2 results from unverified hardware WebGPU.
