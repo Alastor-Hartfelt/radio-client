@@ -57,3 +57,20 @@ native actor retirement after each browser Leave. Actual HTTPS/WSS
 Chromium sockets and rendered pixels are verified separately. This does
 not establish authentication or compatibility with an unapproved server,
 nor does local close code 1000 prove an upstream normal close.
+
+### Owned secure crafting slice
+
+A separate numeric-loopback HTTPS test page can join one owned 26.2
+world using the existing single-recipe crafting state machine. Rust checks
+the exact HTTPS document and the original trusted Join before opening the
+fixed same-origin WSS route. No server address entry, other game writes or
+legacy deployment changes are part of this path.
+
+In the pinned owned fixture, real Chromium WebGL2 rendered the table and
+one trusted use, recipe fill and output pickup advanced native menu
+revisions 1, 2 and 3. The final server-authoritative cursor held four oak
+planks; the fixture independently verified the actual inventory, cursor and
+unchanged terrain. Signed keepalives before and after the pickup matched.
+The backend supplies one recipe rule over native 26.2 inventory handlers.
+This is not general crafting support, proof of a normal upstream close,
+or permission to contact a public server.
