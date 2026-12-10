@@ -22,8 +22,11 @@ const tls=process.argv.includes('--tls');
 const modes=process.argv.slice(2).filter(arg=>arg!=='--tls');
 const mode=modes[0]??'--rejoin';
 const mobile=mode==='--mobile-walk';
+const coarseWithoutTouch=mode==='--coarse-without-touch', touchWithoutCoarse=mode==='--touch-without-coarse';
+const capabilityNegative=coarseWithoutTouch||touchWithoutCoarse;
 assert.ok(process.argv.length<=4&&modes.length<=1&&
-  ['--rejoin','--abnormal','--unsolicited-clean','--mobile-walk'].includes(mode)&&(!mobile||tls));
+  ['--rejoin','--abnormal','--unsolicited-clean','--mobile-walk','--coarse-without-touch','--touch-without-coarse'].includes(mode)&&
+  (!(mobile||capabilityNegative)||tls));
 const tlsFixture=tls?await ephemeralLoopbackTls():null;
 const wsHref=href=>href.replace(/^http/,'ws');
 let round=1,openCount=0;
@@ -177,13 +180,18 @@ try{
     '--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist',
   ]});
   const context=await browser.newContext({viewport:mobile?{width:390,height:880}:{width:1050,height:790},
-    hasTouch:mobile,isMobile:mobile,deviceScaleFactor:mobile?2:1,serviceWorkers:'block'});
+    hasTouch:mobile||touchWithoutCoarse,isMobile:mobile,deviceScaleFactor:mobile?2:1,serviceWorkers:'block'});
   await context.route('**/*',request=>{
     const req=request.request(),u=new URL(req.url());
     if(u.origin===origin&&req.method()==='GET'&&!u.search&&(assets.has(u.pathname)||u.pathname===syntheticReadyPath||u.pathname==='/favicon.ico'))
       return request.continue();
     fault='out-of-scope browser request';return request.abort();
   });
+  if(capabilityNegative)await context.addInitScript(({coarseWithoutTouch})=>{
+    const native=window.matchMedia.bind(window);
+    window.matchMedia=query=>query==='(any-pointer: coarse)'
+      ?{matches:coarseWithoutTouch,media:query}:native(query);
+  },{coarseWithoutTouch});
   await context.addInitScript(expectedRoute=>{
     const Old=globalThis.WebSocket,sockets=[],events=[];
     globalThis.sandboxTestSockets=sockets;globalThis.sandboxTestEvents=events;
@@ -280,7 +288,19 @@ try{
   await join.dispatchEvent('click');await click('left');await delay(100);
   assert.equal(connections,0);
   await bootstrap();
-  if(mobile){
+  if(capabilityNegative){
+    assert.deepEqual(await page.evaluate(()=>[navigator.maxTouchPoints>0,matchMedia('(any-pointer: coarse)').matches]),
+      [touchWithoutCoarse,coarseWithoutTouch]);
+    assert.equal(await page.locator('[data-mode="secure-creative-movement"]').count(),0);
+    assert.ok(await page.locator('#local-secure-sandbox-touch').isHidden());
+    await walk('w',q=>q.z<=12.05);
+    assert.equal(last().onGround,true);
+    assert.deepEqual(writes,[]);
+    await leave.click();
+    await until(async()=>closedCode===1000&&await status.getAttribute('data-state')==='cooldown','trusted browser-local Leave');
+    assert.equal(connections,1);assert.equal(openCount,1);assert.equal(fault,undefined);
+    console.log('Chromium secure Creative: '+mode+' keeps keyboard movement without mounting touch.');
+  }else if(mobile){
     assert.deepEqual(await page.evaluate(()=>[navigator.maxTouchPoints>0,matchMedia('(any-pointer: coarse)').matches]),[true,true]);
     const panel=page.locator('[data-mode="secure-creative-movement"]');
     const buttons=panel.locator('button');
