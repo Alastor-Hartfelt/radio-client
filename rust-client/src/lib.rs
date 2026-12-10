@@ -12,6 +12,8 @@ pub mod world;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod fps_meter;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod legacy_fps_options;
 #[cfg(target_arch = "wasm32")]
 mod browser_inventory;
