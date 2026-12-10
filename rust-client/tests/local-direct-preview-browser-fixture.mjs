@@ -244,6 +244,12 @@ try {
     assert.equal(sockets, expected);
     assert.equal(sessions.length, expected);
     assert.equal(await page.locator('#status').getAttribute('data-renderer'), 'webgl2');
+    const ignored=await page.evaluate(async()=>{
+      const wasm=await import('/pkg/radio_rust_web.js');
+      return wasm.stop_demo();
+    });
+    assert.equal(ignored,false,'offline fallback cannot retire a live Rust-owned preview');
+    assert.equal(await status.getAttribute('data-state'),'active');
     assert.match(await status.innerText(), /WebGL2/);
     assert.ok(Number(await canvas.getAttribute('data-vertices')) > 0);
     if (stockFallback) {
