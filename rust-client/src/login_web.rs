@@ -388,6 +388,7 @@ impl LiveProbe {
                 readonly_observer_drawn_at: None,
                 secure_profile_view: false,
                 secure_passive_readbacks: false,
+                secure_craft_touch_view: false,
                 secure_creative_view: false,
                 secure_profile_epoch: None,
                 craft_lifetime_drawn_scene: None,
@@ -4494,6 +4495,7 @@ fn local_direct_live_impl(
     live.readonly_inventory_probe = options.readonly_inventory_probe;
     live.local_preview_inventory = passive_readbacks;
     live.craft_storage_view = options.craft_storage_operator.is_some();
+    live.terrain.borrow_mut().secure_craft_touch_view = live.craft_storage_view;
     live.terrain.borrow_mut().pickup_probe = options.pickup_probe;
     // This admission belongs only to the distinct read-only Direct routes.
     live.scoped_entity_motion = observation.is_some() || preview.is_some();
