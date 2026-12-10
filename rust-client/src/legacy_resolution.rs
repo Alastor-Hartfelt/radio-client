@@ -32,6 +32,13 @@ impl LegacyResolution {
 
     pub(crate) const fn high_dpi(self) -> bool { self.high_dpi }
 
+    pub(crate) const fn percentage(self) -> u8 { self.percentage }
+
+    pub(crate) fn with_effective_percentage(self, percentage: u8) -> Self {
+        debug_assert!([50, 60, 75, 85, 100].contains(&percentage) && percentage <= self.percentage);
+        Self { percentage, ..self }
+    }
+
     /// Contain extreme aspect ratios without cropping or stretching. Only the
     /// explicitly scoped preview applies this; stock fixtures are unchanged.
     pub(crate) fn drawing_buffer(self, css: [i32; 2], device_ratio: f64) -> [u32; 2] {
