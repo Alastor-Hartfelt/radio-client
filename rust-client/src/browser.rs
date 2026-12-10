@@ -2192,7 +2192,7 @@ fn start(
         None
     };
     let touch_input = touch_controls.as_ref().map(TouchControls::handle);
-    let preview_look = preview_look_kind
+    let preview_look = preview_look_kind.or(secure_creative_touch.then_some(PreviewLookKind::Touch))
         .map(|kind| PreviewLook::mount(&canvas, kind).map(Rc::new))
         .transpose()?;
     let mut live_mesh_cache = preview.as_mut().and_then(|p| p.mesh_cache.take());
@@ -2379,7 +2379,7 @@ fn start(
         controls: Rc::clone(&controls),
         sandbox: sandbox.clone(),
         mouse_look: preview_look.as_ref().filter(|look| look.kind() == PreviewLookKind::Mouse).cloned(),
-        secure_touch_look: preview_look.as_ref().filter(|_| secure_preview_touch).cloned(),
+        secure_touch_look: preview_look.as_ref().filter(|_| secure_preview_touch || secure_creative_touch).cloned(),
         preview_jump_diagnostics,
         audio: audio.clone(),
     });
@@ -2532,7 +2532,7 @@ fn start(
                 cancel_sandbox_input(&canvas, input, state);
             }
         }
-        if secure_creative_touch {
+        let sandbox_touch_ready = if secure_creative_touch {
             let mounted = document.get_element_by_id("local-secure-sandbox-touch")
                 .and_then(|mount| mount.query_selector("[data-mode='secure-creative-movement']").ok().flatten());
             let visible = mounted.is_some_and(|panel| {
@@ -2546,11 +2546,15 @@ fn start(
                 let world = state.borrow();
                 input.borrow().drawn.is_some_and(|proof| proof.epoch == world.motion_epoch && proof.scene == world.scene_stamp)
             });
-            if let Some(input) = &touch_input {
-                input.set_secure_ready(sandbox_motion_ready && grounded == Some(true) && drawn && visible);
-            }
-        }
-        let look_ready = if let Some(look) = &preview_look {
+            let ready = sandbox_motion_ready && grounded == Some(true) && drawn && visible;
+            if let Some(input) = &touch_input { input.set_secure_ready(ready); }
+            ready
+        } else {
+            false
+        };
+        let look_ready = if secure_creative_touch {
+            sandbox_touch_ready
+        } else if let Some(look) = &preview_look {
             let bounds = canvas.get_bounding_client_rect();
             let width = browser.inner_width().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
             let height = browser.inner_height().ok().and_then(|size| size.as_f64()).unwrap_or(0.0);
@@ -2784,12 +2788,19 @@ fn start(
                 refreshed = true;
             }
         }
+        let mut sandbox_mouse_look = false;
         let (dx, dy, side, forward) = if let Some((_, input)) = &sandbox {
             let mut control = input.borrow_mut();
             let [x, y] = std::mem::take(&mut control.delta);
+            sandbox_mouse_look = x != 0.0 || y != 0.0;
             let stick = secure_creative_touch.then(|| touch_input.as_ref().map(TouchInput::sample)).flatten();
             let [s, f] = stick.filter(|held| held.active).map_or_else(|| control.keys.movement(), |held| held.movement);
-            if sandbox_motion_ready { (x, y, s, f) } else { (0.0, 0.0, 0.0, 0.0) }
+            if sandbox_motion_ready {
+                let [lx, ly] = if sandbox_touch_ready { [look_dx, look_dy] } else { [0.0, 0.0] };
+                (x + lx, y + ly, s, f)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            }
         } else if let Some(state) = roundtrip.as_ref() {
             (dx, dy, 0.0, roundtrip_browser::direction(state, fixture_canvas_active(&document, &canvas), motion_ready))
         } else { (dx, dy, side, forward) };
@@ -2813,7 +2824,9 @@ fn start(
         let scoped_directional_focus = observer_focused
             || ((creative_place_fixture || scoped_survival_stone || roundtrip.is_some()) && fixture_canvas_active(&document, &canvas));
         let trusted_directional_attempt = if sandbox.is_some() {
-            sandbox_motion_ready && ((dt > 0.0 && motion_held) || dx != 0.0 || dy != 0.0)
+            // A touch drag alone changes the local view; a real held
+            // direction or the prior mouse aim can send the current pose.
+            sandbox_motion_ready && ((dt > 0.0 && motion_held) || sandbox_mouse_look)
         } else {
             scoped_directional_focus && keyboard_ready && motion_ready && dt > 0.0 && motion_held
         };
