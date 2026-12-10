@@ -462,6 +462,7 @@ fn attach_controls(
     creative_break_fixture: bool,
     creative_place_fixture: bool,
     readonly_direct_observer: bool,
+    secure_navigation: bool,
     desktop_preview_jump: bool,
     scoped_survival_hotbar: bool,
     scoped_survival_stone: bool,
@@ -516,6 +517,16 @@ fn attach_controls(
                 {
                     control.borrow_mut().selection = Some(1);
                     event.prevent_default();
+                    return;
+                }
+                if secure_navigation {
+                    let plain = !event.alt_key() && !event.ctrl_key() && !event.meta_key() && !event.shift_key();
+                    if control.borrow_mut().input.secure_direction(&code, pressed, event.repeat(), plain)
+                        || (pressed && event.repeat() && plain
+                            && matches!(code.as_str(), "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"))
+                    {
+                        event.prevent_default();
+                    }
                     return;
                 }
                 if !matches!(code.as_str(), "KeyW" | "KeyA" | "KeyS" | "KeyD") {
@@ -2030,6 +2041,8 @@ fn start(
         matches!(&p.source, TerrainPreview::Live { creative_place_fixture: true, .. }));
     let readonly_direct_observer = preview.as_ref().is_some_and(|p|
         matches!(&p.source, TerrainPreview::Live { readonly_direct_observer: true, .. }));
+    let secure_navigation = readonly_direct_observer && preview.as_ref().is_some_and(|p|
+        matches!(&p.source, TerrainPreview::Live { state, .. } if state.borrow().secure_profile_view));
     let preview_look_kind = preview.as_ref().and_then(|p| match &p.source {
         TerrainPreview::Live { preview_look_kind, .. } => *preview_look_kind,
         _ => None,
@@ -2087,7 +2100,7 @@ fn start(
             attach_controls(
                 &window, &canvas, &controls, interactive, jump_enabled, mining_enabled, aimed_use_only,
                 door_touch_enabled, creative_break_fixture, creative_place_fixture, readonly_direct_observer,
-                desktop_preview_jump, scoped_survival_hotbar, scoped_survival_stone, scoped_survival_dirt, input_intent.clone(), &mut listeners,
+                secure_navigation, desktop_preview_jump, scoped_survival_hotbar, scoped_survival_stone, scoped_survival_dirt, input_intent.clone(), &mut listeners,
             )?;
         }
         None
