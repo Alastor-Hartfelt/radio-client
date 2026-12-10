@@ -2057,20 +2057,45 @@ impl Probe {
         true
     }
 
+    fn close_fixture_craft_storage(&mut self, event: Event) -> bool {
+        if self.done || self.craft_epoch(true).is_none()
+            || !matches!(&self.transport, Transport::Direct)
+            || !self.live.as_ref().is_some_and(|live| live.craft_storage_view)
+            || !self.window.document().is_some_and(|doc| trusted_sandbox_button(&doc, &event, "local-close-crafting")) {
+            return false;
+        }
+        let Ok(bytes) = self.engine.session_mut().close_fixture_craft_storage() else { return false; };
+        if let Err(error) = self.send_session_frames(&bytes) {
+            self.settle(Err(error));
+            return false;
+        }
+        true
+    }
+
     fn sync_craft_storage_view(&self) {
         let Some(live) = &self.live else { return; };
         if !live.craft_storage_view { return; }
         let Some(node) = self.window.document().and_then(|doc| doc.get_element_by_id("local-store-status")) else { return; };
         let session = self.engine.session();
-        let state = match session.fixture_craft().status() {
+        let craft = session.fixture_craft();
+        let state = match craft.status() {
+            FixtureCraftStatus::Closed if craft.storage_close_requested()
+                && craft.close_proof() == FixtureCraftCloseProof::OwnerClosedAfterConfirmedPickup => "closed",
+            FixtureCraftStatus::NotConfirmed | FixtureCraftStatus::Closed | FixtureCraftStatus::Disconnected => "unavailable",
+            _ if craft.storage_close_requested() => "closing",
             FixtureCraftStatus::StoragePending => "pending",
             FixtureCraftStatus::StorageConfirmed => "confirmed",
-            FixtureCraftStatus::NotConfirmed | FixtureCraftStatus::Closed | FixtureCraftStatus::Disconnected => "unavailable",
             _ if session.check_fixture_craft_storage().is_ok() && self.craft_epoch(true).is_some() && !self.done => "ready",
             _ => "waiting",
         };
         if node.get_attribute("data-native-state").as_deref() != Some(state) {
             let _ = node.set_attribute("data-native-state", state);
+        }
+        let close_ready = state == "confirmed" && !self.done && self.craft_epoch(true).is_some()
+            && session.check_fixture_craft_storage_close().is_ok();
+        let close = if close_ready { "ready" } else { "unavailable" };
+        if node.get_attribute("data-native-close").as_deref() != Some(close) {
+            let _ = node.set_attribute("data-native-close", close);
         }
     }
 
@@ -4363,7 +4388,7 @@ fn local_direct_live_impl(
             .map_err(|_| JsValue::from_str("could not arm fixture oak-door use"))?;
     }
     if options.craft_storage_operator.is_some() {
-        session.session_mut().arm_fixture_table_with_storage()
+        session.session_mut().arm_fixture_table_with_storage_and_close()
             .map_err(|_| JsValue::from_str("could not arm scoped table storage"))?;
     } else if options.craft_table_probe {
         session.session_mut().arm_fixture_table_acquisition()
@@ -4751,8 +4776,14 @@ fn start_probe(
                 weak.upgrade().is_some_and(|state| state.try_borrow_mut().is_ok_and(|mut state|
                     state.send_fixture_craft_storage(event)))
             }).into_js_value();
-            if Reflect::set(output, &JsValue::from_str("store"), &store).ok() != Some(true) {
-                probe.borrow_mut().settle(Err(JsValue::from_str("Cannot bind owned crafting storage control")));
+            let weak = Rc::downgrade(&probe);
+            let close = Closure::<dyn FnMut(Event) -> bool>::new(move |event| {
+                weak.upgrade().is_some_and(|state| state.try_borrow_mut().is_ok_and(|mut state|
+                    state.close_fixture_craft_storage(event)))
+            }).into_js_value();
+            if Reflect::set(output, &JsValue::from_str("store"), &store).ok() != Some(true)
+                || Reflect::set(output, &JsValue::from_str("closeMenu"), &close).ok() != Some(true) {
+                probe.borrow_mut().settle(Err(JsValue::from_str("Cannot bind owned crafting storage controls")));
                 return;
             }
         }
