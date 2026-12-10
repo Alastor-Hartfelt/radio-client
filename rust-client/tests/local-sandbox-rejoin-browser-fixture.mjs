@@ -316,6 +316,36 @@ try{
       assert.ok(rect&&rect.width>=44&&rect.height>=44);
       return {x:rect.x+rect.width/2,y:rect.y+rect.height/2,id};
     }
+    await until(async()=>await canvas.getAttribute('data-touch-look-enabled')==='true','trusted Creative touch look ready');
+    const anchor=await draw();
+    const wireAtAnchor=samples.length;
+    const rect=await canvas.boundingBox();
+    assert.ok(rect&&rect.width>=300&&rect.height>=150);
+    const x=rect.x+rect.width/2,y=rect.y+rect.height/2;
+    async function drag(id,delta){
+      await touch('touchStart',[{x,y,id}]);
+      try {
+        for(const n of [1,2,3])await touch('touchMove',[{x:x+delta*n/3,y,id}]);
+      }finally{await touch('touchEnd');}
+    }
+    await drag(11,36);
+    await until(async()=>(await draw()).camera!==anchor.camera,'trusted touch drag updates only view');
+    const rotated=await draw();
+    assert.equal(rotated.camera.split(';')[0],anchor.camera.split(';')[0]);
+    assert.ok(rotated.frame>anchor.frame);
+    assert.ok(pixels(before,await shot())>=35,'look produced real new terrain pixels');
+    assert.equal(samples.length,wireAtAnchor,'drag alone cannot send optional aim or motion');
+    assert.deepEqual(writes,[]);
+    await drag(12,-36);
+    await until(async()=>{
+      const [eye,angles]=(await draw()).camera.split(';');
+      const [baseEye,baseAngles]=anchor.camera.split(';');
+      const [yaw,pitch]=angles.split(',').map(Number);
+      const [baseYaw,basePitch]=baseAngles.split(',').map(Number);
+      const delta=yaw-baseYaw;
+      return eye===baseEye&&Math.abs(Math.atan2(Math.sin(delta),Math.cos(delta)))<=.002&&near(pitch,basePitch,.002);
+    },'reverse touch restores original heading');
+    assert.equal(samples.length,wireAtAnchor);
     const old=last();
     assert.equal((await draw()).grounded,'true');
     // This fixture may not receive a movement record until a direction is held.
@@ -343,13 +373,25 @@ try{
     const after=last();
     await delay(250);
     assert.deepEqual(last(),after,'trusted release stops movement');
+    await touch('touchStart',[await point(forward,3)]);
+    try {
+      await until(()=>last().z<after.z-.16,'new contact moves before focus changes');
+      await leave.focus();
+      await until(()=>forward.isDisabled(),'the real canvas blur retires the held contact');
+      await delay(140);
+      const atBlur=last();
+      await canvas.focus();
+      await until(()=>forward.isEnabled(),'safe controls rearm without an old contact');
+      await delay(230);
+      assert.deepEqual(last(),atBlur,'no stale held contact returns with focus');
+    }finally{await touch('touchEnd');}
     assert.deepEqual(writes,[]);
     assert.equal((await draw()).confirmed,0);
     peer.keepAlive();await until(()=>peer.keepAliveReplies===2,'signed keepalive after trusted mobile input');
     await leave.click();
     await until(async()=>closedCode===1000&&await status.getAttribute('data-state')==='cooldown','trusted mobile browser-local Leave');
     assert.equal(connections,1);assert.equal(openCount,1);assert.equal(fault,undefined);
-    console.log('Chromium coarse touch: TLS Creative grounded D-pad movement, synthetic input inert, cancel/release and no writes.');
+    console.log('Chromium coarse touch: TLS Creative grounded D-pad, cancel/release/blur, and visual-only look with no writes.');
   }else if(mode!=='--rejoin'){
     if(mode==='--abnormal')wire.terminate();else wire.close(1000);
     await until(async()=>closedCode!==undefined&&await status.getAttribute('data-state')==='error',
