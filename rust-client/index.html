@@ -14,11 +14,23 @@
       padding:.2rem .45rem; background:rgba(14, 7, 9, .82); color:#ffe5e9;
       font: .85rem ui-monospace, monospace; border-left:2px solid #f3263e; }
     #radio-fps-hud[data-corner="right"] { left:auto; right:8px; top:6px; }
+    #radio-mods-trigger, #radio-mods button, #radio-mods select {
+      min-height:44px; padding:.4rem .75rem; color:#fbe6eb; background:#241018;
+      border:1px solid #85394a; border-radius:5px; font:inherit;
+    }
+    #radio-mods-trigger:disabled { opacity:.55; }
+    #radio-mods { width:min(27rem, calc(100% - 3rem)); max-height:calc(100% - 3rem);
+      border:1px solid #ac465e; border-radius:8px; color:#fbe6eb; background:#190c11; }
+    #radio-mods::backdrop { background:rgba(15,5,8,.72); }
+    #radio-mods label { display:flex; align-items:center; gap:.6rem; margin:1rem 0; }
+    #radio-mods .actions { display:flex; justify-content:flex-end; gap:.65rem; }
+    #radio-mods :focus-visible, #radio-mods-trigger:focus-visible { outline:2px solid #fa7290; outline-offset:2px; }
   </style>
 </head>
 <body>
   <h1>Radio Client — Rust prototype</h1>
   <p id="status" data-state="loading" role="status">Loading Rust/WebAssembly…</p>
+  <button id="radio-mods-trigger" type="button" aria-haspopup="dialog" aria-controls="radio-mods" disabled>Mods</button>
   <div id="game-view">
     <canvas id="game" tabindex="0" aria-label="Radio Client voxel terrain demo" aria-describedby="hint">
       This preview requires a WebGL2-capable browser.
@@ -26,9 +38,81 @@
     <output id="radio-fps-hud" aria-live="off" aria-label="Terrain frames submitted per second" hidden></output>
   </div>
   <p id="hint">Focus the view and use WASD to move; drag to look around. This is a local terrain demo, not a playable Minecraft client.</p>
+  <dialog id="radio-mods" aria-labelledby="radio-mods-title" aria-describedby="radio-mods-summary">
+    <h2 id="radio-mods-title">Mods · HUD</h2>
+    <p id="radio-mods-summary">Apply changes for this preview session only.</p>
+    <label><input id="radio-fps-enabled" type="checkbox" autofocus> FPS Display</label>
+    <label for="radio-fps-corner">Position
+      <select id="radio-fps-corner">
+        <option value="left">Top Left</option>
+        <option value="right">Top Right</option>
+      </select>
+    </label>
+    <div class="actions">
+      <button id="radio-mods-cancel" type="button">Cancel</button>
+      <button id="radio-mods-apply" type="button">Apply</button>
+    </div>
+  </dialog>
   <script type="module">
     const status = document.getElementById("status");
     const renderer = new URLSearchParams(location.search).get("renderer");
+    const modsTrigger = document.getElementById("radio-mods-trigger");
+    const modsDialog = document.getElementById("radio-mods");
+    const fpsEnabled = document.getElementById("radio-fps-enabled");
+    const fpsCorner = document.getElementById("radio-fps-corner");
+    let fpsWasm;
+    let returnFocus;
+    const canEdit = () => status.dataset.state === "ready" && !!fpsWasm;
+    function openMods(trigger) {
+      if (!canEdit() || modsDialog.open) return false;
+      const draft = fpsWasm.open_demo_fps_settings();
+      if (!Array.isArray(draft)) return false;
+      returnFocus = trigger;
+      fpsEnabled.checked = draft[0];
+      fpsCorner.value = draft[1];
+      try { modsDialog.showModal(); }
+      catch {
+        fpsWasm.close_demo_fps_settings(false);
+        returnFocus = undefined;
+        return false;
+      }
+      return true;
+    }
+    function closeMods(apply) {
+      if (!fpsWasm || !modsDialog.open) return;
+      if (apply && !fpsWasm.update_demo_fps_draft(fpsEnabled.checked, fpsCorner.value)) return;
+      fpsWasm.close_demo_fps_settings(apply);
+      modsDialog.close();
+    }
+    modsTrigger.addEventListener("click", event => {
+      if (event.isTrusted) openMods(modsTrigger);
+    });
+    window.addEventListener("keydown", event => {
+      const game = document.getElementById("game");
+      if (!event.isTrusted || event.repeat || event.altKey || event.ctrlKey || event.metaKey
+          || event.code !== "ShiftRight" || document.activeElement !== game) return;
+      if (openMods(game)) event.preventDefault();
+    });
+    document.getElementById("radio-mods-apply").addEventListener("click", event => {
+      if (event.isTrusted && canEdit()) closeMods(true);
+    });
+    document.getElementById("radio-mods-cancel").addEventListener("click", event => {
+      if (event.isTrusted) closeMods(false);
+    });
+    modsDialog.addEventListener("cancel", event => {
+      if (!event.isTrusted) return;
+      event.preventDefault();
+      closeMods(false);
+    });
+    modsDialog.addEventListener("close", () => {
+      fpsWasm?.close_demo_fps_settings(false);
+      if (returnFocus?.isConnected) returnFocus.focus();
+      returnFocus = undefined;
+    });
+    new MutationObserver(() => {
+      modsTrigger.disabled = !canEdit();
+      if (!canEdit() && modsDialog.open) closeMods(false);
+    }).observe(status,{attributes:true,attributeFilter:["data-state"]});
     const message = error => error instanceof Error ? error.message : String(error);
     function fail(error) {
       document.getElementById("radio-fps-hud").hidden = true;
@@ -52,6 +136,7 @@
       const wasm = await import("./pkg/radio_rust_web.js");
       await wasm.default();
       wasm.configure_demo_fps(...readLegacyFps());
+      fpsWasm = wasm;
       if (renderer !== "webgl2") {
         const canvas = document.getElementById("game");
         let backend;
