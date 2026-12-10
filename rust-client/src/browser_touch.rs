@@ -362,7 +362,7 @@ impl TouchInput {
     /// Consume one completed trusted door tap; DOM never retains transport.
     pub(crate) fn take_door_use(&self) -> bool {
         let mut state = self.0.state.borrow_mut();
-        state.enabled && std::mem::take(&mut state.door_use_pending)
+        state.accepts_contacts() && std::mem::take(&mut state.door_use_pending)
     }
 
     pub(crate) fn set_preview_jump_ready(&self, ready: bool, viewport: [f64; 2]) -> bool {
@@ -864,7 +864,7 @@ impl TouchControls {
                 let pointer = event.pointer_id();
                 {
                     let state = input.0.state.borrow();
-                    if !state.enabled
+                    if !state.accepts_contacts()
                         || state.door_press.is_some()
                         || state.door_use_pending
                         || state.pointers.len() >= MAX_POINTERS
@@ -928,7 +928,7 @@ impl TouchControls {
                 }
                 let press = {
                     let mut state = input.0.state.borrow_mut();
-                    if !state.enabled
+                    if !state.accepts_contacts()
                         || !state.door_press.is_some_and(|press| press.matches(&event))
                     {
                         return;
