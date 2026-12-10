@@ -318,23 +318,39 @@ impl Renderer {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DemoVideo {
+    fixed: crate::legacy_resolution::LegacyResolution,
+    adaptive: crate::adaptive_resolution::AdaptivePolicy,
+}
+
+impl Default for DemoVideo {
+    fn default() -> Self {
+        let fixed = crate::legacy_resolution::LegacyResolution::default();
+        Self { fixed, adaptive: crate::adaptive_resolution::AdaptivePolicy::read(fixed.percentage(), None, None) }
+    }
+}
+
 thread_local! {
-    static DEMO_RESOLUTION: Cell<crate::legacy_resolution::LegacyResolution> =
-        Cell::new(crate::legacy_resolution::LegacyResolution::default());
+    static DEMO_RESOLUTION: Cell<DemoVideo> = Cell::new(DemoVideo::default());
 }
 
 /// Set only the offline demo's drawing-buffer options before its renderer starts.
 #[wasm_bindgen]
-pub fn configure_demo_resolution(scale: Option<f64>, high_dpi: Option<bool>) {
-    DEMO_RESOLUTION.with(|value| value.set(crate::legacy_resolution::LegacyResolution::read(scale, high_dpi)));
+pub fn configure_demo_resolution(scale: Option<f64>, high_dpi: Option<bool>, adaptive: Option<bool>, target: Option<f64>) {
+    let fixed = crate::legacy_resolution::LegacyResolution::read(scale, high_dpi);
+    let adaptive = crate::adaptive_resolution::AdaptivePolicy::read(fixed.percentage(), adaptive, target);
+    DEMO_RESOLUTION.with(|value| value.set(DemoVideo { fixed, adaptive }));
 }
 
 #[wasm_bindgen]
 pub fn current_demo_resolution() -> js_sys::Array {
     let current = DEMO_RESOLUTION.with(Cell::get);
     let values = js_sys::Array::new();
-    values.push(&JsValue::from_f64(current.scale()));
-    values.push(&JsValue::from_bool(current.high_dpi()));
+    values.push(&JsValue::from_f64(current.fixed.scale()));
+    values.push(&JsValue::from_bool(current.fixed.high_dpi()));
+    values.push(&JsValue::from_bool(current.adaptive.enabled()));
+    values.push(&JsValue::from_f64(f64::from(current.adaptive.target())));
     values
 }
 
@@ -2318,6 +2334,8 @@ fn start(
     let mut last_time = None::<f64>;
     let mut mining_hold: Option<MiningHold> = None;
     let mut consumed_contact = None;
+    let mut demo_adaptive = preview_demo.then(|| crate::adaptive_resolution::AdaptiveResolution::new(
+        DEMO_RESOLUTION.with(Cell::get).adaptive));
     let mut demo_fps = if preview_demo {
         document.get_element_by_id("radio-fps-hud").and_then(crate::browser_fps::DemoFps::mount)
     } else { None };
@@ -3256,9 +3274,11 @@ fn start(
             }
         }
         let ratio = browser.device_pixel_ratio();
-        let [width, height] = if preview_demo {
-            let profile = DEMO_RESOLUTION.with(Cell::get);
-            profile.drawing_buffer([canvas.client_width(), canvas.client_height()], ratio)
+        let [width, height] = if let Some(adaptive) = &mut demo_adaptive {
+            let current = DEMO_RESOLUTION.with(Cell::get);
+            adaptive.update_policy(current.adaptive);
+            current.fixed.with_effective_percentage(adaptive.percentage())
+                .drawing_buffer([canvas.client_width(), canvas.client_height()], ratio)
         } else {
             let ratio = ratio.clamp(1.0, 2.0);
             [
@@ -3633,6 +3653,14 @@ fn start(
                     }
                 }
             }
+        }
+        if let Some(adaptive) = demo_adaptive.as_mut() {
+            // Do not learn from idle, a layout resize, draw-only HUD work, or a
+            // hidden tab. Initial and policy-change resizes settle next tick.
+            let moving = frame_index > 0 && moved && !resized && !document.hidden()
+                && document.has_focus().unwrap_or(false) && width > 0 && height > 0
+                && status.get_attribute("data-state").as_deref() == Some("ready");
+            adaptive.observe(timestamp, moving, submitted_terrain);
         }
         if let Some(fps) = demo_fps.as_mut() {
             let ready = frame_index > 0 && !document.hidden() && width > 0 && height > 0
