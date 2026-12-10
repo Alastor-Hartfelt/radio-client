@@ -152,7 +152,7 @@ try {
   assert.equal(after.width, before.width);
   assert.equal(after.height, before.height);
   assert.ok(!after.data.equals(before.data), 'W input changed state but did not change the rendered image');
-  const expectedPaths = [...allowed.keys()].filter(name => mode !== 'webgl2' || name !== '/webgpu.js');
+  const expectedPaths = [...allowed.keys()].filter(name => !['webgl2','unavailable'].includes(mode) || name !== '/webgpu.js');
   assert.deepEqual([...fetched].sort(), expectedPaths.sort(), 'standalone preview must fetch exactly its Rust/Wasm startup files');
   assert.deepEqual(errors, [], 'startup or browser errors');
   console.log('Chromium ' + mode + ': Rust terrain rendered and W moved the camera.');

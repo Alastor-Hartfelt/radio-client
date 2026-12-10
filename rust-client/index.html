@@ -206,6 +206,10 @@
         return [];
       }
     }
+    function webGpuAvailable() {
+      try { return typeof navigator.gpu?.requestAdapter === "function"; }
+      catch { return false; }
+    }
     async function start() {
       const wasm = await import("./pkg/radio_rust_web.js");
       await wasm.default();
@@ -213,6 +217,15 @@
       wasm.configure_demo_resolution(...readLegacyResolution());
       fpsWasm = wasm;
       if (renderer !== "webgl2") {
+        // Neither a rejected explicit request nor automatic WebGL2 needs
+        // to download the optional glue when there is no usable WebGPU API.
+        if (!webGpuAvailable()) {
+          const unavailable = "WebGPU is unavailable in this browser or context.";
+          if (renderer === "webgpu") throw new Error(unavailable);
+          status.dataset.fallback = unavailable;
+          wasm.start_webgl();
+          return;
+        }
         const canvas = document.getElementById("game");
         let backend;
         try {
